@@ -13,13 +13,14 @@ describe("issue #6324 branch summary ambient auth", () => {
 	});
 
 	it("summarizes tree branches when request auth has no API key", async () => {
-		const harness = await createHarness({ withConfiguredAuth: false });
+		const harness = await createHarness({ withConfiguredAuth: false, settings: { transport: "sse" } });
 		harnesses.push(harness);
 
 		let streamCallCount = 0;
 		harness.session.agent.streamFunction = (model, _context, options) => {
 			streamCallCount++;
 			expect(options?.apiKey).toBeUndefined();
+			expect(options?.transport).toBe("sse");
 
 			const stream = createAssistantMessageEventStream();
 			stream.push({

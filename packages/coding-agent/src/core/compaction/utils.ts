@@ -85,8 +85,17 @@ export function formatFileOperations(readFiles: string[], modifiedFiles: string[
 // Message Serialization
 // ============================================================================
 
-/** Maximum characters for a tool result in serialized summaries. */
-const TOOL_RESULT_MAX_CHARS = 2000;
+/** Maximum source characters retained from one assistant thinking block. */
+const THINKING_MAX_CHARS = 200;
+/** Maximum source characters retained from one serialized tool-call argument object. */
+const TOOL_CALL_ARGUMENTS_MAX_CHARS = 300;
+/** Maximum source characters retained from one tool result. */
+const TOOL_RESULT_MAX_CHARS = 300;
+/**
+ * Maximum rendered characters across thinking, tool-call, and tool-result excerpts.
+ * User messages and visible assistant text are excluded so summarization preserves them.
+ */
+const AUXILIARY_CONTENT_MAX_CHARS = 100_000;
 
 /**
  * Truncate text to a maximum character length for summarization.
@@ -108,6 +117,19 @@ function truncateForSummary(text: string, maxChars: number): string {
  */
 export function serializeConversation(messages: Message[]): string {
 	const parts: string[] = [];
+	let auxiliaryChars = 0;
+	let omittedAuxiliaryContent = false;
+
+	const appendAuxiliary = (text: string): void => {
+		if (omittedAuxiliaryContent) return;
+		if (auxiliaryChars + text.length > AUXILIARY_CONTENT_MAX_CHARS) {
+			parts.push(`[... additional assistant/tool excerpts omitted after ${AUXILIARY_CONTENT_MAX_CHARS} characters]`);
+			omittedAuxiliaryContent = true;
+			return;
+		}
+		parts.push(text);
+		auxiliaryChars += text.length;
+	};
 
 	for (const msg of messages) {
 		if (msg.role === "user") {
@@ -116,32 +138,29 @@ export function serializeConversation(messages: Message[]): string {
 		} else if (msg.role === "assistant") {
 			const thinkingParts: string[] = [];
 			const toolCalls: string[] = [];
-
 			for (const block of msg.content) {
 				if (block.type === "thinking") {
-					thinkingParts.push(block.thinking);
+					thinkingParts.push(`[Assistant thinking]: ${truncateForSummary(block.thinking, THINKING_MAX_CHARS)}`);
 				} else if (block.type === "toolCall") {
 					const args = block.arguments as Record<string, unknown>;
 					const argsStr = Object.entries(args)
 						.map(([k, v]) => `${k}=${JSON.stringify(v)}`)
 						.join(", ");
-					toolCalls.push(`${block.name}(${argsStr})`);
+					toolCalls.push(
+						`[Assistant tool call]: ${block.name}(${truncateForSummary(argsStr, TOOL_CALL_ARGUMENTS_MAX_CHARS)})`,
+					);
 				}
 			}
 
-			if (thinkingParts.length > 0) {
-				parts.push(`[Assistant thinking]: ${thinkingParts.join("\n")}`);
-			}
+			for (const thinking of thinkingParts) appendAuxiliary(thinking);
 			if (msg.content.some((block) => block.type === "text")) {
 				parts.push(`[Assistant]: ${contentText(msg.content)}`);
 			}
-			if (toolCalls.length > 0) {
-				parts.push(`[Assistant tool calls]: ${toolCalls.join("; ")}`);
-			}
+			for (const toolCall of toolCalls) appendAuxiliary(toolCall);
 		} else if (msg.role === "toolResult") {
 			const content = contentText(msg.content, "");
 			if (content) {
-				parts.push(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
+				appendAuxiliary(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
 			}
 		}
 	}

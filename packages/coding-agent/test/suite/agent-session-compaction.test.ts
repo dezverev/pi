@@ -254,8 +254,10 @@ describe("AgentSession compaction characterization", () => {
 		expect(harness.faux.state.callCount).toBe(1);
 	});
 
-	it("uses the standalone compaction request context", async () => {
-		const harness = await createHarness({ settings: { compaction: { keepRecentTokens: 1 } } });
+	it("uses the standalone compaction request context with the configured transport", async () => {
+		const harness = await createHarness({
+			settings: { compaction: { keepRecentTokens: 1 }, transport: "sse" },
+		});
 		harnesses.push(harness);
 		seedCompactableSession(harness);
 
@@ -279,7 +281,7 @@ describe("AgentSession compaction characterization", () => {
 		expect(JSON.stringify(requestContext?.messages)).toContain("<conversation>");
 		expect(requestOptions).toMatchObject({ cacheRetention: "none" });
 		expect(requestOptions?.sessionId).not.toBe("active-routing-session");
-		expect(requestOptions?.transport).toBeUndefined();
+		expect(requestOptions?.transport).toBe("sse");
 	});
 
 	it("persists usage from pi-generated manual compaction", async () => {
@@ -298,11 +300,13 @@ describe("AgentSession compaction characterization", () => {
 		);
 	});
 
-	it("auto-compacts with a custom streamFn when registry auth is absent", async () => {
-		const harness = await createHarness({ withConfiguredAuth: false });
+	it("auto-compacts with a custom streamFn and the configured transport when registry auth is absent", async () => {
+		const harness = await createHarness({ withConfiguredAuth: false, settings: { transport: "sse" } });
 		harnesses.push(harness);
 		seedCompactableSession(harness);
-		const getStreamCallCount = useSummaryStreamFn(harness, "auto summary from custom stream");
+		const getStreamCallCount = useSummaryStreamFn(harness, "auto summary from custom stream", (_context, options) => {
+			expect(options?.transport).toBe("sse");
+		});
 		const sessionInternals = harness.session as unknown as SessionWithCompactionInternals;
 
 		await sessionInternals._runAutoCompaction("threshold", false);

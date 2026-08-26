@@ -22,6 +22,7 @@ import type {
 	AgentState,
 	AgentTool,
 	PrepareNextTurnContext,
+	StreamFn,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
@@ -1874,6 +1875,16 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
+	/**
+	 * Apply session request settings that must also reach standalone summarization calls.
+	 * Summaries bypass the agent loop, so the agent cannot add these options itself.
+	 */
+	private _createSummarizationStreamFunction(): StreamFn {
+		const streamFunction = this.agent.streamFunction;
+		const transport = this.settingsManager.getTransport();
+		return (model, context, options) => streamFunction(model, context, { ...options, transport });
+	}
+
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
 	private async _runDefaultCompaction(
 		preparation: CompactionPreparation,
@@ -1893,7 +1904,7 @@ export class AgentSession {
 			customInstructions,
 			signal,
 			this.thinkingLevel,
-			this.agent.streamFunction,
+			this._createSummarizationStreamFunction(),
 			env,
 			this.settingsManager.getRetrySettings(),
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
@@ -3183,7 +3194,7 @@ export class AgentSession {
 					customInstructions,
 					replaceInstructions,
 					reserveTokens: branchSummarySettings.reserveTokens,
-					streamFn: this.agent.streamFunction,
+					streamFn: this._createSummarizationStreamFunction(),
 					retry: this.settingsManager.getRetrySettings(),
 					callbacks: this._summarizationRetryCallbacks({ source: "branchSummary" }),
 				});

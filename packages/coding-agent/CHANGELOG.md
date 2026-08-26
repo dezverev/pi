@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed compaction and branch summaries ignoring the configured request transport and producing oversized prompts from tool-heavy sessions ([#1](https://github.com/dezverev/zzRSCGD-MM/issues/1)).
 - Fixed extension messages sent with `triggerTurn: false` while the agent is running being inserted between a tool call and its result, which made providers that validate message order reject the replayed history. They are now appended once the turn's tool results are in ([#8537](https://github.com/earendil-works/pi/issues/8537)).
 
 ## [0.84.3] - 2026-08-24
