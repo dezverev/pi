@@ -298,7 +298,9 @@ console.log();
 
 // 5. Regenerate release artifacts
 console.log("Regenerating release artifacts...");
-run("npm run generate:models");
+const releasePackage = JSON.parse(readFileSync("packages/coding-agent/package.json", "utf8"));
+if (releasePackage.name === "@dezverev/zzpi") run(`node scripts/hydrate-pinned-model-catalog.mjs`);
+else run("npm run generate:models");
 run("npm run check:model-data");
 run("npm run install-lock:coding-agent");
 console.log();
