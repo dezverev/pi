@@ -50,6 +50,8 @@ export interface CreateAgentSessionOptions {
 	cwd?: string;
 	/** Global config directory. Default: ~/.pi/agent */
 	agentDir?: string;
+	/** Internal: keep nested scouts in the parent agent directory's subagent profiles. */
+	subagentAgentDir?: string;
 
 	/** Canonical model/auth runtime. Defaults to a runtime using agentDir/auth.json and models.json. */
 	modelRuntime?: ModelRuntime;
@@ -65,7 +67,7 @@ export interface CreateAgentSessionOptions {
 	 * Optional default tool suppression mode when no explicit allowlist is provided.
 	 *
 	 * - "all": start with no tools enabled
-	 * - "builtin": disable the default built-in tools (read, bash, edit, write)
+	 * - "builtin": disable the default built-in tools
 	 *   but keep extension/custom tools enabled
 	 */
 	noTools?: "all" | "builtin";
@@ -73,8 +75,8 @@ export interface CreateAgentSessionOptions {
 	 * Optional allowlist of tool names or patterns, where `*` matches any characters.
 	 *
 	 * When omitted, pi uses the resolved `defaultTools` setting for the initial
-	 * selection when configured. Otherwise it enables the default built-in tools
-	 * (read, bash, edit, write). Extension/custom tools remain enabled unless
+	 * selection when configured. Otherwise it enables the default built-in tools.
+	 * Extension/custom tools remain enabled unless
 	 * `noTools` changes that default. When provided, only matching tools are
 	 * enabled. MCP tools stay registered for codemode and tool search unless an
 	 * entry starts with `mcp__`; then only matching MCP tools are kept. An empty
@@ -457,6 +459,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		sessionManager,
 		settingsManager,
 		cwd,
+		subagentAgentDir: options.subagentAgentDir ?? agentDir,
 		scopedModels: options.scopedModels,
 		resourceLoader,
 		customTools: options.customTools,

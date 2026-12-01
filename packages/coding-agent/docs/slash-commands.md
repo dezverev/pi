@@ -16,6 +16,16 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/logout` | Remove provider authentication |
 | `/llama` | Manage models on the configured llama.cpp router |
 
+## Subagents
+
+| Command | Description |
+|---|---|
+| `/readsubagent [on\|off\|toggle\|status]` | Control the non-debug scout |
+| `/vettingagents [on\|off\|toggle\|status]` | Control the three-lens reviewer |
+| `/visual-critic [on\|off\|toggle\|status]` | Control the independent visual reviewer |
+
+See [Built-in Subagents](subagents.md) for defaults, role profiles, and inputs.
+
 ## Sessions and context
 
 | Command | Description |

@@ -57,6 +57,7 @@ import {
 	resetApiProviders,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
+import { getAgentDir } from "../config.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -140,6 +141,8 @@ import {
 } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
+import { parseSubagentCommand, subagentName } from "./subagents/names.ts";
+import { createSubagentTools } from "./subagents/tools.ts";
 import {
 	buildSystemPrompt,
 	buildSystemPromptSections,
@@ -268,6 +271,8 @@ export interface AgentSessionConfig {
 	sessionManager: SessionManager;
 	settingsManager: SettingsManager;
 	cwd: string;
+	/** Agent directory containing the built-in subagent profiles. */
+	subagentAgentDir?: string;
 	/** Models to cycle through with Ctrl+P (from --models flag) */
 	scopedModels?: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
 	/** Resource loader for extensions, skills, prompts, themes, context files, and system prompt */
@@ -468,6 +473,8 @@ export class AgentSession {
 
 	private _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
+	private _subagentAgentDir: string;
+	private _disabledSubagents = new Set<string>();
 	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
 	private _cwd: string;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
@@ -522,6 +529,7 @@ export class AgentSession {
 		this._scopedModels = config.scopedModels ?? [];
 		this._resourceLoader = config.resourceLoader;
 		this._customTools = config.customTools ?? [];
+		this._subagentAgentDir = config.subagentAgentDir ?? getAgentDir();
 		this._cwd = config.cwd;
 		this._modelRuntime = config.modelRuntime;
 		this._cacheWarmer = config.cacheWarmer;
@@ -1632,6 +1640,7 @@ export class AgentSession {
 	 * to tools restored from the transcript or set by extensions.
 	 */
 	private _isActivatable(name: string): boolean {
+		if (this._disabledSubagents.has(name)) return false;
 		if (!this._allowedTools || this._allowedTools(name) || !isMcpToolName(name)) return true;
 		return this._getToolExposure(name) !== "direct" && this._toolRegistry.has("tool_search");
 	}
@@ -2166,12 +2175,10 @@ export class AgentSession {
 		}
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
-		// Handle extension commands first (execute immediately, even during streaming)
-		// Extension commands manage their own LLM interaction via pi.sendMessage()
+		// Commands can run immediately, even during streaming, without submitting a model prompt.
 		if (expandPromptTemplates && text.startsWith("/")) {
-			const handled = await this._tryExecuteExtensionCommand(text);
-			if (handled) {
-				// Extension command executed, no prompt to send
+			if (this._tryExecuteSubagentCommand(text) || (await this._tryExecuteExtensionCommand(text))) {
+				// Command executed, no prompt to send
 				preflightResult?.("handled");
 				return;
 			}
@@ -2260,6 +2267,39 @@ export class AgentSession {
 		}
 
 		return { messageType: "user", prompt: expandedText, images: currentImages };
+	}
+
+	private _tryExecuteSubagentCommand(text: string): boolean {
+		const command = parseSubagentCommand(text);
+		if (!command) return false;
+		const { name, action } = command;
+		if (!this._baseToolDefinitions.has(name)) return false;
+		const notify = (message: string, level: "info" | "warning" = "info") =>
+			this._extensionUIContext?.notify(message, level);
+		if (!this._toolRegistry.has(name)) {
+			notify(`${name} is unavailable in this session's tool selection.`, "warning");
+			return true;
+		}
+		const active = this.getActiveToolNames();
+		const enabled = active.includes(name);
+		switch (action) {
+			case "on":
+			case "off":
+			case "toggle": {
+				const enable = action === "on" || (action === "toggle" && !enabled);
+				if (enable) this._disabledSubagents.delete(name);
+				else this._disabledSubagents.add(name);
+				this.setActiveToolsByName(enable ? [...active, name] : active.filter((tool) => tool !== name));
+				break;
+			}
+			case "status":
+				break;
+			default:
+				notify(`Usage: /${name} [on|off|toggle|status]`, "warning");
+				return true;
+		}
+		notify(`${name}: ${this.getActiveToolNames().includes(name) ? "on" : "off"}`);
+		return true;
 	}
 
 	/**
@@ -2430,12 +2470,16 @@ export class AgentSession {
 	}
 
 	/**
-	 * Throw an error if the text is an extension command.
+	 * Reject commands that must execute immediately instead of entering the queue.
 	 */
 	private _throwIfExtensionCommand(text: string): void {
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
 		const command = this._extensionRunner.getCommand(commandName);
+		const subagent = parseSubagentCommand(text);
+		if (subagent && this._baseToolDefinitions.has(subagent.name)) {
+			throw new Error(`Subagent command "/${subagent.name}" cannot be queued. Use prompt() instead.`);
+		}
 
 		if (command) {
 			throw new Error(
@@ -3663,7 +3707,10 @@ export class AgentSession {
 				definition,
 				sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
 			})),
-		].filter((tool) => this._isAllowedTool(tool.definition.name));
+		].filter(
+			({ definition: { name } }) =>
+				this._isAllowedTool(name) && !(subagentName(name) && this._baseToolDefinitions.has(name)),
+		);
 		const definitionRegistry = new Map<string, ToolDefinitionEntry>(
 			Array.from(this._baseToolDefinitions.entries())
 				.filter(([name]) => this._isAllowedTool(name))
@@ -3781,6 +3828,17 @@ export class AgentSession {
 		this._baseToolDefinitions = new Map(
 			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
 		);
+		if (!this._baseToolsOverride) {
+			for (const tool of createSubagentTools(() => ({
+				agentDir: this._subagentAgentDir,
+				cwd: this._cwd,
+				model: this.model,
+				persist: this.sessionFile !== undefined,
+				blockImages: this.settingsManager.getBlockImages(),
+			}))) {
+				this._baseToolDefinitions.set(tool.name, tool);
+			}
+		}
 
 		const extensionsResult = this._resourceLoader.getExtensions();
 		if (options.flagValues) {

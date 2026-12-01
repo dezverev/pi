@@ -4,6 +4,7 @@ import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../src/core/http-dispatcher.ts";
 import { type Settings, SettingsManager } from "../src/core/settings-manager.ts";
+import { SUBAGENT_NAMES } from "../src/core/subagents/names.ts";
 
 describe("SettingsManager", () => {
 	const testDir = join(process.cwd(), "test-settings-tmp");
@@ -652,6 +653,7 @@ describe("SettingsManager", () => {
 				"read",
 				"bash",
 				"edit",
+				...SUBAGENT_NAMES,
 				"codemode",
 			]);
 			expect(SettingsManager.inMemory({ defaultTools: ["read", "+grep", "+read"] }).getDefaultTools()).toEqual([
@@ -685,6 +687,7 @@ describe("SettingsManager", () => {
 				"bash",
 				"edit",
 				"write",
+				...SUBAGENT_NAMES,
 				"codemode",
 			]);
 		});
