@@ -5,6 +5,7 @@
 ### Added
 
 - Added an agent-directory `disableSkills` setting that disables all skill loading, including explicitly configured and extension-provided skills.
+- Added native `readsubagent`, `vettingagents`, and `visual-critic` tools with independent Pi profiles and slash-command toggles.
 
 ### Removed
 

@@ -90,8 +90,8 @@ describe("regression #5109: exclude tools", () => {
 			await harness.session.bindExtensions({});
 
 			// Patterns that match a tool activate it like its name.
-			expect(toolNames(harness.session.getAllTools())).toEqual(["dynamic_tool", "read"]);
-			expect(harness.session.getActiveToolNames().sort()).toEqual(["dynamic_tool", "read"]);
+			expect(toolNames(harness.session.getAllTools())).toEqual(["dynamic_tool", "read", "readsubagent"]);
+			expect(harness.session.getActiveToolNames().sort()).toEqual(["dynamic_tool", "read", "readsubagent"]);
 		} finally {
 			harness.cleanup();
 		}

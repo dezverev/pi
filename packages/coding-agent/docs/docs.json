@@ -81,6 +81,10 @@
               "path": "configuration.md"
             },
             {
+              "title": "Configure Built-in Subagents",
+              "path": "subagents.md"
+            },
+            {
               "title": "Create Prompt Templates",
               "path": "prompt-templates.md"
             },
