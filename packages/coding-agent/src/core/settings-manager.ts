@@ -1181,6 +1181,10 @@ export class SettingsManager {
 		});
 	}
 
+	getDisableSkills(): boolean {
+		return this.globalSettings.disableSkills ?? SETTINGS_DEFAULTS.disableSkills;
+	}
+
 	getEnableSkillCommands(): boolean {
 		return this.settings.enableSkillCommands ?? SETTINGS_DEFAULTS.enableSkillCommands;
 	}

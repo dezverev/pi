@@ -397,6 +397,11 @@
       },
       "description": "Local theme file paths or directories."
     },
+    "disableSkills": {
+      "type": "boolean",
+      "description": "Disable all skill loading, including explicit and extension-provided skill paths. Agent-directory setting only.",
+      "default": false
+    },
     "enableSkillCommands": {
       "type": "boolean",
       "description": "Register skills as /skill:name commands.",

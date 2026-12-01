@@ -56,9 +56,9 @@ Set `disable-model-invocation: true` in frontmatter when a skill should be avail
 
 ## Add it to Pi
 
-Place the skill in your user or project skills directory. Directories containing `SKILL.md` are discovered recursively.
+Pi automatically discovers skills in `.pi/skills/` in the working directory and in the agent directory's `skills/` folder (`~/.pi/agent/skills/` by default). It looks recursively for directories containing `SKILL.md`.
 
-Pi also supports the Agent Skills locations `~/.agents/skills/` and `.agents/skills/`. Project `.agents/skills/` directories are discovered from the working directory through its ancestors, stopping at the repository root when one exists.
+Pi does not automatically discover skills in `.agents/skills/` or `~/.agents/skills/`. Move a skill into a Pi skills directory to make it discoverable, or explicitly add its path using the `skills` setting or `--skill`.
 
 Pi accepts some standalone Markdown skills, but a directory containing `SKILL.md` is the portable form and should be preferred. See [Settings](settings.md#resources) and [Pi Packages](packages.md) for additional locations.
 
