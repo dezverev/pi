@@ -1,6 +1,6 @@
 import { APP_NAME } from "../config.ts";
 import type { SourceInfo } from "./source-info.ts";
-import { SUBAGENT_NAMES } from "./subagents/names.ts";
+import { SUBAGENT_NAMES, subagentArgumentHint } from "./subagents/names.ts";
 
 export type SlashCommandSource = "extension" | "prompt" | "skill";
 
@@ -22,8 +22,8 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "model", description: "Select model (opens selector UI)", argumentHint: "<provider/model>" },
 	...SUBAGENT_NAMES.map((name) => ({
 		name,
-		description: `Toggle ${name} or select its model`,
-		argumentHint: "[on|off|toggle|status|model [<provider/model>|default]]",
+		description: `Toggle ${name} or set its model or thinking level`,
+		argumentHint: subagentArgumentHint(name),
 	})),
 	{ name: "tree", description: "Navigate session tree (switch branches)" },
 	{ name: "thinking", description: "Set thinking level", argumentHint: "<level>" },

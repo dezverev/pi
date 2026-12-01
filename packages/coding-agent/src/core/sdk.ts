@@ -24,6 +24,7 @@ import {
 	isToolModifier,
 	SettingsManager,
 } from "./settings-manager.ts";
+import type { RustSymbols } from "./subagents/rust-symbols.ts";
 import { time } from "./timings.ts";
 import {
 	createBashTool,
@@ -52,6 +53,8 @@ export interface CreateAgentSessionOptions {
 	agentDir?: string;
 	/** Internal: keep nested scouts in the parent agent directory's subagent profiles. */
 	subagentAgentDir?: string;
+	/** Internal: share the parent-owned Rust workspace with nested scouts. */
+	rustSymbols?: RustSymbols;
 
 	/** Canonical model/auth runtime. Defaults to a runtime using agentDir/auth.json and models.json. */
 	modelRuntime?: ModelRuntime;
@@ -460,6 +463,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		settingsManager,
 		cwd,
 		subagentAgentDir: options.subagentAgentDir ?? agentDir,
+		rustSymbols: options.rustSymbols,
 		scopedModels: options.scopedModels,
 		resourceLoader,
 		customTools: options.customTools,

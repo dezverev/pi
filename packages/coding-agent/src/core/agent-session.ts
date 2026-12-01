@@ -142,8 +142,9 @@ import {
 } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
-import { parseSubagentCommand, subagentName } from "./subagents/names.ts";
-import { configureSubagentModel } from "./subagents/profile.ts";
+import { parseSubagentCommand, subagentArgumentHint, subagentName } from "./subagents/names.ts";
+import { configureSubagentModel, configureSubagentThinking } from "./subagents/profile.ts";
+import { RustSymbols } from "./subagents/rust-symbols.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
 	buildSystemPrompt,
@@ -275,6 +276,7 @@ export interface AgentSessionConfig {
 	cwd: string;
 	/** Agent directory containing the built-in subagent profiles. */
 	subagentAgentDir?: string;
+	rustSymbols?: RustSymbols;
 	/** Models to cycle through with Ctrl+P (from --models flag) */
 	scopedModels?: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
 	/** Resource loader for extensions, skills, prompts, themes, context files, and system prompt */
@@ -476,6 +478,8 @@ export class AgentSession {
 	private _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
 	private _subagentAgentDir: string;
+	private readonly rustSymbols: RustSymbols;
+	private readonly ownsRustSymbols: boolean;
 	private _disabledSubagents = new Set<string>();
 	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
 	private _cwd: string;
@@ -533,6 +537,10 @@ export class AgentSession {
 		this._customTools = config.customTools ?? [];
 		this._subagentAgentDir = config.subagentAgentDir ?? getAgentDir();
 		this._cwd = config.cwd;
+		this.ownsRustSymbols = !config.rustSymbols;
+		this.rustSymbols =
+			config.rustSymbols ??
+			new RustSymbols(this._cwd, this._subagentAgentDir, () => this.settingsManager.isProjectTrusted());
 		this._modelRuntime = config.modelRuntime;
 		this._cacheWarmer = config.cacheWarmer;
 		if (this._cacheWarmer) {
@@ -1485,6 +1493,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		if (this.ownsRustSymbols) this.rustSymbols.dispose();
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -2282,17 +2291,34 @@ export class AgentSession {
 			notify(`${name} is unavailable in this session's tool selection.`, "warning");
 			return true;
 		}
-		if (/^model(?:\s|$)/u.test(action)) {
-			const runner = this._extensionRunner;
+		if (name === "readsubagent" && /^rust(?:\s|$)/u.test(action)) {
 			try {
-				const message = await configureSubagentModel(
-					{ name, cwd: this._cwd, parentAgentDir: this._subagentAgentDir },
-					action.slice("model".length).trim(),
-					runner.hasUI()
-						? (title, choices) =>
-								showSubagentModelPicker(title, choices, runner.getUIContext(), this._extensionMode)
-						: undefined,
-				);
+				notify(await this.rustSymbols.command(action.slice(4).trim() || "status"));
+			} catch (error) {
+				if (!this._extensionRunner.hasUI()) throw error;
+				notify(error instanceof Error ? error.message : String(error), "warning");
+			}
+			return true;
+		}
+		const setting = /^(model|thinking)(?:\s|$)/u.exec(action)?.[1];
+		if (setting) {
+			const runner = this._extensionRunner;
+			const profile = { name, cwd: this._cwd, parentAgentDir: this._subagentAgentDir };
+			const argument = action.slice(setting.length).trim();
+			const ui = runner.hasUI() ? runner.getUIContext() : undefined;
+			try {
+				const message =
+					setting === "thinking"
+						? await configureSubagentThinking(
+								profile,
+								argument,
+								ui && ((title, choices) => ui.select(title, choices)),
+							)
+						: await configureSubagentModel(
+								profile,
+								argument,
+								ui && ((title, choices) => showSubagentModelPicker(title, choices, ui, this._extensionMode)),
+							);
 				if (message) notify(message);
 			} catch (error) {
 				if (!runner.hasUI()) throw error;
@@ -2315,7 +2341,7 @@ export class AgentSession {
 			case "status":
 				break;
 			default:
-				notify(`Usage: /${name} [on|off|toggle|status|model [<provider/model>|default]]`, "warning");
+				notify(`Usage: /${name} ${subagentArgumentHint(name)}`, "warning");
 				return true;
 		}
 		notify(`${name}: ${this.getActiveToolNames().includes(name) ? "on" : "off"}`);
@@ -3851,6 +3877,7 @@ export class AgentSession {
 		if (!this._baseToolsOverride) {
 			for (const tool of createSubagentTools(() => ({
 				agentDir: this._subagentAgentDir,
+				rustSymbols: this.rustSymbols,
 				cwd: this._cwd,
 				model: this.model,
 				persist: this.sessionFile !== undefined,

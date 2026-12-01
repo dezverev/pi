@@ -775,7 +775,7 @@ export class SettingsManager {
 		return this.settings.defaultThinkingLevel;
 	}
 
-	setDefaultThinkingLevel(level: ThinkingLevel): void {
+	setDefaultThinkingLevel(level: ThinkingLevel | undefined): void {
 		this.globalSettings.defaultThinkingLevel = level;
 		this.markModified("defaultThinkingLevel");
 		this.save();

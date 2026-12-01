@@ -23,6 +23,7 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/readsubagent [on\|off\|toggle\|status]` | Control the non-debug scout |
 | `/vettingagents [on\|off\|toggle\|status]` | Control the three-lens reviewer |
 | `/visual-critic [on\|off\|toggle\|status]` | Control the independent visual reviewer |
+| `/<subagent> thinking [level\|default]` | Pick, set, or reset that role’s default thinking level |
 
 See [Built-in Subagents](subagents.md) for defaults, role profiles, and inputs.
 
