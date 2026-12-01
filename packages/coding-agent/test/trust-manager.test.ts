@@ -36,55 +36,22 @@ describe("ProjectTrustStore", () => {
 		expect(store.get(childDir)).toBe(true);
 	});
 
-	it("detects trust-requiring project resources", () => {
-		const originalHome = process.env.HOME;
-		process.env.HOME = tempDir;
-		try {
-			mkdirSync(join(tempDir, ".pi", "agent"), { recursive: true });
-			mkdirSync(join(tempDir, ".agents", "skills"), { recursive: true });
-			expect(hasTrustRequiringProjectResources(tempDir)).toBe(false);
-			expect(hasTrustRequiringProjectResources(cwd)).toBe(false);
+	it("detects trust-requiring resources only in the working directory's .pi", () => {
+		mkdirSync(join(tempDir, ".pi", "agent"), { recursive: true });
+		expect(hasTrustRequiringProjectResources(tempDir)).toBe(false);
 
-			writeFileSync(join(tempDir, ".pi", "settings.json"), "{}");
-			expect(hasTrustRequiringProjectResources(tempDir)).toBe(true);
-			rmSync(join(tempDir, ".pi", "settings.json"), { force: true });
+		writeFileSync(join(tempDir, ".pi", "settings.json"), "{}");
+		expect(hasTrustRequiringProjectResources(tempDir)).toBe(true);
+		expect(hasTrustRequiringProjectResources(cwd)).toBe(false);
 
-			mkdirSync(join(cwd, ".pi"), { recursive: true });
-			writeFileSync(join(cwd, ".pi", "settings.json"), "{}");
-			expect(hasTrustRequiringProjectResources(cwd)).toBe(true);
-
-			rmSync(join(cwd, ".pi"), { recursive: true, force: true });
-			mkdirSync(join(cwd, ".agents", "skills"), { recursive: true });
-			expect(hasTrustRequiringProjectResources(cwd)).toBe(true);
-		} finally {
-			if (originalHome === undefined) {
-				delete process.env.HOME;
-			} else {
-				process.env.HOME = originalHome;
-			}
-		}
+		mkdirSync(join(cwd, ".pi", "skills"), { recursive: true });
+		expect(hasTrustRequiringProjectResources(cwd)).toBe(true);
 	});
 
-	// Regression test for https://github.com/earendil-works/pi/issues/10488
-	it("ignores the user .agents/skills dir when HOME differs only by case on Windows", () => {
-		const originalHome = process.env.HOME;
-		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
-		const mixedCaseHome = join(tempDir, "Home");
-		const projectDir = join(mixedCaseHome, "project");
-		mkdirSync(join(mixedCaseHome, ".agents", "skills"), { recursive: true });
-		mkdirSync(projectDir, { recursive: true });
-		process.env.HOME = mixedCaseHome.toLowerCase();
-		Object.defineProperty(process, "platform", { value: "win32" });
-		try {
-			expect(hasTrustRequiringProjectResources(projectDir)).toBe(false);
-		} finally {
-			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
-			if (originalHome === undefined) {
-				delete process.env.HOME;
-			} else {
-				process.env.HOME = originalHome;
-			}
-		}
+	it("does not require trust for .agents/skills in the working directory or its ancestors", () => {
+		mkdirSync(join(tempDir, ".agents", "skills"), { recursive: true });
+		mkdirSync(join(cwd, ".agents", "skills"), { recursive: true });
+		expect(hasTrustRequiringProjectResources(cwd)).toBe(false);
 	});
 
 	// Regression test for https://github.com/earendil-works/pi/issues/10488

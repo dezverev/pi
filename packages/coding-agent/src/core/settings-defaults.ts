@@ -31,6 +31,7 @@ export const SETTINGS_DEFAULTS = {
 	collapseChangelog: false,
 	enableInstallTelemetry: true,
 	enableAnalytics: false,
+	disableSkills: false,
 	enableSkillCommands: true,
 	terminal: {
 		showImages: true,

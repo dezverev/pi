@@ -11,6 +11,8 @@
 - Prefer concrete behavior and small illustrations over abstract summaries, dense terminology, or unexplained lists of changes.
 - When the user asks a question, answer it first before making edits or running implementation commands.
 - When responding to user feedback or an analysis, explicitly say whether you agree or disagree before saying what you changed.
+- Act on clear requests in the same turn. An explicit decision or answer to a clarification is direction to proceed. Continue through routine edits, tests, and low-risk fixes without asking again; pause only for a genuine blocker, unresolved consequential decision, or separately required authorization.
+- Deliver the requested behavior without cutting requirements or adding unrequested options, placeholder work, or tooling. Use focused tests and a real-path check where practical. Report what was actually verified and stop at the agreed finish line.
 
 ## Code Quality
 
@@ -23,7 +25,8 @@
 - In `packages/coding-agent`, resolve package assets through helpers in `src/config.ts`. Do not use `__dirname` directly; the helpers account for source checkouts, npm installations, and standalone binaries.
 - Never remove or downgrade code to fix type errors from outdated deps; upgrade the dep instead.
 - Use only erasable TypeScript syntax (Node strip-only mode) in code checked by the root config (`packages/*/src`, `packages/*/test`, `packages/coding-agent/examples`): no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`, or other constructs needing JS emit. Use explicit fields with constructor assignments.
-- Always ask before removing functionality or code that appears intentional.
+- Ask before removing intentional functionality or code unless the user has already explicitly authorized that removal.
+- Automatically discover skills only in Pi's project and agent configuration directories. Do not scan other harnesses' directories; external skills must be explicitly selected in Pi.
 - Do not preserve backward compatibility unless the user asks for it.
 - Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add defaults to `DEFAULT_EDITOR_KEYBINDINGS` or `DEFAULT_APP_KEYBINDINGS` so they stay configurable.
 - Never modify `packages/ai/src/models.generated.ts` directly; update the catalog definitions in `packages/ai/catalog/` instead (see its README), then regenerate. Including the resulting `models.generated.ts` diff is always OK, even if regeneration includes unrelated upstream model metadata changes. The generated model data in `packages/ai/src/providers/data/` is gitignored: never stage it, and don't look for it in git history.

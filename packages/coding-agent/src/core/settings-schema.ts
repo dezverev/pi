@@ -329,6 +329,13 @@ export const SettingsSchema = Type.Object(
 			Type.Array(Type.String(), { description: "Local prompt template file paths or directories." }),
 		),
 		themes: Type.Optional(Type.Array(Type.String(), { description: "Local theme file paths or directories." })),
+		disableSkills: Type.Optional(
+			Type.Boolean({
+				description:
+					"Disable all skill loading, including explicit and extension-provided skill paths. Agent-directory setting only.",
+				default: SETTINGS_DEFAULTS.disableSkills,
+			}),
+		),
 		enableSkillCommands: Type.Optional(
 			Type.Boolean({
 				description: "Register skills as /skill:name commands.",

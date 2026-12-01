@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Added an agent-directory `disableSkills` setting that disables all skill loading, including explicitly configured and extension-provided skills.
+
+### Removed
+
+- Removed automatic skill discovery from project and user `.agents/skills/` directories. Pi still discovers skills from its own configuration directories and supports explicit skill paths.
+- Removed `CLAUDE.md` and `CLAUDE.MD` as fallback context files. `AGENTS.md` and `AGENTS.override.md` still load as before.
+
 ## [1.5.2] - 2026-11-10
 
 ### New Features

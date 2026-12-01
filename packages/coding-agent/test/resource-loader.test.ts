@@ -543,25 +543,31 @@ Content`,
 		it("should ignore context file candidates that are directories", async () => {
 			mkdirSync(join(cwd, "AGENTS.override.md"));
 			mkdirSync(join(cwd, "AGENTS.md"));
-			writeFileSync(join(cwd, "CLAUDE.md"), "Fallback instructions");
 			const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
 
 			const loader = new DefaultResourceLoader({ cwd, agentDir });
 			await loader.reload();
 
-			expect(loader.getAgentsFiles().agentsFiles).toContainEqual({
-				path: join(cwd, "CLAUDE.md"),
-				content: "Fallback instructions",
-			});
+			expect(loader.getAgentsFiles().agentsFiles).toEqual([]);
 			expect(consoleError).not.toHaveBeenCalledWith(expect.stringContaining(join(cwd, "AGENTS.md")));
 			expect(consoleError).not.toHaveBeenCalledWith(expect.stringContaining(join(cwd, "AGENTS.override.md")));
 			consoleError.mockRestore();
 		});
 
+		it.each(["CLAUDE.md", "CLAUDE.MD"])("should not discover %s as a context file", async (name) => {
+			for (const dir of [agentDir, tempDir, cwd]) {
+				writeFileSync(join(dir, name), "Instructions for a different harness.");
+			}
+
+			const loader = new DefaultResourceLoader({ cwd, agentDir });
+			await loader.reload();
+
+			expect(loader.getAgentsFiles().agentsFiles).toEqual([]);
+		});
+
 		it("should skip context file discovery when noContextFiles is true", async () => {
 			writeFileSync(join(cwd, "AGENTS.override.md"), "# Override Guidelines\n\nBe helpful.");
 			writeFileSync(join(cwd, "AGENTS.md"), "# Project Guidelines\n\nBe helpful.");
-			writeFileSync(join(cwd, "CLAUDE.md"), "# Claude Guidelines\n\nBe helpful.");
 
 			const loader = new DefaultResourceLoader({ cwd, agentDir, noContextFiles: true });
 			await loader.reload();
@@ -971,6 +977,47 @@ Content`,
 		});
 	});
 
+	describe("global disableSkills setting", () => {
+		it("should clear loaded skills on reload and reject explicit and extension skill paths", async () => {
+			const projectDir = join(cwd, ".pi");
+			const skillDir = join(cwd, ".agents", "skills", "fixture");
+			mkdirSync(join(projectDir, "extensions"), { recursive: true });
+			mkdirSync(skillDir, { recursive: true });
+			const skillPath = join(skillDir, "SKILL.md");
+			writeFileSync(skillPath, "---\nname: fixture\ndescription: A skill fixture\n---\nSkill text");
+			writeFileSync(join(cwd, "AGENTS.md"), "Keep ordinary guidance.");
+			writeFileSync(join(projectDir, "extensions", "fixture.ts"), "export default function() {}");
+			writeFileSync(join(projectDir, "settings.json"), JSON.stringify({ disableSkills: true }));
+			const skillsOverride = vi.fn((result: ReturnType<DefaultResourceLoader["getSkills"]>) => result);
+			const loader = new DefaultResourceLoader({ cwd, agentDir, additionalSkillPaths: [skillPath], skillsOverride });
+			await loader.reload();
+			expect(loader.getSkills().skills.map((skill) => skill.name)).toContain("fixture");
+			expect(skillsOverride).toHaveBeenCalled();
+			skillsOverride.mockClear();
+
+			writeFileSync(join(projectDir, "settings.json"), JSON.stringify({ disableSkills: false }));
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ disableSkills: true }));
+			await loader.reload();
+			loader.extendResources({
+				skillPaths: [
+					{
+						path: skillPath,
+						metadata: { source: "extension:fixture", scope: "temporary", origin: "top-level" },
+					},
+				],
+			});
+			expect(loader.getSkills()).toEqual({ skills: [], diagnostics: [] });
+			expect(skillsOverride).not.toHaveBeenCalled();
+			expect(loader.getExtensions().extensions.some((extension) => extension.path.endsWith("fixture.ts"))).toBe(
+				true,
+			);
+			expect(loader.getAgentsFiles().agentsFiles).toContainEqual({
+				path: join(cwd, "AGENTS.md"),
+				content: "Keep ordinary guidance.",
+			});
+		});
+	});
+
 	describe("override functions", () => {
 		it("should apply skillsOverride", async () => {
 			const injectedSkill: Skill = {
@@ -1360,11 +1407,8 @@ export default function(pi: ExtensionAPI) {
 		});
 
 		it("should only skip the same filename, not a differently named context file", () => {
-			// The repo tracks CLAUDE.md; the worktree adds an AGENTS.md, which
-			// loadContextFileFromDir prefers. The main repo's CLAUDE.md is nobody's
-			// duplicate, so dropping it would lose its content entirely.
 			const { main, worktree, worktreeSrc } = setupNestedWorktree();
-			writeFileSync(join(main, "CLAUDE.md"), "main repo instructions");
+			writeFileSync(join(main, "AGENTS.override.md"), "main repo instructions");
 			writeFileSync(join(worktree, "AGENTS.md"), "worktree instructions");
 
 			const files = loadProjectContextFiles({ cwd: worktreeSrc, agentDir });
