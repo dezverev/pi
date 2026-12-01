@@ -17,7 +17,7 @@
 let
   nodejs = nodejs_22;
   packageJson = lib.importJSON (source + "/packages/coding-agent/package.json");
-  # Lockfile root used by the pi.dev installer. It pins the coding agent's
+  # Lockfile root for pinned zzpi installs. It pins the coding agent's
   # runtime dependency tree and is kept in sync with package-lock.json by
   # `npm run check`.
   installLock = source + "/packages/coding-agent/install-lock";
@@ -83,7 +83,7 @@ let
       "node_modules/@earendil-works/pi-agent-core" = workspacePackages + "/agent.tgz";
       "node_modules/@earendil-works/pi-ai" = workspacePackages + "/ai.tgz";
       "node_modules/@earendil-works/pi-codemode" = workspacePackages + "/codemode.tgz";
-      "node_modules/@earendil-works/pi-coding-agent" = workspacePackages + "/coding-agent.tgz";
+      "node_modules/${packageJson.name}" = workspacePackages + "/coding-agent.tgz";
       "node_modules/@earendil-works/pi-mcp" = workspacePackages + "/mcp.tgz";
       "node_modules/@earendil-works/pi-schema" = workspacePackages + "/schema.tgz";
       "node_modules/@earendil-works/pi-telemetry" = workspacePackages + "/telemetry.tgz";
@@ -92,7 +92,7 @@ let
   };
 in
 stdenv.mkDerivation {
-  pname = "pi";
+  pname = packageJson.piConfig.name;
   inherit (packageJson) version;
   src = installLock;
   inherit npmDeps;
@@ -124,8 +124,8 @@ stdenv.mkDerivation {
     # find npm for package installs; append it so that shells started by the
     # bash tool keep the user's node/npm (e.g. from mise or nvm). fd, ripgrep,
     # and the clipboard tools are Pi's own dependencies and take precedence.
-    makeWrapper ${nodejs}/bin/node "$out/bin/pi" \
-      --add-flags "$out/lib/pi/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" \
+    makeWrapper ${nodejs}/bin/node "$out/bin/${packageJson.piConfig.name}" \
+      --add-flags "$out/lib/pi/node_modules/${packageJson.name}/dist/bundle/cli.js" \
       --suffix PATH : ${lib.makeBinPath [ nodejs ]} \
       --prefix PATH : ${
         lib.makeBinPath (
@@ -146,7 +146,7 @@ stdenv.mkDerivation {
   doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
-    test "$("$out/bin/pi" --version)" = "${packageJson.version}"
+    test "$("$out/bin/${packageJson.piConfig.name}" --version)" = "${packageJson.version}"
     # Load host-platform TUI helpers directly so missing native dependencies
     # fail the build rather than silently disabling clipboard support.
     ${nodejs}/bin/node -e \
@@ -165,9 +165,9 @@ stdenv.mkDerivation {
 
   meta = {
     description = packageJson.description;
-    homepage = "https://pi.dev";
+    homepage = "https://github.com/dezverev/pi";
     license = lib.licenses.mit;
-    mainProgram = "pi";
+    mainProgram = packageJson.piConfig.name;
     platforms = [
       "aarch64-darwin"
       "aarch64-linux"

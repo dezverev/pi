@@ -1,4 +1,5 @@
 import { backgroundAnsi, foregroundAnsi, isAppleTerminalSession, rgbColor } from "@earendil-works/pi-tui";
+import { APP_NAME } from "../../../config.ts";
 import { theme } from "../theme/theme.ts";
 
 const CORAL = rgbColor(228, 138, 122);
@@ -30,11 +31,12 @@ export function piLogoLines(): [string, string] {
  * misaligns the half blocks, so it gets the text wordmark instead.
  */
 export function supportsPiLogo(): boolean {
-	return !isAppleTerminalSession();
+	return APP_NAME === "pi" && !isAppleTerminalSession();
 }
 
-/** Text fallback for the logo: "Pi" with the logo's coral and yellow. */
+/** Text wordmark used by rebrands and terminals that cannot render the Pi logo. */
 export function piWordmark(): string {
+	if (APP_NAME !== "pi") return theme.fg("accent", APP_NAME);
 	const mode = theme.getColorMode();
 	return `${foregroundAnsi(CORAL, mode)}P${RESET}${foregroundAnsi(YELLOW, mode)}i${RESET}`;
 }

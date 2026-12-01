@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { installConsumer, packageConsumerDirectoryName, smokeTestNpmConsumer } from "./local-package-install.mjs";
 import { produceArtifactSet } from "./package-artifacts.mjs";
-import { codingAgentName, smokeTestCodingAgent } from "./coding-agent-smoke.mjs";
+import { codingAgentBin, codingAgentName, smokeTestCodingAgent } from "./coding-agent-smoke.mjs";
 import { execNpmSync } from "./npm-command.mjs";
 
 function printUsage() {
@@ -52,19 +52,18 @@ function buildBunBinaryRelease(targetDirectory, archiveDirectory) {
 	return platform;
 }
 
-function createPiShim(installDirectory) {
+function createCliShim(installDirectory) {
 	const binDirectory = join(installDirectory, "node_modules", ".bin");
 	if (process.platform === "win32") {
-		if (existsSync(join(binDirectory, "pi.cmd"))) {
-			writeFileSync(join(installDirectory, "pi.cmd"), '@ECHO off\r\n"%~dp0node_modules\\.bin\\pi.cmd" %*\r\n');
-			writeFileSync(join(installDirectory, "pi.ps1"), '& "$PSScriptRoot/node_modules/.bin/pi.ps1" @args\n');
-			return;
-		}
-		writeFileSync(join(installDirectory, "pi.cmd"), '@ECHO off\r\n"%~dp0node_modules\\.bin\\pi.exe" %*\r\n');
-		writeFileSync(join(installDirectory, "pi.ps1"), '& "$PSScriptRoot/node_modules/.bin/pi.exe" @args\n');
+		const cmd = `${codingAgentBin}.cmd`;
+		const ps1 = `${codingAgentBin}.ps1`;
+		const exe = `${codingAgentBin}.exe`;
+		const hasScripts = existsSync(join(binDirectory, cmd));
+		writeFileSync(join(installDirectory, cmd), `@ECHO off\r\n"%~dp0node_modules\\.bin\\${hasScripts ? cmd : exe}" %*\r\n`);
+		writeFileSync(join(installDirectory, ps1), `& "$PSScriptRoot/node_modules/.bin/${hasScripts ? ps1 : exe}" @args\n`);
 		return;
 	}
-	symlinkSync(join("node_modules", ".bin", "pi"), join(installDirectory, "pi"));
+	symlinkSync(join("node_modules", ".bin", codingAgentBin), join(installDirectory, codingAgentBin));
 }
 
 const { values } = parseArgs({
@@ -124,12 +123,12 @@ if (!options.skipInstall) {
 			smokeTestNpmConsumer({ artifactSet, directory, packageName: pkg.name });
 			if (pkg.name === codingAgentName) smokeTestCodingAgent(directory);
 		}
-		createPiShim(nodeInstallDirectory);
+		createCliShim(nodeInstallDirectory);
 
 		if (!options.skipBunInstall) {
 			installConsumer({ artifactSet, directory: bunInstallDirectory, packageManager: "bun", packageNames: [codingAgentName] });
 			smokeTestCodingAgent(bunInstallDirectory, "bun");
-			createPiShim(bunInstallDirectory);
+			createCliShim(bunInstallDirectory);
 		}
 	} finally {
 		rmSync(validationRoot, { force: true, recursive: true });
@@ -146,17 +145,17 @@ if (!options.skipInstall) {
 	console.log(`  ${binaryDirectory}`);
 	console.log(`  ${join(outDir, `pi-${binaryPlatform}.${String(binaryPlatform).startsWith("windows-") ? "zip" : "tar.gz"}`)}`);
 	console.log("\nRun the local Bun binary release from outside the repository:");
-	console.log(`  ${join(binaryDirectory, String(binaryPlatform).startsWith("windows-") ? "pi.exe" : "pi")} --help`);
+	console.log(`  ${join(binaryDirectory, String(binaryPlatform).startsWith("windows-") ? `${codingAgentBin}.exe` : codingAgentBin)} --help`);
 
 	console.log("\nIsolated npm install:");
 	console.log(`  ${nodeInstallDirectory}`);
 	console.log("\nRun the locally packed npm CLI from outside the repository:");
-	console.log(`  ${join(nodeInstallDirectory, process.platform === "win32" ? "pi.cmd" : "pi")} --help`);
+	console.log(`  ${join(nodeInstallDirectory, process.platform === "win32" ? `${codingAgentBin}.cmd` : codingAgentBin)} --help`);
 
 	if (!options.skipBunInstall) {
 		console.log("\nIsolated Bun package install:");
 		console.log(`  ${bunInstallDirectory}`);
 		console.log("\nRun the locally packed Bun package CLI from outside the repository:");
-		console.log(`  ${join(bunInstallDirectory, process.platform === "win32" ? "pi.cmd" : "pi")} --help`);
+		console.log(`  ${join(bunInstallDirectory, process.platform === "win32" ? `${codingAgentBin}.cmd` : codingAgentBin)} --help`);
 	}
 }

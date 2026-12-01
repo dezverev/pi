@@ -1,10 +1,10 @@
 {
-	"name": "@earendil-works/pi-coding-agent-install",
+	"name": "@dezverev/zzpi-install",
 	"version": "1.5.2",
 	"private": true,
-	"description": "Lockfile root used by the Pi installer and updater.",
+	"description": "Lockfile root for pinned zzpi installs.",
 	"dependencies": {
-		"@earendil-works/pi-coding-agent": "1.5.2"
+		"@dezverev/zzpi": "1.5.2"
 	},
 	"overrides": {
 		"protobufjs": "7.6.6"

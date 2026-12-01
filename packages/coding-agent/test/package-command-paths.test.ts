@@ -25,6 +25,28 @@ import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { handlePackageCommand } from "../src/package-manager-cli.ts";
 import { allowNetwork } from "./test-network-env.ts";
 
+const distribution = vi.hoisted(() => ({ fork: false }));
+
+// Keep exercising the upstream installer and package migration paths on this fork.
+vi.mock("../src/config.ts", async (importOriginal) => {
+	const actual = await importOriginal<Record<string, unknown>>();
+	return {
+		...actual,
+		get APP_NAME() {
+			return distribution.fork ? actual.APP_NAME : "pi";
+		},
+		get PACKAGE_NAME() {
+			return distribution.fork ? actual.PACKAGE_NAME : "@earendil-works/pi-coding-agent";
+		},
+		get IS_ZZPI() {
+			return distribution.fork;
+		},
+		get ENV_SELF_UPDATE_COMMAND() {
+			return distribution.fork ? actual.ENV_SELF_UPDATE_COMMAND : "PI_SELF_UPDATE_COMMAND";
+		},
+	};
+});
+
 describe("package commands", () => {
 	let tempDir: string;
 	let agentDir: string;
@@ -165,6 +187,7 @@ if (process.platform !== "win32") fs.chmodSync(piPath, 0o755);
 	});
 
 	afterEach(() => {
+		distribution.fork = false;
 		vi.unstubAllGlobals();
 		vi.unstubAllEnvs();
 		vi.restoreAllMocks();
@@ -893,6 +916,35 @@ process.exit(${exitCode});
 		process.env.PATH = `${binDir}${delimiter}${originalPath ?? ""}`;
 		return { scriptPath, recordPath };
 	}
+
+	it("does not run upstream update commands or use upstream installer metadata in zzpi", async () => {
+		distribution.fork = true;
+		const targetVersion = getNewerPatchVersion();
+		const { managedRoot, npmRecordPath } = prepareManagedInstall(targetVersion);
+		const { scriptPath, recordPath } = prepareSelfUpdateCommand(targetVersion);
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ selfUpdateCommand: [originalExecPath, scriptPath] }),
+		);
+		vi.stubEnv("PI_SELF_UPDATE_COMMAND", "pi-wrapper upgrade");
+		vi.stubEnv("ZZPI_SELF_UPDATE_COMMAND", undefined);
+		const fetchMock = vi.fn(async () =>
+			Response.json({ packageName: "@earendil-works/pi-coding-agent", version: targetVersion }),
+		);
+		vi.stubGlobal("fetch", fetchMock);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		await expect(runPackageCommandDirectly(["update", "zzpi"])).resolves.toBeUndefined();
+
+		expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+			"https://registry.npmjs.org/%40dezverev%2Fzzpi/latest",
+			expect.anything(),
+		);
+		expect(errorSpy.mock.calls.flat().join("\n")).toContain(`Update @dezverev/zzpi@${targetVersion}`);
+		expect(readFileSync(join(managedRoot, "current-version"), "utf8")).toBe(`${VERSION}\n`);
+		expect(existsSync(recordPath)).toBe(false);
+		expect(existsSync(npmRecordPath)).toBe(false);
+	});
 
 	it("runs PI_SELF_UPDATE_COMMAND instead of the managed update and the selfUpdateCommand setting", async () => {
 		const targetVersion = getNewerPatchVersion();

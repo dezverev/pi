@@ -9,6 +9,12 @@ import {
 } from "../src/utils/version-check.ts";
 import { allowNetwork } from "./test-network-env.ts";
 
+// The upstream response format remains covered separately from the fork's registry response.
+vi.mock("../src/config.ts", async (importOriginal) => ({
+	...(await importOriginal<Record<string, unknown>>()),
+	IS_ZZPI: false,
+}));
+
 const originalSkipVersionCheck = process.env.PI_SKIP_VERSION_CHECK;
 
 beforeEach(() => {

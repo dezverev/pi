@@ -335,11 +335,14 @@ export function getSelfUpdateCommand(
 }
 
 /**
- * The self-update command configured by the user: `PI_SELF_UPDATE_COMMAND` (whitespace-separated
- * argv, no quoting), else the global `selfUpdateCommand` setting. Overrides install-method detection.
+ * The user-configured self-update command, from a whitespace-separated environment variable
+ * (no quoting) or a settings value. Overrides install-method detection.
  */
-export function getConfiguredSelfUpdateArgv(setting: string[] | undefined): string[] | undefined {
-	const fromEnv = process.env.PI_SELF_UPDATE_COMMAND?.trim().split(/\s+/).filter(Boolean);
+export function getConfiguredSelfUpdateArgv(
+	setting: string[] | undefined,
+	envName = "PI_SELF_UPDATE_COMMAND",
+): string[] | undefined {
+	const fromEnv = process.env[envName]?.trim().split(/\s+/).filter(Boolean);
 	if (fromEnv?.length) return fromEnv;
 	return setting?.length ? setting : undefined;
 }
@@ -368,7 +371,8 @@ export function getSelfUpdateUnavailableInstruction(
 	const method = detectInstallMethod();
 	const target = normalizeSelfUpdatePackageTarget(updatePackageTarget);
 	if (method === "bun-binary") {
-		return `Download from: https://github.com/earendil-works/pi/releases/latest`;
+		const repo = IS_ZZPI ? "dezverev/pi" : "earendil-works/pi";
+		return `Download from: https://github.com/${repo}/releases/latest`;
 	}
 	const command = getSelfUpdateCommandForMethod(method, packageName, target, npmCommand);
 	// Path-based detection also matches installs that only live under a package manager's directory,
@@ -605,10 +609,13 @@ export const APP_NAME: string = piConfigName || "pi";
 export const APP_TITLE: string = piConfigName ? APP_NAME : "π";
 export const CONFIG_DIR_NAME: string = pkg.piConfig?.configDir || ".pi";
 export const VERSION: string = pkg.version || "0.0.0";
+export const IS_ZZPI = PACKAGE_NAME === "@dezverev/zzpi";
+export const ENV_SELF_UPDATE_COMMAND = IS_ZZPI ? "ZZPI_SELF_UPDATE_COMMAND" : "PI_SELF_UPDATE_COMMAND";
 
-// e.g., PI_CODING_AGENT_DIR or TAU_CODING_AGENT_DIR
-export const ENV_AGENT_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR`;
-export const ENV_SESSION_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_SESSION_DIR`;
+// zzpi shares Pi's config directory and the existing overrides for its location.
+const dataEnvPrefix = IS_ZZPI ? "PI" : APP_NAME.toUpperCase();
+export const ENV_AGENT_DIR = `${dataEnvPrefix}_CODING_AGENT_DIR`;
+export const ENV_SESSION_DIR = `${dataEnvPrefix}_CODING_AGENT_SESSION_DIR`;
 
 export function expandTildePath(path: string): string {
 	return normalizePath(path);

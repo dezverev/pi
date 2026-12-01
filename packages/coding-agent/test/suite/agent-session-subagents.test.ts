@@ -8,13 +8,20 @@ import {
 	getCurrentTools,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { setKeybindings, TuiMainScreen } from "@earendil-works/pi-tui";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { VirtualTerminal } from "../../../tui/test/virtual-terminal.ts";
 import type { AgentSession } from "../../src/core/agent-session.ts";
+import type { ExtensionUIContext } from "../../src/core/extensions/index.ts";
+import { KeybindingsManager } from "../../src/core/keybindings.ts";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "../../src/core/subagents/names.ts";
+import { ToolExecutionComponent } from "../../src/modes/interactive/components/tool-execution.ts";
+import { initTheme, theme } from "../../src/modes/interactive/theme/theme.ts";
+import { stripAnsi } from "../../src/utils/ansi.ts";
 import { createHarness, createTestUiContext, getToolResult, type Harness } from "./harness.ts";
 
 const PNG = Buffer.from(
@@ -42,7 +49,7 @@ describe("built-in subagents", () => {
 			models: [
 				{ id: "parent", input: ["text"] },
 				{ id: "scout", input: ["text"], reasoning: true },
-				{ id: "vetter", input: ["text"] },
+				{ id: "vetter", name: "Granite Large", input: ["text"] },
 				{ id: "critic", input: ["text", "image"] },
 			],
 		});
@@ -117,12 +124,12 @@ describe("built-in subagents", () => {
 		});
 		expect(session.getAllTools().find(({ name }) => name === "readsubagent")?.sourceInfo.source).toBe("builtin");
 		expect(session.getActiveToolNames()).toEqual(["read", "readsubagent", "vettingagents"]);
-		expect(session.systemPrompt).toContain("Never use readsubagent for debugging");
+		expect(session.systemPrompt).toContain("Use readsubagent first for initial context in unfamiliar repo areas");
 		await session.prompt("/readsubagent off");
 		await session.reload();
 		await session.prompt("/readsubagent status");
 		expect(session.getActiveToolNames()).toEqual(["read", "vettingagents"]);
-		expect(session.systemPrompt).not.toContain("Never use readsubagent for debugging");
+		expect(session.systemPrompt).not.toContain("Use readsubagent first for initial context in unfamiliar repo areas");
 		await session.prompt("/visual-critic on");
 		await session.prompt("/readsubagent toggle");
 		expect(session.getActiveToolNames()).toEqual(["read", "vettingagents", "readsubagent"]);
@@ -133,6 +140,87 @@ describe("built-in subagents", () => {
 			"readsubagent: on",
 		]);
 		expect(session.messages).toEqual([]);
+	});
+
+	test("filters the scout picker by provider and display name, then uses its selection only for the scout", async () => {
+		const path = join(profile("readsubagent", "scout", { defaultThinkingLevel: "low" }), "settings.json");
+		const run = await start();
+		const provider = harness.getModel().provider;
+		initTheme("dark");
+		const keys = new KeybindingsManager();
+		setKeybindings(keys);
+		const tui = new TuiMainScreen(new VirtualTerminal());
+		const custom: ExtensionUIContext["custom"] = (factory) =>
+			new Promise((resolve, reject) => {
+				void Promise.resolve(factory(tui, theme, keys, resolve))
+					.then((component) => {
+						const render = () => stripAnsi(component.render(100).join("\n"));
+						expect(render()).toContain("Select model for readsubagent");
+						expect(render()).toContain("Type to filter");
+						expect(render()).toContain(`${provider}/scout`);
+						component.handleInput?.("~");
+						expect(render()).toContain("No matches");
+						component.handleInput?.("\x7f");
+						for (const char of `${provider} granite`) component.handleInput?.(char);
+						expect(render()).not.toContain(`${provider}/scout`);
+						expect(render()).toContain(`→ ${provider}/vetter`);
+						component.handleInput?.("\r");
+					})
+					.catch(reject);
+			});
+		const notify = vi.fn();
+		await run.session.bindExtensions({ mode: "tui", uiContext: createTestUiContext({ custom, notify }) });
+
+		await run.session.prompt("/readsubagent model");
+		expect(notify).toHaveBeenCalledWith(`readsubagent model: ${provider}/vetter (saved for future runs)`, "info");
+		expect(run.session.model?.id).toBe("parent");
+		expect(run.session.messages).toEqual([]);
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+			defaultProvider: provider,
+			defaultModel: "vetter",
+			defaultThinkingLevel: "low",
+		});
+		expect(JSON.parse(readFileSync(join(agentDir, "subagents", "vettingagents", "settings.json"), "utf8"))).toEqual({
+			defaultProvider: provider,
+			defaultModel: "vetter",
+		});
+
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Where is the entry point?" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("See src/index.ts"),
+			fauxAssistantMessage("Scout done"),
+		]);
+		await run.session.prompt("use the scout");
+		expect(getToolResult(run, "readsubagent")).toMatchObject({
+			details: { status: "completed", model: `${provider}/vetter` },
+		});
+		expect(run.session.model?.id).toBe("parent");
+	});
+
+	test("limits the critic picker to image models, preserves the choice on cancel, and supports reset", async () => {
+		const path = join(agentDir, "subagents", "visual-critic", "settings.json");
+		const { session } = await start();
+		const original = readFileSync(path, "utf8");
+		const select = vi.fn(async () => undefined);
+		const notify = vi.fn();
+		await session.bindExtensions({ uiContext: createTestUiContext({ select, notify }) });
+
+		await session.prompt("/visual-critic model");
+		expect(select).toHaveBeenCalledExactlyOnceWith(
+			"Select model for visual-critic",
+			[`${harness.getModel().provider}/critic`, "Use automatic model selection"],
+			undefined,
+		);
+		await session.prompt("/visual-critic model scout");
+		expect(notify).toHaveBeenCalledWith(
+			'visual-critic: model "scout" is not available in the child profile.',
+			"warning",
+		);
+		expect(readFileSync(path, "utf8")).toBe(original);
+		await session.prompt("/visual-critic model default");
+		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({});
 	});
 
 	test("uses independent profile settings, extensions and context and persists a scout transcript", async () => {
@@ -156,16 +244,23 @@ describe("built-in subagents", () => {
 		const requests: TranscriptContext[] = [];
 		run.setResponses([
 			fauxAssistantMessage("parent history marker"),
-			fauxAssistantMessage(
-				[
-					fauxToolCall("readsubagent", {
-						question: "Where is the entry point?",
-						path: "src",
-						lineRanges: ["src/index.ts:1-20"],
-					}),
-				],
-				{ stopReason: "toolUse" },
-			),
+			(context) => {
+				const prompt = getCurrentSystemPrompt(context.messages);
+				expect(prompt).toContain("including at the start of a debugging task");
+				expect(prompt).toContain("Before broad parent reads or searches, ask a narrow source question");
+				expect(prompt).toContain("Use vettingagents for adversarial verification of high-value docs, plans");
+				expect(prompt).toContain("When the project's visual gate requires independent review");
+				return fauxAssistantMessage(
+					[
+						fauxToolCall("readsubagent", {
+							question: "Which files and symbols implement the normal preferences reload path?",
+							path: "src",
+							lineRanges: ["src/index.ts:1-20"],
+						}),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
 			(context) => {
 				requests.push(context);
 				return fauxAssistantMessage([fauxToolCall("profile_tool", {})], { stopReason: "toolUse" });
@@ -177,14 +272,18 @@ describe("built-in subagents", () => {
 			fauxAssistantMessage("Scout done"),
 		]);
 		await run.session.prompt("keep this private to the parent");
-		await run.session.prompt("use the scout");
+		await run.session.prompt("Preferences disappear after a reload. Find the cause.");
 		expect(requests).toHaveLength(2);
 		expect(tools(requests[0])).toEqual(["read", "grep", "find", "profile_tool"]);
-		expect(getCurrentSystemPrompt(requests[0].messages)).toContain("Scout context only");
-		expect(getCurrentSystemPrompt(requests[0].messages)).toContain("Scout instructions only");
+		const scoutPrompt = getCurrentSystemPrompt(requests[0].messages);
+		expect(scoutPrompt).toContain("Scout context only");
+		expect(scoutPrompt).toContain("Scout instructions only");
+		expect(scoutPrompt).toContain("Source orientation is allowed at the start of a debugging task");
+		expect(scoutPrompt).toContain("Refuse requests to diagnose a failure");
 		expect(JSON.stringify(requests)).not.toMatch(
-			/Parent-only repository context|parent history marker|keep this private/,
+			/Parent-only repository context|parent history marker|keep this private|Preferences disappear/,
 		);
+		expect(task(requests[0])).toContain("normal preferences reload path");
 		expect(task(requests[0])).toContain("src/index.ts:1-20");
 		const result = getToolResult(run, "readsubagent");
 		expect(result.isError).toBe(false);
@@ -199,6 +298,99 @@ describe("built-in subagents", () => {
 		expect(existsSync(transcript.sessionFile)).toBe(true);
 		expect(readFileSync(transcript.sessionFile, "utf8")).toContain("independent-tool");
 	});
+
+	test("renders the live scout model and progress and restores reported usage and child history from the saved result", async () => {
+		const run = await start({ persist: true });
+		initTheme("dark");
+		setKeybindings(new KeybindingsManager({ "app.tools.expand": "ctrl+r" }));
+		const tui = new TuiMainScreen(new VirtualTerminal());
+		const name = "readsubagent";
+		const args = { question: "Where are preferences read?", paths: ["src", "config"] };
+		const call = fauxToolCall(name, args);
+		const tool = run.session.getToolDefinition(name);
+		const makeCard = () => new ToolExecutionComponent(name, call.id, args, {}, tool, tui, root);
+		const render = (card: ToolExecutionComponent) => stripAnsi(card.render(120).join("\n"));
+		const live = makeCard();
+		const frames: string[] = [];
+		run.session.subscribe((event) => {
+			if (event.type !== "tool_execution_update" || event.toolName !== name) return;
+			live.updateResult({ ...event.partialResult, isError: false }, true);
+			frames.push(render(live));
+		});
+		const childPath = "child-only-path.txt";
+		writeFileSync(join(root, childPath), "settings are loaded here");
+		run.setResponses([
+			fauxAssistantMessage([call], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("read", { path: childPath })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("**Settings reload** is handled by the preferences module."),
+			(context) => {
+				const result = context.messages.find(
+					(message) => message.role === "toolResult" && message.toolName === name,
+				);
+				expect(result && contentText(result.content)).not.toContain(childPath);
+				return fauxAssistantMessage("Use the preferences module.");
+			},
+		]);
+		await run.session.prompt("Find the settings loader.");
+
+		expect(frames[0]).toContain(`${harness.getModel().provider}/scout`);
+		expect(frames[0]).toContain("2 paths");
+		expect(frames[0]).toContain(args.question);
+		expect(
+			frames.some((frame) => frame.includes("1 turn(s), 1 tool call(s)") && frame.includes("running read")),
+		).toBe(true);
+		const result = getToolResult(run, name);
+		expect(result.isError).toBe(false);
+		const sessionFile = run.session.sessionFile;
+		if (!sessionFile) throw new Error("Missing saved session");
+		const saved = SessionManager.open(sessionFile)
+			.getEntries()
+			.find(
+				(entry) =>
+					entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === name,
+			);
+		if (saved?.type !== "message" || saved.message.role !== "toolResult")
+			throw new Error("Missing saved scout result");
+		const resumed = makeCard();
+		resumed.updateResult(saved.message, false);
+		expect(render(resumed)).toContain("completed · faux/scout");
+		expect(render(resumed)).toContain("Settings reload is handled");
+		expect(render(resumed)).toMatch(
+			/tokens: 2 turns; reported (?:input [\d,]+, )?output [\d,]+, cache read [\d,]+, cache write [\d,]+, last ctx [\d,]+/,
+		);
+		expect(render(resumed)).toContain("Stored tool-call history: 1 call");
+		expect(render(resumed).toLowerCase()).toContain("ctrl+r");
+		expect(render(resumed)).not.toContain(childPath);
+		resumed.setExpanded(true);
+		expect(render(resumed)).toContain(`read (done): {"path":"${childPath}"}`);
+	});
+
+	test.each(["failed", "aborted", "timeout"] as const)(
+		"shows a %s subagent outcome without implying it passed",
+		async (status) => {
+			const { session } = await start();
+			initTheme("dark");
+			const name = "visual-critic";
+			const card = new ToolExecutionComponent(
+				name,
+				"review",
+				{ brief: "Review the interface", captures: ["current.png"], references: ["reference.png"] },
+				{},
+				session.getToolDefinition(name),
+				new TuiMainScreen(new VirtualTerminal()),
+				root,
+			);
+			card.updateResult({
+				content: [{ type: "text", text: "No complete review" }],
+				details: { status, model: "faux/critic" },
+				isError: true,
+			});
+			const output = stripAnsi(card.render(120).join("\n"));
+			expect(output).toContain(`✗ visual-critic ${status} · faux/critic`);
+			expect(output).toContain("No complete review");
+			expect(output).not.toContain("✓ visual-critic");
+		},
+	);
 
 	test("runs three fresh lenses, and the nested scout uses its own profile", async () => {
 		const run = await start();
@@ -250,8 +442,25 @@ describe("built-in subagents", () => {
 			lenses: Array.from({ length: 3 }, () => ({
 				status: "completed",
 				model: `${harness.getModel().provider}/vetter`,
+				usage: { turns: expect.any(Number) },
 			})),
 		});
+		initTheme("dark");
+		const card = new ToolExecutionComponent(
+			"vettingagents",
+			result.toolCallId,
+			{ task: "Verify the plan" },
+			{},
+			run.session.getToolDefinition("vettingagents"),
+			new TuiMainScreen(new VirtualTerminal()),
+			root,
+		);
+		card.updateResult(result);
+		const output = stripAnsi(card.render(120).join("\n"));
+		expect(output).toContain("Research / grounding completed · faux/vetter");
+		expect(output).toContain("Feasibility against the live tree completed · faux/vetter");
+		expect(output).toContain("Consistency / severity completed · faux/vetter");
+		expect(output).toContain("tokens (all lenses): 4 turns");
 	});
 
 	test("returns other lenses' evidence and an error when one lens fails", async () => {
@@ -325,6 +534,8 @@ describe("built-in subagents", () => {
 			isError: false,
 			details: {
 				isolated: true,
+				model: `${harness.getModel().provider}/critic`,
+				usage: { turns: 1 },
 				images: [
 					{ label: "Candidate 1", path: capture },
 					{ label: "Positive reference 1", path: reference },

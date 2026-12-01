@@ -58,6 +58,7 @@ import {
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
+import { showSubagentModelPicker } from "../modes/interactive/components/subagent-model-selector.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
@@ -142,6 +143,7 @@ import {
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
 import { parseSubagentCommand, subagentName } from "./subagents/names.ts";
+import { configureSubagentModel } from "./subagents/profile.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
 	buildSystemPrompt,
@@ -2177,7 +2179,7 @@ export class AgentSession {
 		const preflightResult = options?.preflightResult;
 		// Commands can run immediately, even during streaming, without submitting a model prompt.
 		if (expandPromptTemplates && text.startsWith("/")) {
-			if (this._tryExecuteSubagentCommand(text) || (await this._tryExecuteExtensionCommand(text))) {
+			if ((await this._tryExecuteSubagentCommand(text)) || (await this._tryExecuteExtensionCommand(text))) {
 				// Command executed, no prompt to send
 				preflightResult?.("handled");
 				return;
@@ -2269,7 +2271,7 @@ export class AgentSession {
 		return { messageType: "user", prompt: expandedText, images: currentImages };
 	}
 
-	private _tryExecuteSubagentCommand(text: string): boolean {
+	private async _tryExecuteSubagentCommand(text: string): Promise<boolean> {
 		const command = parseSubagentCommand(text);
 		if (!command) return false;
 		const { name, action } = command;
@@ -2278,6 +2280,24 @@ export class AgentSession {
 			this._extensionUIContext?.notify(message, level);
 		if (!this._toolRegistry.has(name)) {
 			notify(`${name} is unavailable in this session's tool selection.`, "warning");
+			return true;
+		}
+		if (/^model(?:\s|$)/u.test(action)) {
+			const runner = this._extensionRunner;
+			try {
+				const message = await configureSubagentModel(
+					{ name, cwd: this._cwd, parentAgentDir: this._subagentAgentDir },
+					action.slice("model".length).trim(),
+					runner.hasUI()
+						? (title, choices) =>
+								showSubagentModelPicker(title, choices, runner.getUIContext(), this._extensionMode)
+						: undefined,
+				);
+				if (message) notify(message);
+			} catch (error) {
+				if (!runner.hasUI()) throw error;
+				notify(error instanceof Error ? error.message : String(error), "warning");
+			}
 			return true;
 		}
 		const active = this.getActiveToolNames();
@@ -2295,7 +2315,7 @@ export class AgentSession {
 			case "status":
 				break;
 			default:
-				notify(`Usage: /${name} [on|off|toggle|status]`, "warning");
+				notify(`Usage: /${name} [on|off|toggle|status|model [<provider/model>|default]]`, "warning");
 				return true;
 		}
 		notify(`${name}: ${this.getActiveToolNames().includes(name) ? "on" : "off"}`);

@@ -1,4 +1,5 @@
 import { compare, valid } from "semver";
+import { IS_ZZPI, PACKAGE_NAME } from "../config.ts";
 import { fetchWithRetry } from "./management-http.ts";
 import { getPiUserAgent } from "./pi-user-agent.ts";
 
@@ -55,7 +56,7 @@ export async function getLatestPiRelease(
 	if (process.env.PI_OFFLINE) return undefined;
 
 	const response = await fetchWithRetry(
-		LATEST_VERSION_URL,
+		IS_ZZPI ? `https://registry.npmjs.org/${encodeURIComponent(PACKAGE_NAME)}/latest` : LATEST_VERSION_URL,
 		{
 			headers: {
 				"User-Agent": getPiUserAgent(currentVersion),
@@ -76,6 +77,11 @@ export async function getLatestPiRelease(
 	};
 	if (typeof data.version !== "string" || !data.version.trim()) {
 		return undefined;
+	}
+	// Registry responses can select a version, not redirect the updater to another package.
+	if (IS_ZZPI) {
+		const version = valid(data.version.trim());
+		return version ? { version, packageName: PACKAGE_NAME } : undefined;
 	}
 	const packageName =
 		typeof data.packageName === "string" && data.packageName.trim() ? data.packageName.trim() : undefined;

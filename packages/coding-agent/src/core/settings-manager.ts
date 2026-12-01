@@ -726,7 +726,7 @@ export class SettingsManager {
 		this.save();
 	}
 
-	setDefaultModelAndProvider(provider: string, modelId: string): void {
+	setDefaultModelAndProvider(provider: string | undefined, modelId: string | undefined): void {
 		this.globalSettings.defaultProvider = provider;
 		this.globalSettings.defaultModel = modelId;
 		this.markModified("defaultProvider");

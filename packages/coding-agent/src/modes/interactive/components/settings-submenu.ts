@@ -1,6 +1,7 @@
 import {
 	type Component,
 	Container,
+	type Focusable,
 	fuzzyFilter,
 	getKeybindings,
 	Input,
@@ -20,6 +21,8 @@ const SUBMENU_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 export interface SelectSubmenuOptions {
 	/** Enable type-to-search fuzzy filtering. */
 	searchable?: boolean;
+	/** Text to search instead of the displayed label and description. */
+	searchText?: (item: SelectItem) => string;
 	/** Override the select list layout (column widths). */
 	layout?: SelectListLayoutOptions;
 }
@@ -28,12 +31,14 @@ export interface SelectSubmenuOptions {
  * Single-step submenu that shows a titled select list.
  * With `searchable: true`, typing filters the list using fuzzy matching.
  */
-export class SelectSubmenu extends Container {
+export class SelectSubmenu extends Container implements Focusable {
+	readonly capturesViewportInput = true;
 	private selectList: SelectList;
 	private listChildIndex: number;
 	private allOptions: SelectItem[];
 	private listLayout: SelectListLayoutOptions;
 	private searchInput: Input | undefined;
+	private searchText: NonNullable<SelectSubmenuOptions["searchText"]>;
 	private onSelectCb: (value: string) => void;
 	private onCancelCb: () => void;
 	private onSelectionChangeCb?: (value: string) => void;
@@ -52,6 +57,7 @@ export class SelectSubmenu extends Container {
 
 		this.allOptions = options;
 		this.listLayout = submenuOptions?.layout ?? SUBMENU_SELECT_LIST_LAYOUT;
+		this.searchText = submenuOptions?.searchText ?? ((item) => `${item.label} ${item.description ?? ""}`);
 		this.onSelectCb = onSelect;
 		this.onCancelCb = onCancel;
 		this.onSelectionChangeCb = onSelectionChange;
@@ -91,8 +97,22 @@ export class SelectSubmenu extends Container {
 		this.addChild(new Text(theme.fg("dim", hint), 0, 0));
 	}
 
+	get focused(): boolean {
+		return this.searchInput?.focused ?? false;
+	}
+
+	set focused(value: boolean) {
+		if (this.searchInput) this.searchInput.focused = value;
+	}
+
 	private buildSelectList(options: SelectItem[], preselect: string): SelectList {
-		const list = new SelectList(options, Math.min(options.length, 10), getSelectListTheme(), this.listLayout);
+		const listTheme = getSelectListTheme();
+		const list = new SelectList(
+			options,
+			Math.min(options.length, 10),
+			{ ...listTheme, noMatch: () => listTheme.noMatch("  No matches") },
+			this.listLayout,
+		);
 
 		const idx = options.findIndex((o) => o.value === preselect);
 		if (idx !== -1) list.setSelectedIndex(idx);
@@ -108,9 +128,7 @@ export class SelectSubmenu extends Container {
 	}
 
 	private applyFilter(query: string): void {
-		const filtered = query
-			? fuzzyFilter(this.allOptions, query, (item) => `${item.label} ${item.description ?? ""}`)
-			: this.allOptions;
+		const filtered = query ? fuzzyFilter(this.allOptions, query, this.searchText) : this.allOptions;
 
 		const newList = this.buildSelectList(filtered, "");
 		this.children[this.listChildIndex] = newList;

@@ -4,9 +4,11 @@ This fork includes three delegation tools. Ask Pi to use a tool or let it pick t
 
 | Tool | Use it for | Default child tools |
 |---|---|---|
-| `readsubagent` | Non-debug codebase scouting, a focused read plan, or a cited factual answer about code, configuration, or docs. Keep debugging and judgment in the parent. | `read`, `grep`, `find`, `ls` |
+| `readsubagent` | Initial source orientation before broad reads, a focused read plan, or a cited factual answer about code, config, or docs. This includes finding relevant files at the start of a bug fix. Keep diagnosis and judgment in the parent. | `read`, `grep`, `find`, `ls` |
 | `vettingagents` | Independent grounding, live-tree feasibility, and consistency/severity reviews of a plan, document, or completed change. Each lens verifies its own evidence. | Scout tools, `bash`, and `readsubagent` for narrow factual lookups |
 | `visual-critic` | A cold review of rendered captures against positive references. | No tools; images are attached directly |
+
+The parent is instructed to call these tools when the task calls for them; the user does not have to name them. For unfamiliar code, start by asking the scout where the subsystem lives and which exact slices to read. Do not ask it what caused the bug or send it diagnostic evidence. Use independent vetting for consequential work, and visual review when the project requires a blind review of rendered changes. These rules do not force every request through all three tools.
 
 Vetting runs three sessions in parallel. Use one full pass and at most one narrow follow-up for blockers after substantial fixes. Leave `maxReportChars` unset unless you need a smaller report: the default is 100,000 characters combined, up to 32,767 per lens. On truncation, verdicts, blockers, and major findings take priority. If a lens fails, the other reports are still returned and the aggregate is marked incomplete. The reviewer's read-only shell policy is an instruction, not a sandbox.
 
@@ -16,9 +18,15 @@ In the terminal, use `/<tool> on`, `/<tool> off`, `/<tool> toggle`, or `/<tool> 
 
 The tools work without zz-plugs or extension discovery in the parent. When migrating, disable the old `readsubagent` and `vettingagents` zz-plugs and the `visual-critic` custom plug so their lifecycle hooks and guidance do not also run. The native visual tool takes structured arguments, not a JSON string in `task`. The built-in scout does not intercept direct reads.
 
+## Read a run
+
+Tool cards show the request scope and the child model once it is resolved. While the child runs, the card shows turns, tool calls, and output size; each vetting lens has its own status. Finished cards show the Markdown report, completion status, and reported token usage and cost when available. The captured-exchange token estimate is labeled separately. Use the configured expand key to see the full report and saved child tool history. That history is not added to the parent model's report.
+
 ## Configure each role
 
-Each role has its own agent directory: `~/.pi/agent/subagents/<tool>/` (under `PI_CODING_AGENT_DIR` when set). Changes apply on the next call. All three vetting lenses use the `vettingagents` profile; a nested scout still uses the `readsubagent` profile.
+Run `/readsubagent model`, `/vettingagents model`, or `/visual-critic model` to open a picker for that role. Type to filter by provider, model ID, or model name, just like `/model`. The picker shows models available to the child profile, with image-capable models only for the critic. Use `/<tool> model <provider/model>` to select directly or `/<tool> model default` to clear the choice. The selection does not change the parent model.
+
+Each role has its own agent directory: `~/.pi/agent/subagents/<tool>/` (under `PI_CODING_AGENT_DIR` when set). The picker saves the role's `defaultProvider` and `defaultModel` there, across projects using that agent directory. Changes apply on the next call. All three vetting lenses use the `vettingagents` profile; a nested scout still uses the `readsubagent` profile.
 
 Use normal Pi configuration files in the role directory:
 

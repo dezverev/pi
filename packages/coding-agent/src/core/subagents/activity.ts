@@ -1,0 +1,89 @@
+import { contentText } from "@earendil-works/pi-ai";
+import type { AgentSessionEvent } from "../agent-session.ts";
+import { estimateTokens } from "../compaction/index.ts";
+import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../usage-totals.ts";
+
+export interface ChildToolCall {
+	id: string;
+	name: string;
+	args: unknown;
+	status: "running" | "done";
+	isError: boolean;
+}
+
+export interface ChildUsage extends UsageTotals {
+	turns: number;
+	lastContextTokens: number;
+	estimatedInput: number;
+	estimatedOutput: number;
+}
+
+export interface ChildActivity {
+	model?: string;
+	toolCalls: ChildToolCall[];
+	usage: ChildUsage;
+	latestOutputChars: number;
+}
+
+/** Tracks child activity for progress and saved tool details, separately from the model-visible report. */
+export function createChildActivity() {
+	const calls = new Map<string, ChildToolCall>();
+	const usage: ChildUsage = {
+		...createUsageTotals(),
+		turns: 0,
+		lastContextTokens: 0,
+		estimatedInput: 0,
+		estimatedOutput: 0,
+	};
+	let model: string | undefined;
+	let latestOutputChars = 0;
+
+	return {
+		selectModel(reference: string) {
+			model = reference;
+		},
+		record(event: AgentSessionEvent): boolean {
+			switch (event.type) {
+				case "tool_execution_start":
+					calls.set(event.toolCallId, {
+						id: event.toolCallId,
+						name: event.toolName,
+						args: event.args,
+						status: "running",
+						isError: false,
+					});
+					return true;
+				case "tool_execution_end": {
+					const call = calls.get(event.toolCallId);
+					if (!call) return false;
+					calls.set(event.toolCallId, { ...call, status: "done", isError: event.isError });
+					return true;
+				}
+				case "message_end": {
+					const message = event.message;
+					if (message.role === "assistant") {
+						usage.turns++;
+						usage.lastContextTokens = message.usage.totalTokens;
+						addUsageToTotals(usage, message.usage);
+						usage.estimatedOutput += estimateTokens(message);
+						model = `${message.provider}/${message.responseModel ?? message.model}`;
+						latestOutputChars = contentText(message.content, "").trim().length;
+						return true;
+					}
+					if (message.role === "user" || message.role === "toolResult")
+						usage.estimatedInput += estimateTokens(message);
+					if (message.role === "toolResult" && message.usage) addUsageToTotals(usage, message.usage);
+					return false;
+				}
+				case "entry_appended":
+					if (event.entry.type === "usage") addUsageToTotals(usage, event.entry.usage);
+					return false;
+				default:
+					return false;
+			}
+		},
+		snapshot(): ChildActivity {
+			return { model, toolCalls: [...calls.values()], usage: { ...usage }, latestOutputChars };
+		},
+	};
+}

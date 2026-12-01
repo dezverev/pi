@@ -48,7 +48,7 @@ const localConfig = mergeConfig(
 	baseConfig,
 	defineConfig({
 		resolve: {
-			alias: [{ find: /^@earendil-works\/pi-coding-agent$/, replacement: workspaceSourcePaths.codingAgentIndex }],
+			alias: [{ find: /^@dezverev\/zzpi$/, replacement: workspaceSourcePaths.codingAgentIndex }],
 		},
 	}),
 );

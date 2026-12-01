@@ -22,8 +22,8 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "model", description: "Select model (opens selector UI)", argumentHint: "<provider/model>" },
 	...SUBAGENT_NAMES.map((name) => ({
 		name,
-		description: `Control the ${name} tool`,
-		argumentHint: "[on|off|toggle|status]",
+		description: `Toggle ${name} or select its model`,
+		argumentHint: "[on|off|toggle|status|model [<provider/model>|default]]",
 	})),
 	{ name: "tree", description: "Navigate session tree (switch branches)" },
 	{ name: "thinking", description: "Set thinking level", argumentHint: "<level>" },

@@ -7,6 +7,16 @@
 - Added an agent-directory `disableSkills` setting that disables all skill loading, including explicitly configured and extension-provided skills.
 - Added native `readsubagent`, `vettingagents`, and `visual-critic` tools with independent Pi profiles and slash-command toggles.
 
+### Changed
+
+- Install the fork as `@dezverev/zzpi` and launch it with `zzpi` alongside upstream `pi`. Both use the existing `.pi` setup by default.
+
+### Fixed
+
+- Restored `/<subagent> model` with a searchable picker that saves the model for a built-in subagent without changing the parent model.
+- Restored the built-in subagent workflow guidance: scout unfamiliar source before broad reads, vet consequential work, and call the visual critic when the project requires it.
+- Restored subagent run cards with the model used, live progress, formatted reports, expandable child tool history, and token usage.
+
 ### Removed
 
 - Removed automatic skill discovery from project and user `.agents/skills/` directories. Pi still discovers skills from its own configuration directories and supports explicit skill paths.

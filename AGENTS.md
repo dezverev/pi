@@ -17,6 +17,7 @@
 ## Code Quality
 
 - Read files in full before wide-ranging changes, before editing files you have not fully inspected, and when asked to investigate or audit. Do not rely on search snippets for broad changes.
+- Before porting or replacing a working plugin, follow the [plugin migration guide](docs/guidelines/how-to-not-be-a-retard-by-rewriting-working-plugins.md). Preserve its routing rules and user controls, not just its tool registration.
 - No `any` unless absolutely necessary.
 - No runtime checks of values whose types TypeScript already guarantees (no `typeof`/`instanceof`/`Array.isArray`/shape guards on typed parameters, typed callback results or typed declarations). Validate only at decided trust boundaries (wire input, schema-checked arguments and params).
 - Inline single-line helpers that have only one call site.
@@ -25,7 +26,7 @@
 - In `packages/coding-agent`, resolve package assets through helpers in `src/config.ts`. Do not use `__dirname` directly; the helpers account for source checkouts, npm installations, and standalone binaries.
 - Never remove or downgrade code to fix type errors from outdated deps; upgrade the dep instead.
 - Use only erasable TypeScript syntax (Node strip-only mode) in code checked by the root config (`packages/*/src`, `packages/*/test`, `packages/coding-agent/examples`): no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`, or other constructs needing JS emit. Use explicit fields with constructor assignments.
-- Ask before removing intentional functionality or code unless the user has already explicitly authorized that removal.
+- Research existing behavior before choosing an implementation. Do not take shortcuts that drop working functionality. Ask before removing intentional functionality or code unless the user has already explicitly authorized it. See [preserving working functionality](docs/guidelines/how-to-not-be-a-retard-by-dropping-working-functionality.md).
 - Automatically discover skills only in Pi's project and agent configuration directories. Do not scan other harnesses' directories; external skills must be explicitly selected in Pi.
 - Do not preserve backward compatibility unless the user asks for it.
 - Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add defaults to `DEFAULT_EDITOR_KEYBINDINGS` or `DEFAULT_APP_KEYBINDINGS` so they stay configurable.

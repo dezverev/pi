@@ -1,20 +1,14 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { type Api, type AssistantMessage, contentText, type ImageContent, type Model } from "@earendil-works/pi-ai";
-import { builtInExtensions } from "../../extensions/index.ts";
-import { loadMcpConfig } from "../../extensions/mcp/config.ts";
-import { createMcpExtension } from "../../extensions/mcp/index.ts";
-import { McpOAuthCredentialStore } from "../../extensions/mcp/oauth.ts";
-import { createAgentSessionServices } from "../agent-session-services.ts";
-import { FileAuthStorageBackend } from "../auth-storage.ts";
 import { emitSessionShutdownEvent } from "../extensions/runner.ts";
-import { ModelRuntime } from "../model-runtime.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
-import { SettingsManager } from "../settings-manager.ts";
+import type { SettingsManager } from "../settings-manager.ts";
+import { type ChildActivity, createChildActivity } from "./activity.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
+import { getSubagentModels, loadSubagentProfile } from "./profile.ts";
 
 export interface ChildEnvironment {
 	agentDir: string;
@@ -24,15 +18,15 @@ export interface ChildEnvironment {
 	blockImages: boolean;
 }
 
-export type ChildResult = {
-	model?: string;
+export type ChildResult = ChildActivity & {
 	sessionFile?: string;
-	toolCalls: { name: string; isError: boolean }[];
 	isolated: boolean;
+	durationMs: number;
+	stopReason?: AssistantMessage["stopReason"];
 } & (
-	| { status: "completed"; text: string }
-	| { status: "failed" | "aborted" | "timeout" | "loop_detected"; text: string }
-);
+		| { status: "completed"; text: string }
+		| { status: "failed" | "aborted" | "timeout" | "loop_detected"; text: string }
+	);
 
 interface ChildTask {
 	name: SubagentName;
@@ -52,58 +46,32 @@ export async function runChildAgent(
 	task: ChildTask,
 	environment: ChildEnvironment,
 	parentSignal?: AbortSignal,
-	onProgress?: (text: string) => void,
+	onProgress?: (activity: ChildActivity) => void,
 ): Promise<ChildResult> {
 	const timeout = AbortSignal.timeout((task.name === "visual-critic" ? 5 : 30) * 60_000);
 	const signal = parentSignal ? AbortSignal.any([timeout, parentSignal]) : timeout;
-	const toolCalls: ChildResult["toolCalls"] = [];
+	const activity = createChildActivity();
+	const startedAt = performance.now();
 	try {
 		signal.throwIfAborted();
 		const cwd = resolve(environment.cwd, task.cwd ?? ".");
 		if (!(await stat(cwd)).isDirectory()) throw new Error(`Not a directory: ${cwd}`);
-		const agentDir = join(environment.agentDir, "subagents", task.name);
-		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-		const modelRuntime = await ModelRuntime.create({
-			authPath: profileFile(agentDir, environment.agentDir, "auth.json"),
-			modelsPath: profileFile(agentDir, environment.agentDir, "models.json"),
+		const services = await loadSubagentProfile({
+			name: task.name,
+			cwd,
+			parentAgentDir: environment.agentDir,
+			instructions: task.instructions,
 			signal,
 		});
-		const services = await createAgentSessionServices({
-			cwd,
-			agentDir,
-			modelRuntime,
+		const { agentDir, modelRuntime, settingsManager } = services;
+		const model = selectModel(
+			task.name,
+			getSubagentModels(task.name, modelRuntime),
 			settingsManager,
-			resourceLoaderOptions: {
-				extensionFactories: builtInExtensions.map((extension) =>
-					extension.name === "mcp"
-						? {
-								...extension,
-								name: "mcp",
-								factory: createMcpExtension({
-									loadConfig: () => loadMcpConfig({ agentDir, cwd, projectTrusted: false }),
-									credentials: new McpOAuthCredentialStore(
-										new FileAuthStorageBackend(join(agentDir, "mcp-auth.json")),
-										agentDir,
-									),
-									logPath: join(agentDir, "mcp.log"),
-								}),
-							}
-						: extension,
-				),
-				noContextFiles: true,
-				agentsFilesOverride: () => ({ agentsFiles: loadProfileContext(agentDir) }),
-				systemPromptOverride: (configured) => configured ?? task.instructions,
-			},
-		});
-		signal.throwIfAborted();
-		const loadErrors = [
-			...settingsManager.drainErrors().map(({ error }) => error.message),
-			...services.diagnostics.filter(({ type }) => type === "error").map(({ message }) => message),
-			...services.resourceLoader.getExtensions().errors.map(({ error }) => error),
-			modelRuntime.getError(),
-		].filter(Boolean);
-		if (loadErrors.length) throw new Error(loadErrors.join("\n"));
-		const model = selectModel(task.name, modelRuntime, settingsManager, environment.model);
+			environment.model,
+		);
+		activity.selectModel(`${model.provider}/${model.id}`);
+		onProgress?.(activity.snapshot());
 		if (task.images && (environment.blockImages || settingsManager.getBlockImages())) {
 			throw new Error("Images are blocked by Pi settings; no visual review was performed.");
 		}
@@ -131,8 +99,7 @@ export async function runChildAgent(
 		let interrupted: { status: "failed" | "loop_detected"; text: string } | undefined;
 		const repeated = createLoopCheck();
 		const unsubscribe = session.subscribe((event) => {
-			if (event.type === "tool_execution_end") toolCalls.push({ name: event.toolName, isError: event.isError });
-			if (event.type === "tool_execution_start") onProgress?.(`${task.name}: ${event.toolName}`);
+			if (activity.record(event)) onProgress?.(activity.snapshot());
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				final = event.message;
 				if (repeated(final)) {
@@ -167,10 +134,11 @@ export async function runChildAgent(
 				loader.getExtensions().extensions.every((extension) => extension.path.startsWith("builtin:"));
 			await session.prompt(task.prompt, { expandPromptTemplates: false, images: task.images });
 			const details = {
-				model: final ? `${final.provider}/${final.model}` : `${model.provider}/${model.id}`,
+				...activity.snapshot(),
 				sessionFile: session.sessionFile,
-				toolCalls,
 				isolated,
+				durationMs: performance.now() - startedAt,
+				stopReason: final?.stopReason,
 			};
 			if (signal.aborted) return { ...details, ...abortResult(timeout) };
 			if (interrupted) return { ...details, ...interrupted };
@@ -192,8 +160,9 @@ export async function runChildAgent(
 		}
 	} catch (error) {
 		return {
-			toolCalls,
+			...activity.snapshot(),
 			isolated: false,
+			durationMs: performance.now() - startedAt,
 			...(signal.aborted
 				? abortResult(timeout)
 				: { status: "failed", text: error instanceof Error ? error.message : String(error) }),
@@ -201,36 +170,20 @@ export async function runChildAgent(
 	}
 }
 
-function profileFile(agentDir: string, parentDir: string, file: string): string {
-	const own = join(agentDir, file);
-	return existsSync(own) ? own : join(parentDir, file);
-}
-
-function loadProfileContext(agentDir: string): { path: string; content: string }[] {
-	const path = ["AGENTS.override.md", "AGENTS.md"].map((file) => join(agentDir, file)).find(existsSync);
-	return path ? [{ path, content: readFileSync(path, "utf8") }] : [];
-}
-
 function selectModel(
 	name: SubagentName,
-	runtime: ModelRuntime,
+	available: readonly Model<Api>[],
 	settings: SettingsManager,
 	parent?: Model<Api>,
 ): Model<Api> {
 	const provider = settings.getDefaultProvider();
 	const id = settings.getDefaultModel();
-	const available = runtime.getAvailableSnapshot();
-	const isEligible = (model: Model<Api>) => name !== "visual-critic" || model.input.includes("image");
 	const find = (provider: string, id: string) =>
 		available.find((model) => model.provider === provider && model.id === id);
 	const model =
 		id || provider
-			? available.find(
-					(model) => (!provider || model.provider === provider) && (!id || model.id === id) && isEligible(model),
-				)
-			: [find("openai", "gpt-6.2-sol"), parent && find(parent.provider, parent.id)].find(
-					(candidate) => candidate && isEligible(candidate),
-				);
+			? available.find((model) => (!provider || model.provider === provider) && (!id || model.id === id))
+			: (find("openai", "gpt-6.2-sol") ?? (parent && find(parent.provider, parent.id)));
 	if (!model)
 		throw new Error(
 			`${name}: no available ${name === "visual-critic" ? "vision-capable " : ""}model${id || provider ? ` matching ${[provider, id].filter(Boolean).join("/")}` : ""}. Set defaultProvider and defaultModel in the role's settings.json.`,

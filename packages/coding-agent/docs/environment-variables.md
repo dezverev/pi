@@ -74,7 +74,7 @@ When disabled, Pi removes inherited values for these variables so nested Pi proc
 
 ## Pi Process Configuration
 
-These variables are read by Pi itself:
+These variables are read by Pi itself. zzpi keeps the Pi config and session directory overrides (`PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR`). It uses `ZZPI_SELF_UPDATE_COMMAND` instead of `PI_SELF_UPDATE_COMMAND` or the shared `selfUpdateCommand` setting, so the upstream updater is not run by the fork.
 
 | Variable | Description |
 |----------|-------------|

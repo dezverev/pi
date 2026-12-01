@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export const codingAgentName = "@earendil-works/pi-coding-agent";
+export const codingAgentName = "@dezverev/zzpi";
+export const codingAgentBin = "zzpi";
 
 export function smokeTestCodingAgent(directory, runtime = process.execPath) {
 	const packageDir = join(directory, "node_modules", codingAgentName);
@@ -18,7 +19,6 @@ export function smokeTestCodingAgent(directory, runtime = process.execPath) {
 		LOCALAPPDATA: home,
 		XDG_CONFIG_HOME: home,
 		XDG_CACHE_HOME: home,
-		PI_CODING_AGENT_DIR: join(home, ".pi", "agent"),
 		PI_OFFLINE: "1",
 		PI_TELEMETRY: "0",
 	};
@@ -27,13 +27,22 @@ export function smokeTestCodingAgent(directory, runtime = process.execPath) {
 	}
 	try {
 		writeFileSync(entry, `import assert from "node:assert/strict";
-import { createAgentSession, SessionManager, ModelRuntime } from "${codingAgentName}";
+import { join } from "node:path";
+import { createAgentSession, getAgentDir, SessionManager, ModelRuntime } from "${codingAgentName}";
+assert.equal(getAgentDir(), process.env.PI_CODING_AGENT_DIR || join(process.env.HOME, ".pi", "agent"));
 assert.equal(typeof createAgentSession, "function");
 assert.equal(typeof SessionManager.inMemory, "function");
 assert.equal(typeof ModelRuntime.create, "function");
 `);
 		execFileSync(runtime, [entry], { cwd: directory, env, stdio: ["inherit", "pipe", "pipe"], timeout: 30_000 });
-		for (const cli of new Set([manifest.bin.pi, "dist/cli.js"])) {
+		execFileSync(runtime, [entry], {
+			cwd: directory,
+			env: { ...env, PI_CODING_AGENT_DIR: join(home, "existing-agent") },
+			stdio: ["inherit", "pipe", "pipe"],
+			timeout: 30_000,
+		});
+		const cliPaths = new Set([manifest.bin[codingAgentBin], "dist/cli.js"]);
+		for (const cli of cliPaths) {
 			const output = execFileSync(runtime, [join(packageDir, cli), "--version"], {
 				cwd: directory,
 				encoding: "utf8",

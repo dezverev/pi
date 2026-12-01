@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { installConsumer } from "./local-package-install.mjs";
 import { produceArtifactSet } from "./package-artifacts.mjs";
-import { codingAgentName, smokeTestCodingAgent } from "./coding-agent-smoke.mjs";
+import { codingAgentBin, codingAgentName, smokeTestCodingAgent } from "./coding-agent-smoke.mjs";
 
 function writePackage(directory, manifest, files) {
 	mkdirSync(directory, { recursive: true });
@@ -24,7 +24,7 @@ function createFixture(t, { importUndeclared = false } = {}) {
 	mkdirSync(repoRoot, { recursive: true });
 	writeFileSync(join(repoRoot, "package.json"), '{"name":"fixture","private":true}\n');
 	writePackage(
-		join(repoRoot, "packages", codingAgentName.split("/")[1]),
+		join(repoRoot, "packages", "coding-agent"),
 		{
 			name: codingAgentName,
 			version: "1.0.0",
@@ -33,10 +33,12 @@ function createFixture(t, { importUndeclared = false } = {}) {
 			types: "./dist/index.d.ts",
 			exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } },
 			files: ["dist"],
-			bin: { pi: "dist/bundle/cli.js" },
+			bin: { [codingAgentBin]: "dist/bundle/cli.js" },
 		},
 		{
 			"dist/index.js": `${importUndeclared ? 'import "@earendil-works/undeclared";' : ""}
+import { join } from "node:path";
+export function getAgentDir() { return process.env.PI_CODING_AGENT_DIR ?? join(process.env.HOME, ".pi", "agent"); }
 export function createAgentSession() {}
 export class SessionManager { static inMemory() {} }
 export class ModelRuntime { static create() {} }

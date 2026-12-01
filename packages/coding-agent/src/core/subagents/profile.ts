@@ -1,0 +1,142 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { builtInExtensions } from "../../extensions/index.ts";
+import { loadMcpConfig } from "../../extensions/mcp/config.ts";
+import { createMcpExtension } from "../../extensions/mcp/index.ts";
+import { McpOAuthCredentialStore } from "../../extensions/mcp/oauth.ts";
+import { createAgentSessionServices } from "../agent-session-services.ts";
+import { FileAuthStorageBackend } from "../auth-storage.ts";
+import { findExactModelReferenceMatch } from "../model-resolver.ts";
+import { ModelRuntime } from "../model-runtime.ts";
+import { SettingsManager } from "../settings-manager.ts";
+import type { SubagentName } from "./names.ts";
+
+interface SubagentProfileOptions {
+	name: SubagentName;
+	cwd: string;
+	parentAgentDir: string;
+	instructions?: string;
+	signal?: AbortSignal;
+}
+
+export interface SubagentModelChoice {
+	reference: string;
+	model?: Model<Api>;
+}
+
+const AUTOMATIC_MODEL = "Use automatic model selection";
+
+/** Pick and save a child profile's default model without changing the parent session. */
+export async function configureSubagentModel(
+	options: SubagentProfileOptions,
+	reference: string,
+	pick?: (title: string, choices: SubagentModelChoice[]) => Promise<string | undefined>,
+): Promise<string | undefined> {
+	const { name, cwd, parentAgentDir } = options;
+	if (!reference && !pick) throw new Error(`Use /${name} model <provider/model> or /${name} model default.`);
+
+	const agentDir = join(parentAgentDir, "subagents", name);
+	const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+	checkProfileErrors(settings);
+	if (reference === "default") return persistModel(name, settings);
+
+	const { modelRuntime } = await loadSubagentProfile(options, settings);
+	const models = getSubagentModels(name, modelRuntime);
+	if (reference) {
+		const model = findExactModelReferenceMatch(reference, models);
+		if (!model) throw new Error(`${name}: model "${reference}" is not available in the child profile.`);
+		return persistModel(name, settings, model);
+	}
+
+	const choices = new Map(models.map((model) => [`${model.provider}/${model.id}`, model]));
+	const current = `${settings.getDefaultProvider()}/${settings.getDefaultModel()}`;
+	const labels = [...choices.keys()].sort((a, b) => a.localeCompare(b));
+	if (choices.has(current)) labels.unshift(...labels.splice(labels.indexOf(current), 1));
+	if (labels.length === 0) throw new Error(`${name}: no available models in the child profile.`);
+	const selected = await pick?.(`Select model for ${name}`, [
+		...labels.map((reference) => ({ reference, model: choices.get(reference) })),
+		{ reference: AUTOMATIC_MODEL },
+	]);
+	if (selected === AUTOMATIC_MODEL) return persistModel(name, settings);
+	const model = selected ? choices.get(selected) : undefined;
+	return model ? persistModel(name, settings, model) : undefined;
+}
+
+async function persistModel(name: SubagentName, settings: SettingsManager, model?: Model<Api>): Promise<string> {
+	settings.setDefaultModelAndProvider(model?.provider, model?.id);
+	await settings.flush();
+	checkProfileErrors(settings);
+	return model
+		? `${name} model: ${model.provider}/${model.id} (saved for future runs)`
+		: `${name} model: automatic selection (saved for future runs)`;
+}
+
+/** Load the same trusted role resources and credentials for model selection and child execution. */
+export async function loadSubagentProfile(
+	{ name, cwd, parentAgentDir, instructions, signal }: SubagentProfileOptions,
+	settings?: SettingsManager,
+) {
+	const agentDir = join(parentAgentDir, "subagents", name);
+	const settingsManager = settings ?? SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+	const modelRuntime = await ModelRuntime.create({
+		authPath: profileFile(agentDir, parentAgentDir, "auth.json"),
+		modelsPath: profileFile(agentDir, parentAgentDir, "models.json"),
+		signal,
+	});
+	const services = await createAgentSessionServices({
+		cwd,
+		agentDir,
+		modelRuntime,
+		settingsManager,
+		resourceLoaderOptions: {
+			extensionFactories: builtInExtensions.map((extension) =>
+				extension.name === "mcp"
+					? {
+							...extension,
+							name: "mcp",
+							factory: createMcpExtension({
+								loadConfig: () => loadMcpConfig({ agentDir, cwd, projectTrusted: false }),
+								credentials: new McpOAuthCredentialStore(
+									new FileAuthStorageBackend(join(agentDir, "mcp-auth.json")),
+									agentDir,
+								),
+								logPath: join(agentDir, "mcp.log"),
+							}),
+						}
+					: extension,
+			),
+			noContextFiles: true,
+			agentsFilesOverride: () => ({ agentsFiles: loadProfileContext(agentDir) }),
+			systemPromptOverride: (configured) => configured ?? instructions,
+		},
+	});
+	signal?.throwIfAborted();
+	checkProfileErrors(settingsManager, [
+		...services.diagnostics.filter(({ type }) => type === "error").map(({ message }) => message),
+		...services.resourceLoader.getExtensions().errors.map(({ error }) => error),
+		modelRuntime.getError(),
+	]);
+	return services;
+}
+
+function checkProfileErrors(settings: SettingsManager, extra: (string | undefined)[] = []): void {
+	const errors = [...settings.drainErrors().map(({ error }) => error.message), ...extra].filter(Boolean);
+	if (errors.length) throw new Error(errors.join("\n"));
+}
+
+function profileFile(agentDir: string, parentDir: string, file: string): string {
+	const own = join(agentDir, file);
+	return existsSync(own) ? own : join(parentDir, file);
+}
+
+function loadProfileContext(agentDir: string): { path: string; content: string }[] {
+	const path = ["AGENTS.override.md", "AGENTS.md"].map((file) => join(agentDir, file)).find(existsSync);
+	return path ? [{ path, content: readFileSync(path, "utf8") }] : [];
+}
+
+/** Return the usable models of a role, excluding text-only models for visual review. */
+export function getSubagentModels(name: SubagentName, runtime: ModelRuntime): readonly Model<Api>[] {
+	const available = runtime.getAvailableSnapshot();
+	return name === "visual-critic" ? available.filter((model) => model.input.includes("image")) : available;
+}
