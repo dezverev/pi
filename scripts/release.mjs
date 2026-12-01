@@ -25,7 +25,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { findPackageDirectories } from "./package-workspaces.mjs";
 import { getPublicWorkspacePackages } from "./release-packages.mjs";
-import { hydrateModelCatalogBytes, updateModelCatalogPin } from "./update-model-catalog-pin.mjs";
+import { hydrateModelCatalogBytes, hydratePinnedModelCatalog, updateModelCatalogPin } from "./update-model-catalog-pin.mjs";
 
 const RELEASE_TARGET = process.argv[2];
 const BUMP_TYPES = new Set(["major", "minor", "patch"]);
@@ -101,6 +101,14 @@ const MODEL_CATALOG_PIN = "nix/model-catalog.json";
 // worktree is clean for a rerun.
 async function pinAndBuildWithNewestModelCatalog() {
 	const root = process.cwd();
+	const codingAgent = JSON.parse(readFileSync(join(root, "packages/coding-agent/package.json"), "utf8"));
+	if (codingAgent.name === "@dezverev/zzpi") {
+		console.log("Hydrating the fork's pinned model catalog...");
+		const revision = await hydratePinnedModelCatalog(root);
+		console.log(`  Hydrated model catalog ${revision}`);
+		run("npm run build:offline");
+		return;
+	}
 	const committedPin = readFileSync(MODEL_CATALOG_PIN, "utf8");
 	const restored = `${MODEL_CATALOG_PIN} was restored. Run \`npm run generate:models\` to restore local model data, then rerun the release.`;
 	let revision;

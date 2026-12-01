@@ -93,7 +93,12 @@ const repoRoot = process.cwd();
 const rootPackageJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
 if (rootPackageJson.name !== "pi-monorepo") throw new Error("Run this script from the repository root");
 
-execNpmSync(["run", "generate:models"], { cwd: repoRoot, stdio: "inherit" });
+const packageIdentity = JSON.parse(readFileSync(join(repoRoot, "packages/coding-agent/package.json"), "utf8"));
+if (packageIdentity.name === "@dezverev/zzpi") {
+	execFileSync(process.execPath, [join(repoRoot, "scripts/hydrate-pinned-model-catalog.mjs")], {cwd:repoRoot, stdio:"inherit"});
+} else {
+	execNpmSync(["run", "generate:models"], { cwd: repoRoot, stdio: "inherit" });
+}
 if (!options.skipCheck) execNpmSync(["run", "check"], { cwd: repoRoot, stdio: "inherit" });
 
 const artifactSet = produceArtifactSet({

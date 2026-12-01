@@ -72,6 +72,16 @@ export function hydrateModelCatalogBytes(root, bytes, options = {}) {
 	}
 }
 
+/** Hydrate generated provider data from the immutable Nix pin and verify its digest. */
+export async function hydratePinnedModelCatalog(root) {
+	const pinPath = join(root, "nix/model-catalog.json");
+	const revision = JSON.parse(readFileSync(pinPath, "utf8")).revision;
+	if (typeof revision !== "string" || !REVISION_RE.test(revision)) throw new Error(`Invalid pin in ${pinPath}`);
+	const bytes = await fetchRevision(revision);
+	hydrateModelCatalogBytes(root, bytes);
+	return revision;
+}
+
 /** Return why the catalog cannot hydrate this checkout, or undefined if it can. */
 function hydrationProblem(root, bytes) {
 	try {
