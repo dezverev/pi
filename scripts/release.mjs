@@ -55,6 +55,11 @@ function getVersion() {
 }
 
 function assertPackagesAreRegisteredWithNpm() {
+	const codingAgent = JSON.parse(readFileSync("packages/coding-agent/package.json", "utf8"));
+	if (codingAgent.name === "@dezverev/zzpi") {
+		console.log("Skipping npm registration checks: this fork releases through GitHub.\n");
+		return;
+	}
 	const packageNames = getPublicWorkspacePackages().map((pkg) => pkg.name);
 	const unregisteredPackages = [];
 

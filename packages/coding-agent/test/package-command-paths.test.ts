@@ -928,8 +928,12 @@ process.exit(${exitCode});
 		);
 		vi.stubEnv("PI_SELF_UPDATE_COMMAND", "pi-wrapper upgrade");
 		vi.stubEnv("ZZPI_SELF_UPDATE_COMMAND", undefined);
-		const fetchMock = vi.fn(async () =>
-			Response.json({ packageName: "@earendil-works/pi-coding-agent", version: targetVersion }),
+		const fetchMock = vi.fn(
+			async () =>
+				new Response(null, {
+					status: 302,
+					headers: { location: `https://github.com/dezverev/pi/releases/tag/v${targetVersion}` },
+				}),
 		);
 		vi.stubGlobal("fetch", fetchMock);
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -937,10 +941,10 @@ process.exit(${exitCode});
 		await expect(runPackageCommandDirectly(["update", "zzpi"])).resolves.toBeUndefined();
 
 		expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
-			"https://registry.npmjs.org/%40dezverev%2Fzzpi/latest",
+			"https://github.com/dezverev/pi/releases/latest",
 			expect.anything(),
 		);
-		expect(errorSpy.mock.calls.flat().join("\n")).toContain(`Update @dezverev/zzpi@${targetVersion}`);
+		expect(errorSpy.mock.calls.flat().join("\n")).toContain("Run the zzpi GitHub installer again");
 		expect(readFileSync(join(managedRoot, "current-version"), "utf8")).toBe(`${VERSION}\n`);
 		expect(existsSync(recordPath)).toBe(false);
 		expect(existsSync(npmRecordPath)).toBe(false);

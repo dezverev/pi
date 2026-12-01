@@ -10,7 +10,7 @@ Use Pi [interactively](docs/usage.md), automate it in [print or JSON mode](docs/
 
 ## Getting started
 
-See the [fork's install instructions](https://github.com/dezverev/pi#getting-started). zzpi requires Node.js 22.19 or newer.
+Install the standalone GitHub Release from the [fork's install instructions](https://github.com/dezverev/pi#getting-started). No Node.js or npm installation is required.
 
 Run `zzpi` in your project. It uses existing Pi settings, credentials, sessions, and extensions in `~/.pi/agent` and the project's `.pi/` directory. If you don't already have a provider configured, run `/login` to connect one.
 

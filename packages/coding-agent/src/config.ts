@@ -68,6 +68,26 @@ function makeSelfUpdateCommand(
 	};
 }
 
+/** Build the checksum-verifying GitHub installer command used by managed standalone zzpi binaries. */
+export function getZzpiStandaloneSelfUpdateCommand(version: string, platform = process.platform): SelfUpdateCommand {
+	return platform === "win32"
+		? makeSelfUpdateCommandStep("powershell.exe", [
+				"-NoLogo",
+				"-NoProfile",
+				"-NonInteractive",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-Command",
+				`$env:ZZPI_RELEASE_VERSION='${version.replaceAll("'", "''")}'; iex (Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/dezverev/pi/main/install.ps1').Content`,
+			])
+		: makeSelfUpdateCommandStep("sh", [
+				"-c",
+				`curl -fsSL https://raw.githubusercontent.com/dezverev/pi/main/install.sh | ZZPI_RELEASE_VERSION="$1" sh`,
+				"zzpi-update",
+				version,
+			]);
+}
+
 function makeSelfUpdateCommandStep(command: string, args: string[]): SelfUpdateCommandStep {
 	return {
 		command,
@@ -127,6 +147,9 @@ function getSelfUpdateCommandForMethod(
 	const target = normalizeSelfUpdatePackageTarget(updatePackageTarget);
 	switch (method) {
 		case "bun-binary":
+			if (IS_ZZPI && process.env.ZZPI_INSTALL_ROOT) {
+				return getZzpiStandaloneSelfUpdateCommand(target.installSpec.split("@").at(-1) || "");
+			}
 			return undefined;
 		case "pnpm": {
 			const match = readCommandOutput("pnpm", ["root", "-g"])
@@ -327,7 +350,9 @@ export function getSelfUpdateCommand(
 	updatePackageTarget: SelfUpdatePackageTarget = packageName,
 ): SelfUpdateCommand | undefined {
 	const method = detectInstallMethod();
+	if (IS_ZZPI && packageName === PACKAGE_NAME && method !== "bun-binary") return undefined;
 	const command = getSelfUpdateCommandForMethod(method, packageName, updatePackageTarget, npmCommand);
+	if (method === "bun-binary" && IS_ZZPI && packageName === PACKAGE_NAME) return command;
 	if (!command || !isManagedByGlobalPackageManager(method, packageName, npmCommand) || !isSelfUpdatePathWritable()) {
 		return undefined;
 	}
@@ -370,10 +395,9 @@ export function getSelfUpdateUnavailableInstruction(
 ): string {
 	const method = detectInstallMethod();
 	const target = normalizeSelfUpdatePackageTarget(updatePackageTarget);
-	if (method === "bun-binary") {
-		const repo = IS_ZZPI ? "dezverev/pi" : "earendil-works/pi";
-		return `Download from: https://github.com/${repo}/releases/latest`;
-	}
+	if (IS_ZZPI && packageName === PACKAGE_NAME)
+		return `Run the zzpi GitHub installer again: ${process.platform === "win32" ? "irm https://raw.githubusercontent.com/dezverev/pi/main/install.ps1 | iex" : "curl -fsSL https://raw.githubusercontent.com/dezverev/pi/main/install.sh | sh"}`;
+	if (method === "bun-binary") return `Download from: https://github.com/earendil-works/pi/releases/latest`;
 	const command = getSelfUpdateCommandForMethod(method, packageName, target, npmCommand);
 	// Path-based detection also matches installs that only live under a package manager's directory,
 	// such as a wrapper under PNPM_HOME, so name the package manager only when it owns the install.

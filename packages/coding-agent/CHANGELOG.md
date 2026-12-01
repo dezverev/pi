@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added checksum-verified standalone installers for macOS, Linux, and Windows, plus `zzpi update --self` from GitHub Releases.
 - Added an agent-directory `disableSkills` setting that disables all skill loading, including explicitly configured and extension-provided skills.
 - Added native `readsubagent`, `vettingagents`, and `visual-critic` tools with independent Pi profiles and slash-command toggles.
 - Added per-checkout Rust symbol lookup for the scout. `/readsubagent rust on` enables definitions, references, and implementations via `rust-analyzer`; it is off by default.

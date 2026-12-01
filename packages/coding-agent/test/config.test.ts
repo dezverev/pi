@@ -10,6 +10,7 @@ import {
 	getSelfUpdateCommand,
 	getSelfUpdateUnavailableInstruction,
 	getUpdateInstruction,
+	getZzpiStandaloneSelfUpdateCommand,
 	makeConfiguredSelfUpdateCommand,
 } from "../src/config.ts";
 
@@ -159,6 +160,21 @@ describe("findNodePackageDir", () => {
 		writeFileSync(join(distDir, "package.json"), "{}");
 
 		expect(findNodePackageDir(bundleDir)).toBe(tempDir);
+	});
+});
+
+describe("standalone zzpi update commands", () => {
+	test("pins the resolved release version on Unix", () => {
+		expect(getZzpiStandaloneSelfUpdateCommand("1.2.3", "linux")).toMatchObject({
+			command: "sh",
+			args: ["-c", expect.stringContaining("install.sh"), "zzpi-update", "1.2.3"],
+		});
+	});
+	test("uses PowerShell with no profile on Windows", () => {
+		expect(getZzpiStandaloneSelfUpdateCommand("1.2.3", "win32")).toMatchObject({
+			command: "powershell.exe",
+			args: expect.arrayContaining(["-NoProfile", expect.stringContaining("install.ps1")]),
+		});
 	});
 });
 
