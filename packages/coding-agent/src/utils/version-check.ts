@@ -3,6 +3,7 @@ import { IS_ZZPI, PACKAGE_NAME } from "../config.ts";
 import { fetchWithRetry } from "./management-http.ts";
 import { getPiUserAgent } from "./pi-user-agent.ts";
 
+const ZZPI_RELEASE_REPO = "dezverev/pi";
 const LATEST_VERSION_URL = "https://pi.dev/api/latest-version";
 const DEFAULT_VERSION_CHECK_TIMEOUT_MS = 10000;
 
@@ -56,8 +57,9 @@ export async function getLatestPiRelease(
 	if (process.env.PI_OFFLINE) return undefined;
 
 	const response = await fetchWithRetry(
-		IS_ZZPI ? `https://registry.npmjs.org/${encodeURIComponent(PACKAGE_NAME)}/latest` : LATEST_VERSION_URL,
+		IS_ZZPI ? `https://github.com/${ZZPI_RELEASE_REPO}/releases/latest` : LATEST_VERSION_URL,
 		{
+			redirect: IS_ZZPI ? "manual" : "follow",
 			headers: {
 				"User-Agent": getPiUserAgent(currentVersion),
 				accept: "application/json",
@@ -68,6 +70,18 @@ export async function getLatestPiRelease(
 			timeoutMs: options.timeoutMs ?? DEFAULT_VERSION_CHECK_TIMEOUT_MS,
 		},
 	);
+	if (IS_ZZPI) {
+		if (!(response.status >= 300 && response.status < 400)) return undefined;
+		const location = response.headers.get("location");
+		const tag = location
+			? new URL(location, `https://github.com/${ZZPI_RELEASE_REPO}/releases/`).pathname.split("/").pop()
+			: undefined;
+		const version = tag ? valid(tag.replace(/^v/, "")) : undefined;
+		try {
+			await response.body?.cancel();
+		} catch {}
+		return version ? { version, packageName: PACKAGE_NAME } : undefined;
+	}
 	if (!response.ok) return undefined;
 
 	const data = (await response.json()) as {
@@ -77,11 +91,6 @@ export async function getLatestPiRelease(
 	};
 	if (typeof data.version !== "string" || !data.version.trim()) {
 		return undefined;
-	}
-	// Registry responses can select a version, not redirect the updater to another package.
-	if (IS_ZZPI) {
-		const version = valid(data.version.trim());
-		return version ? { version, packageName: PACKAGE_NAME } : undefined;
 	}
 	const packageName =
 		typeof data.packageName === "string" && data.packageName.trim() ? data.packageName.trim() : undefined;

@@ -1191,7 +1191,12 @@ export async function handlePackageCommand(
 					}
 
 					const installMethod = detectInstallMethod();
-					if (process.platform === "win32" && installMethod !== "npm" && installMethod !== "pnpm") {
+					if (
+						process.platform === "win32" &&
+						installMethod !== "npm" &&
+						installMethod !== "pnpm" &&
+						!(IS_ZZPI && installMethod === "bun-binary")
+					) {
 						console.error(
 							chalk.red(`${APP_NAME} self-update on Windows is only supported for npm and pnpm installs.`),
 						);

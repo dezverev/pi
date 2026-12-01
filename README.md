@@ -10,22 +10,29 @@ Use Pi [interactively](packages/coding-agent/docs/usage.md), automate it in [pri
 
 ## Getting started
 
-Build and install zzpi from this checkout with Node.js 22.19 or newer:
+Install the latest standalone release on macOS or Linux:
 
 ```bash
-npm ci --ignore-scripts
-npm run build
-npm install -g --ignore-scripts "./$(npm pack --workspace @dezverev/zzpi --ignore-scripts --silent)"
-zzpi --version
+curl -fsSL https://raw.githubusercontent.com/dezverev/pi/main/install.sh | sh
 ```
 
-Then run `zzpi` in your project. Use `/login` to connect a provider if you don't already have one configured. To update a local build, pull, rebuild, and reinstall the tarball. The pi.dev installer installs **upstream Pi**, not zzpi.
+On Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/dezverev/pi/main/install.ps1 | iex
+```
+
+The installer verifies the matching GitHub Release archive against `SHA256SUMS`. No Node.js or npm installation is required. By default it installs under `~/.local/share/zzpi` and adds a launcher to `~/.local/bin` on Unix, or under `%LOCALAPPDATA%\Programs\zzpi` on Windows and adds that launcher's `bin` directory to the user `PATH`.
+
+Run `zzpi --version`. To repair or update the standalone installation, run the installer again or use `zzpi update --self`.
+
+Then run `zzpi` in your project. Use `/login` to connect a provider if you don't already have one configured. For development from source, continue using the workspace build and local tarball workflow. The pi.dev installer installs **upstream Pi**, not zzpi.
 
 ### Using an existing Pi setup
 
 Both commands use `~/.pi/agent` and project `.pi/` files by default. Settings, credentials, sessions, and extensions are shared, not copied. Existing `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` overrides still work, and extensions can keep their Pi SDK imports. To use a separate global profile for one invocation, run `PI_CODING_AGENT_DIR="$HOME/.pi/zzpi" zzpi`; project `.pi/` files still apply.
 
-`zzpi update --self` checks the fork package on npm, not the upstream Pi release feed. It ignores the shared `selfUpdateCommand` setting and `PI_SELF_UPDATE_COMMAND`; use `ZZPI_SELF_UPDATE_COMMAND` for a fork-specific updater.
+`zzpi update --self` checks GitHub Releases from `dezverev/pi`, not npm or the upstream Pi release feed. It ignores the shared `selfUpdateCommand` setting and `PI_SELF_UPDATE_COMMAND`; use `ZZPI_SELF_UPDATE_COMMAND` for a fork-specific updater.
 
 The [Pi documentation](packages/coding-agent/docs/index.md) covers usage and configuration. Use `zzpi` in place of `pi` in CLI examples.
 
