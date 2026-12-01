@@ -50,7 +50,12 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
 
       - name: Hydrate release model data
-        run: npm run hydrate:model-data
+        run: |
+          if [ "${GITHUB_REPOSITORY}" = "dezverev/pi" ]; then
+            node scripts/hydrate-pinned-model-catalog.mjs
+          else
+            npm run hydrate:model-data
+          fi
 
       - name: Create source archive
         run: |

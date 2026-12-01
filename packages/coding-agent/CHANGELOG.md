@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **One-command standalone installs**: install checksum-verified `zzpi` binaries from `dezverev/pi` on macOS, Linux, and Windows, then use `zzpi update --self`. See [Getting started](../../README.md#getting-started).
+- **Native engineering subagents**: use a read-only scout, three independent vetting lenses, and a blind vision critic with structured results. See [Built-in subagents](docs/subagents.md).
+- **Scout indexing and controls**: opt a Rust checkout into `rust-analyzer`, batch source searches with codemode, and set each role's model and thinking level independently. See [Rust symbol lookup](docs/subagents.md#rust-symbol-lookup-for-the-scout).
+
 ### Added
 
 - Added checksum-verified standalone installers for macOS, Linux, and Windows, plus `zzpi update --self` from GitHub Releases.

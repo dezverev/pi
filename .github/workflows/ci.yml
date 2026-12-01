@@ -30,7 +30,13 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Build
-        run: npm run build
+        run: |
+          if [ "${GITHUB_REPOSITORY}" = "dezverev/pi" ]; then
+            node scripts/hydrate-pinned-model-catalog.mjs
+            npm run build:offline
+          else
+            npm run build
+          fi
 
       # Previews are published for main, release tags and PRs from branches of this repo only (see preview-packages.yml).
       - name: Pack preview packages
@@ -85,7 +91,13 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Build
-        run: npm run build
+        run: |
+          if [ "${GITHUB_REPOSITORY}" = "dezverev/pi" ]; then
+            node scripts/hydrate-pinned-model-catalog.mjs
+            npm run build:offline
+          else
+            npm run build
+          fi
 
       - name: Build the pi-env daemon
         if: matrix.name == 'other'
