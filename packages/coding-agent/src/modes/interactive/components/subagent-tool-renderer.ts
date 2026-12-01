@@ -9,6 +9,7 @@ import { getMarkdownTheme, type Theme } from "../theme/theme.ts";
 
 type ChildDisplayDetails = Partial<ChildActivity & Pick<ChildResult, "durationMs" | "stopReason">> & {
 	status?: ChildResult["status"] | "running";
+	reviewStatus?: "incomplete" | "invalid_report";
 };
 
 export interface SubagentDisplayDetails extends ChildDisplayDetails {
@@ -45,7 +46,9 @@ export function renderSubagentResult(
 ): Container {
 	const card = new Container();
 	const details = result.details;
-	const status = options.isPartial ? "running" : (details?.status ?? (context.isError ? "failed" : "completed"));
+	const status = options.isPartial
+		? "running"
+		: (details?.reviewStatus ?? details?.status ?? (context.isError ? "failed" : "completed"));
 	card.addChild(statusLine(name, status, details, theme));
 	const body = result.content
 		.flatMap((part) => (part.type === "text" ? [part.text] : []))
@@ -66,7 +69,7 @@ export function renderSubagentResult(
 	if (details?.lenses?.length) {
 		for (const lens of details.lenses) {
 			card.addChild(new Spacer(1));
-			card.addChild(statusLine(lens.label, lens.status ?? status, lens, theme));
+			card.addChild(statusLine(lens.label, lens.reviewStatus ?? lens.status ?? status, lens, theme));
 			addActivity(card, lens, options, theme, context);
 		}
 		if (!options.isPartial) {
@@ -81,7 +84,7 @@ export function renderSubagentResult(
 
 function statusLine(
 	label: string,
-	status: NonNullable<ChildDisplayDetails["status"]>,
+	status: NonNullable<ChildDisplayDetails["status"] | ChildDisplayDetails["reviewStatus"]>,
 	details: ChildDisplayDetails | undefined,
 	theme: Theme,
 ): Text {

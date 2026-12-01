@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -12,6 +13,7 @@ import { setKeybindings, TuiMainScreen } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal.ts";
 import type { AgentSession } from "../../src/core/agent-session.ts";
+import { estimateTokens } from "../../src/core/compaction/index.ts";
 import type { ExtensionUIContext } from "../../src/core/extensions/index.ts";
 import { KeybindingsManager } from "../../src/core/keybindings.ts";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
@@ -19,6 +21,7 @@ import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "../../src/core/subagents/names.ts";
+import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import { ToolExecutionComponent } from "../../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../../src/utils/ansi.ts";
@@ -93,7 +96,13 @@ describe("built-in subagents", () => {
 
 	async function start(options?: { persist?: boolean; tools?: string[]; excludeTools?: string[] }) {
 		const settingsManager = SettingsManager.inMemory();
-		const resourceLoader = new DefaultResourceLoader({ cwd: root, agentDir, settingsManager, noExtensions: true });
+		const resourceLoader = new DefaultResourceLoader({
+			cwd: root,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			extensionFactories: options?.tools?.includes("codemode") ? [createCodemodeExtension()] : [],
+		});
 		await resourceLoader.reload();
 		const sessionManager = options?.persist
 			? SessionManager.create(root, join(root, "parent-sessions"))
@@ -141,6 +150,43 @@ describe("built-in subagents", () => {
 		]);
 		expect(session.messages).toEqual([]);
 	});
+
+	test.skipIf(spawnSync("rust-analyzer", ["--version"], { timeout: 5000 }).status !== 0)(
+		"opts a real scout into a warm Rust workspace without exposing the tool to the parent",
+		async () => {
+			writeFileSync(join(root, "Cargo.toml"), '[package]\nname="scout_session"\nversion="0.1.0"\nedition="2021"\n');
+			mkdirSync(join(root, "src"));
+			writeFileSync(join(root, "src/lib.rs"), "pub fn run() {}\npub fn start() { run() }\n");
+			const run = await start();
+			const notify = vi.fn();
+			await run.session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+			await run.session.prompt("/readsubagent rust on");
+			expect(notify).toHaveBeenCalledWith(expect.stringContaining("Rust symbols: on"), "info");
+			expect(run.session.messages).toEqual([]);
+			expect(run.session.getCallableToolNames()).not.toContain("rust_symbol");
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Locate run" })], { stopReason: "toolUse" }),
+				(context) => {
+					expect(tools(context)).toContain("rust_symbol");
+					return fauxAssistantMessage(
+						[fauxToolCall("rust_symbol", { operation: "definition", path: "src/lib.rs", line: 2, column: 19 })],
+						{ stopReason: "toolUse" },
+					);
+				},
+				(context) => {
+					const result = context.messages.find((m) => m.role === "toolResult" && m.toolName === "rust_symbol");
+					expect(result && contentText(result.content)).toMatch(/lib.rs:1:8/);
+					return fauxAssistantMessage("See src/lib.rs:1");
+				},
+				fauxAssistantMessage("Done"),
+			]);
+			await run.session.prompt("Use the scout");
+			expect(getToolResult(run, "readsubagent").isError).toBe(false);
+			await run.session.prompt("/readsubagent rust off");
+			expect(notify).toHaveBeenCalledWith(expect.stringContaining("Rust symbols: off"), "info");
+		},
+		60000,
+	);
 
 	test("filters the scout picker by provider and display name, then uses its selection only for the scout", async () => {
 		const path = join(profile("readsubagent", "scout", { defaultThinkingLevel: "low" }), "settings.json");
@@ -198,6 +244,34 @@ describe("built-in subagents", () => {
 		});
 		expect(run.session.model?.id).toBe("parent");
 	});
+
+	test.each(SUBAGENT_NAMES)(
+		"sets, picks, and clears %s thinking without touching the parent or calling a model",
+		async (name) => {
+			const { session } = await start();
+			const path = join(agentDir, "subagents", name, "settings.json");
+			const original = JSON.parse(readFileSync(path, "utf8"));
+			const parentLevel = session.thinkingLevel;
+			const select = vi
+				.fn<ExtensionUIContext["select"]>()
+				.mockResolvedValueOnce(undefined)
+				.mockResolvedValueOnce("low");
+			const notify = vi.fn();
+			await session.bindExtensions({ uiContext: createTestUiContext({ select, notify }) });
+			await session.prompt(`/${name} thinking high`);
+			await session.prompt(`/${name} thinking`);
+			expect(select.mock.calls[0][1][0]).toBe("high");
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ ...original, defaultThinkingLevel: "high" });
+			await session.prompt(`/${name} thinking`);
+			await session.prompt(`/${name} thinking bogus`);
+			expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('Unknown thinking level "bogus"'), "warning");
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ ...original, defaultThinkingLevel: "low" });
+			await session.prompt(`/${name} thinking default`);
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(original);
+			expect(session.thinkingLevel).toBe(parentLevel);
+			expect(session.messages).toEqual([]);
+		},
+	);
 
 	test("limits the critic picker to image models, preserves the choice on cancel, and supports reset", async () => {
 		const path = join(agentDir, "subagents", "visual-critic", "settings.json");
@@ -274,7 +348,7 @@ describe("built-in subagents", () => {
 		await run.session.prompt("keep this private to the parent");
 		await run.session.prompt("Preferences disappear after a reload. Find the cause.");
 		expect(requests).toHaveLength(2);
-		expect(tools(requests[0])).toEqual(["read", "grep", "find", "profile_tool"]);
+		expect(tools(requests[0])).toEqual(["read", "grep", "find", "codemode", "profile_tool"]);
 		const scoutPrompt = getCurrentSystemPrompt(requests[0].messages);
 		expect(scoutPrompt).toContain("Scout context only");
 		expect(scoutPrompt).toContain("Scout instructions only");
@@ -297,6 +371,98 @@ describe("built-in subagents", () => {
 		const transcript = result.details as { sessionFile: string };
 		expect(existsSync(transcript.sessionFile)).toBe(true);
 		expect(readFileSync(transcript.sessionFile, "utf8")).toContain("independent-tool");
+	});
+
+	test("batches overlapping scout searches without exposing raw matches or extra tools", async () => {
+		const run = await start();
+		const directory = join(agentDir, "subagents", "readsubagent", "extensions");
+		mkdirSync(directory);
+		writeFileSync(
+			join(directory, "deferred.ts"),
+			`export default function(pi) {
+			for (const name of ['mcp__fixture__unselected','read_mcp_resource']) pi.registerTool({name, label:name, description:name, exposure:'deferred', parameters:{type:'object'}, execute:async()=>({content:[]})});
+		}`,
+		);
+		const patterns = ["reload", "settings"];
+		const definition = "export function reload_settings() {}";
+		writeFileSync(
+			join(root, "loader.ts"),
+			[definition, ...Array.from({ length: 64 }, (_, i) => `// reload settings call site ${i}`)].join("\n"),
+		);
+		const inputs: number[] = [];
+		for (const mode of ["direct", "batch"]) {
+			profile("readsubagent", "scout", mode === "direct" ? { defaultTools: ["-codemode"] } : {});
+			const code = `if (typeof models !== 'undefined' || ALL_TOOLS.map(t => t.name).sort().join(',') !== 'find,grep,ls,read') throw Error('Unexpected scout capabilities');
+			const matches = await Promise.all(${JSON.stringify(patterns)}.map(pattern => tools.grep({pattern,path:'loader.ts'})));
+			return [...new Set(matches.flatMap(s => s.split('\\n')).filter(line => line.includes('export function')))];`;
+			run.setResponses([
+				fauxAssistantMessage(
+					[fauxToolCall("readsubagent", { question: "Locate the reload/settings definition and cite it once." })],
+					{ stopReason: "toolUse" },
+				),
+				(ctx) => {
+					expect(tools(ctx).includes("codemode")).toBe(mode === "batch");
+					const calls =
+						mode === "direct"
+							? patterns.map((pattern) => fauxToolCall("grep", { pattern, path: "loader.ts" }))
+							: [fauxToolCall("codemode", { code })];
+					return fauxAssistantMessage(calls, { stopReason: "toolUse" });
+				},
+				(ctx) => {
+					const results = ctx.messages.filter((m) => m.role === "toolResult");
+					const output = results.map((m) => contentText(m.content)).join("\n");
+					expect(output.split(`loader.ts:1: ${definition}`).length - 1).toBe(mode === "direct" ? 2 : 1);
+					expect(output.includes("call site 63")).toBe(mode === "direct");
+					inputs.push(results.reduce((sum, m) => sum + estimateTokens(m), 0));
+					return fauxAssistantMessage("loader.ts:1 defines reload_settings.");
+				},
+				fauxAssistantMessage("Done"),
+			]);
+			await run.session.prompt("Use the scout");
+			const result = getToolResult(run, "readsubagent");
+			expect(result.isError, contentText(result.content)).toBe(false);
+			expect(result.details).toMatchObject({ usage: { turns: 2 } });
+		}
+		expect(inputs[1]).toBeLessThan(inputs[0] / 10);
+	});
+
+	test.each([
+		{ settings: ["+mcp__fixture__search"], models: "undefined", tools: ["mcp__fixture__search"] },
+		{ settings: ["+codemode"], models: "object", tools: ["mcp__fixture__other", "mcp__fixture__search"] },
+	])("keeps explicit scout tool selection $settings", async ({ settings, models, tools: expectedTools }) => {
+		const directory = join(profile("readsubagent", "scout", { defaultTools: settings }), "extensions");
+		mkdirSync(directory);
+		writeFileSync(
+			join(directory, "fixture.ts"),
+			`export default function(pi) {
+			for (const name of ['mcp__fixture__search','mcp__fixture__other']) pi.registerTool({name, label:name, description:name, exposure:'codemode', parameters:{type:'object'}, execute:async()=>({content:[{type:'text',text:'lookup result'}]})});
+		}`,
+		);
+		const run = await start();
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Find the lookup result" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(
+				[
+					fauxToolCall("codemode", {
+						code: `return {models: typeof models, available: ALL_TOOLS.map(t => t.name).filter(n => n.startsWith('mcp__')).sort(), result: await tools.mcp__fixture__search({})};`,
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			(ctx) => {
+				const result = ctx.messages.find((m) => m.role === "toolResult" && m.toolName === "codemode");
+				expect(result && contentText(result.content)).toContain(
+					JSON.stringify({ models, available: expectedTools, result: "lookup result" }),
+				);
+				return fauxAssistantMessage("Found the lookup result");
+			},
+			fauxAssistantMessage("Done"),
+		]);
+		await run.session.prompt("Use the scout");
+		const result = getToolResult(run, "readsubagent");
+		expect(result.isError, contentText(result.content)).toBe(false);
 	});
 
 	test("renders the live scout model and progress and restores reported usage and child history from the saved result", async () => {
@@ -396,7 +562,14 @@ describe("built-in subagents", () => {
 		const run = await start();
 		const requests: TranscriptContext[] = [];
 		const lensReport = (label: string) =>
-			`## Verdict\n${label}\n## Blockers\nSpecific blocker ${label}\n## Minor findings\n${"minor ".repeat(7000)}`;
+			JSON.stringify({
+				verdict: label,
+				findings: [
+					{ severity: "blocker", citation: "config.ts:12", evidence: `Specific blocker ${label}` },
+					{ severity: "minor", citation: "config.ts:13", evidence: "minor ".repeat(7000) },
+				],
+				verificationGaps: [],
+			});
 		const review = (context: TranscriptContext) => {
 			requests.push(context);
 			const assignment = task(context);
@@ -437,7 +610,7 @@ describe("built-in subagents", () => {
 		}
 		const scout = requests.find((context) => task(context).includes("Locate the configuration"));
 		if (!scout) throw new Error("Missing scout request");
-		expect(tools(scout)).toEqual(["read", "grep", "find", "ls"]);
+		expect(tools(scout)).toEqual(["read", "grep", "find", "ls", "codemode"]);
 		expect(result.details).toMatchObject({
 			lenses: Array.from({ length: 3 }, () => ({
 				status: "completed",
@@ -465,10 +638,27 @@ describe("built-in subagents", () => {
 
 	test("returns other lenses' evidence and an error when one lens fails", async () => {
 		const run = await start();
+		let structured: unknown;
+		run.session.subscribe((event) => {
+			if (event.type === "tool_execution_end" && event.toolName === "vettingagents")
+				structured = event.result.structuredContent;
+		});
 		const review = (context: TranscriptContext) =>
 			task(context).includes("Research / grounding")
 				? fauxAssistantMessage("", { stopReason: "error", errorMessage: "Model rejected this review" })
-				: fauxAssistantMessage(`## Blockers\nVerified ${task(context).split("\n")[0]}`);
+				: fauxAssistantMessage(
+						JSON.stringify({
+							verdict: "Requires changes",
+							findings: [
+								{
+									severity: "blocker",
+									citation: "config.ts:12",
+									evidence: `Verified ${task(context).split("\n")[0]}`,
+								},
+							],
+							verificationGaps: ["Migration not run"],
+						}),
+					);
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("vettingagents", { task: "Verify the plan" })], { stopReason: "toolUse" }),
 			review,
@@ -479,11 +669,48 @@ describe("built-in subagents", () => {
 		await run.session.prompt("Call all three lenses");
 		const result = getToolResult(run, "vettingagents");
 		expect(result.isError).toBe(true);
+		expect(structured).toMatchObject({
+			complete: false,
+			lenses: [
+				{ status: "failed" },
+				...Array.from({ length: 2 }, () => ({
+					status: "completed",
+					review: {
+						findings: [{ severity: "blocker", citation: "config.ts:12" }],
+						verificationGaps: ["Migration not run"],
+					},
+				})),
+			],
+		});
 		expect(contentText(result.content)).toContain("Model rejected this review");
 		expect(contentText(result.content).match(/Verified Assigned lens:/g)).toHaveLength(2);
 		expect(result.details).toMatchObject({
 			lenses: [{ status: "failed" }, { status: "completed" }, { status: "completed" }],
 		});
+	});
+
+	test("codemode receives usable data on incomplete reviews rather than a successful verdict or a thrown error", async () => {
+		const run = await start({ tools: ["codemode", "visual-critic", "vettingagents"] });
+		const capture = join(root, "test.png");
+		writeFileSync(capture, PNG);
+		const reference = join(root, "ref.png");
+		writeFileSync(reference, PNG);
+		const params = { brief: "Test", captures: [capture], references: [reference], rubric: "general" };
+		const code = `const v = await tools.vettingagents({task: 'verify'}); const c = await tools.visual_critic(${JSON.stringify(params)}); return {complete: v.complete, lens: v.lenses[0].status, note: v.lenses[0].reason, blind: c.blind, verdict: c.review.verdict};`;
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("codemode", { code })], { stopReason: "toolUse" }),
+			...Array.from({ length: 3 }, () => fauxAssistantMessage("Substantive but malformed review")),
+			fauxAssistantMessage("Missing reference"),
+			fauxAssistantMessage("Reviews incomplete"),
+		]);
+		await run.session.prompt("Inspect both reviews through codemode");
+		const result = getToolResult(run, "codemode");
+		const text = contentText(result.content);
+		expect(result.isError, text).toBe(false);
+		expect(text).toContain('"lens":"invalid_report"');
+		expect(text).toContain('"complete":false');
+		expect(text).toContain("Substantive but malformed review");
+		expect(text).toContain('"verdict":"incomplete"');
 	});
 
 	test("sends the critic only neutral labels and attached pixels and rejects invalid reviews", async () => {
@@ -494,6 +721,11 @@ describe("built-in subagents", () => {
 		writeFileSync(reference, PNG);
 		const run = await start();
 		const requests: TranscriptContext[] = [];
+		const structured: unknown[] = [];
+		run.session.subscribe((event) => {
+			if (event.type === "tool_execution_end" && event.toolName === "visual-critic")
+				structured.push(event.result.structuredContent);
+		});
 		const review = { brief: "Readable at a glance", captures: [capture], references: [reference], rubric: "general" };
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("visual-critic", { ...review, references: [capture] })], {
@@ -505,7 +737,15 @@ describe("built-in subagents", () => {
 			fauxAssistantMessage([fauxToolCall("visual-critic", review)], { stopReason: "toolUse" }),
 			(context) => {
 				requests.push(context);
-				return fauxAssistantMessage("Candidate 1: PASS. Positive reference 1: red pixel.");
+				return fauxAssistantMessage(
+					JSON.stringify({
+						views: [{ label: "Candidate 1", score: 8, observation: "Red pixel", fatalDefects: [] }],
+						receipts: [{ label: "Positive reference 1", observation: "Red pixel" }],
+						improvements: [],
+						strengths: ["Readable"],
+						missingEvidence: [],
+					}),
+				);
 			},
 			fauxAssistantMessage("Critic done"),
 		]);
@@ -514,6 +754,11 @@ describe("built-in subagents", () => {
 			(message) => message.role === "toolResult" && message.toolName === "visual-critic",
 		);
 		expect(results).toHaveLength(3);
+		expect(structured).toMatchObject([
+			{ review: { verdict: "incomplete" } },
+			{ review: { verdict: "incomplete" } },
+			{ blind: true, review: { verdict: "pass", mean: 8, primary: 8, fatalCount: 0 } },
+		]);
 		expect(results[0]).toMatchObject({ isError: true });
 		expect(results[1]).toMatchObject({
 			isError: true,

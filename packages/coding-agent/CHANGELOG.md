@@ -6,9 +6,13 @@
 
 - Added an agent-directory `disableSkills` setting that disables all skill loading, including explicitly configured and extension-provided skills.
 - Added native `readsubagent`, `vettingagents`, and `visual-critic` tools with independent Pi profiles and slash-command toggles.
+- Added per-checkout Rust symbol lookup for the scout. `/readsubagent rust on` enables definitions, references, and implementations via `rust-analyzer`; it is off by default.
+- Added `/<subagent> thinking` to pick, set, or reset a role's default thinking level without changing the parent session.
 
 ### Changed
 
+- Enabled tool-only codemode by default for `readsubagent` so it can batch searches and filter results before they enter the scout's context.
+- Vetting and visual review now return structured results alongside readable reports. Pi computes the visual gate from labeled evidence and marks missing evidence incomplete.
 - Install the fork as `@dezverev/zzpi` and launch it with `zzpi` alongside upstream `pi`. Both use the existing `.pi` setup by default.
 
 ### Fixed

@@ -4,8 +4,8 @@ This fork includes three delegation tools. Ask Pi to use a tool or let it pick t
 
 | Tool | Use it for | Default child tools |
 |---|---|---|
-| `readsubagent` | Initial source orientation before broad reads, a focused read plan, or a cited factual answer about code, config, or docs. This includes finding relevant files at the start of a bug fix. Keep diagnosis and judgment in the parent. | `read`, `grep`, `find`, `ls` |
-| `vettingagents` | Independent grounding, live-tree feasibility, and consistency/severity reviews of a plan, document, or completed change. Each lens verifies its own evidence. | Scout tools, `bash`, and `readsubagent` for narrow factual lookups |
+| `readsubagent` | Initial source orientation before broad reads, a focused read plan, or a cited factual answer about code, config, or docs. This includes finding relevant files at the start of a bug fix. Keep diagnosis and judgment in the parent. | `read`, `grep`, `find`, `ls`, `codemode` |
+| `vettingagents` | Independent grounding, live-tree feasibility, and consistency/severity reviews of a plan, document, or completed change. Each lens verifies its own evidence. | `read`, `grep`, `find`, `ls`, `bash`, `readsubagent` |
 | `visual-critic` | A cold review of rendered captures against positive references. | No tools; images are attached directly |
 
 The parent is instructed to call these tools when the task calls for them; the user does not have to name them. For unfamiliar code, start by asking the scout where the subsystem lives and which exact slices to read. Do not ask it what caused the bug or send it diagnostic evidence. Use independent vetting for consequential work, and visual review when the project requires a blind review of rendered changes. These rules do not force every request through all three tools.
@@ -22,9 +22,29 @@ The tools work without zz-plugs or extension discovery in the parent. When migra
 
 Tool cards show the request scope and the child model once it is resolved. While the child runs, the card shows turns, tool calls, and output size; each vetting lens has its own status. Finished cards show the Markdown report, completion status, and reported token usage and cost when available. The captured-exchange token estimate is labeled separately. Use the configured expand key to see the full report and saved child tool history. That history is not added to the parent model's report.
 
+`vettingagents` and `visual-critic` also declare an `outputSchema`. Codemode receives the full `structuredContent`; the parent model sees a bounded Markdown report. Vetting returns `complete` and one result per lens. Completed lenses include a verdict, findings (`severity`, `citation`, `evidence`), and `verificationGaps`. A failed lens or malformed report makes `complete` false without dropping the other lenses. `complete` does not mean the change passed review.
+
+The critic returns `blind`, the labeled image paths, and `review`. Pi checks for one assessment per candidate and one receipt per reference or rejected floor image. Missing evidence or an invalid response produces `incomplete` without scores. Otherwise Pi applies the fatal-defect caps, computes the mean, and returns `pass` only if the primary and mean are at least 7.5, no auxiliary view scores higher than the primary, and there are no fatal defects. The mech rubric also requires a `polish to ship` gut check to pass. A `fail` verdict is a valid review, not a tool execution error. For a blind gate require both `blind: true` and `review.verdict: "pass"`.
+
+## Batched scout lookups
+
+The scout can use [codemode](codemode.md) by default, including when called by a vetting lens. For overlapping searches it can run `tools.grep` calls in parallel, deduplicate `path:line` hits, and return only the relevant anchors and snippets. Direct `read` and `grep` are still available for focused lookups. Batching can reduce the tool output sent back to the scout; it does not necessarily save a turn compared with parallel direct calls.
+
+The default scout script has no `models` API, shell, or editing tools. To batch a particular MCP lookup, configure its server in the scout profile and add `+mcp__<server>__<tool>` to that profile's `defaultTools`. Configuring the connection alone does not grant the default batching script its tools. An explicit `codemode` selection in the role profile retains normal Pi codemode behavior, including `models` and its ordinary MCP discovery rules. To turn batching off, use `"defaultTools": ["-codemode"]` in `~/.pi/agent/subagents/readsubagent/settings.json` (or omit it from an explicit allowlist). The parent, vetters, and critic keep their own tool selections.
+
+## Rust symbol lookup for the scout
+
+Rust lookup is **off by default**. In a trusted checkout with a root `Cargo.toml`, run `/readsubagent rust on` to start `rust-analyzer` and index the workspace. `rust-analyzer` and Cargo must already be on `PATH` (with rustup, install the `rust-analyzer` component). The command waits for initial indexing and saves the opt-in only on success. `/readsubagent rust status` reports the current checkout's setting without starting anything. `/readsubagent rust off` forgets the opt-in and stops this session's server.
+
+Pi stores the choice in the agent directory, keyed by the checkout's canonical path, not in the repository. Pi uses the outermost ancestor `Cargo.toml` up to the Git boundary. If Rust is in a subdirectory of a mixed-language repo, run the command from that Cargo workspace. Separate worktrees need separate opt-ins. On later sessions the first lookup starts the server; subsequent scouts (including those called by vetting) reuse it until the parent session closes. Separate running Pi processes do not share a server.
+
+Only the scout gets `rust_symbol` (include it if the scout profile uses an explicit `defaultTools` allowlist): definition, references, or implementation at a **1-based line and UTF-16 column** in an on-disk `.rs` file. It returns workspace-relative locations, not file contents. No project plugin or MCP configuration is needed. The server watches saved files; immediately after an edit, results can briefly reflect the previous index. Pi disables build-script execution, procedural macros, and check-on-save in its analyzer settings; generated symbols may be missing. Use ordinary source search where semantic lookup cannot resolve a symbol.
+
 ## Configure each role
 
 Run `/readsubagent model`, `/vettingagents model`, or `/visual-critic model` to open a picker for that role. Type to filter by provider, model ID, or model name, just like `/model`. The picker shows models available to the child profile, with image-capable models only for the critic. Use `/<tool> model <provider/model>` to select directly or `/<tool> model default` to clear the choice. The selection does not change the parent model.
+
+Use `/<tool> thinking` to pick a role's default thinking level, `/<tool> thinking high` to set it directly, or `/<tool> thinking default` to clear it. This changes only `defaultThinkingLevel` in that role's profile and takes effect on the next call. A per-model override in that profile still takes precedence, and Pi clamps the requested level to what the selected model supports.
 
 Each role has its own agent directory: `~/.pi/agent/subagents/<tool>/` (under `PI_CODING_AGENT_DIR` when set). The picker saves the role's `defaultProvider` and `defaultModel` there, across projects using that agent directory. Changes apply on the next call. All three vetting lenses use the `vettingagents` profile; a nested scout still uses the `readsubagent` profile.
 

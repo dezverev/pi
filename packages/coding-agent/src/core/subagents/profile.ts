@@ -1,12 +1,15 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { createCodemodeExtension } from "../../extensions/codemode/index.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { loadMcpConfig } from "../../extensions/mcp/config.ts";
 import { createMcpExtension } from "../../extensions/mcp/index.ts";
 import { McpOAuthCredentialStore } from "../../extensions/mcp/oauth.ts";
 import { createAgentSessionServices } from "../agent-session-services.ts";
 import { FileAuthStorageBackend } from "../auth-storage.ts";
+import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../defaults.ts";
+import { createToolNameMatcher } from "../mcp-servers.ts";
 import { findExactModelReferenceMatch } from "../model-resolver.ts";
 import { ModelRuntime } from "../model-runtime.ts";
 import { SettingsManager } from "../settings-manager.ts";
@@ -63,6 +66,29 @@ export async function configureSubagentModel(
 	return model ? persistModel(name, settings, model) : undefined;
 }
 
+/** Set the role default, independent of model availability and of the parent session's thinking level. */
+export async function configureSubagentThinking(
+	{ name, cwd, parentAgentDir }: SubagentProfileOptions,
+	argument: string,
+	pick?: (title: string, choices: string[]) => Promise<string | undefined>,
+): Promise<string | undefined> {
+	const settings = SettingsManager.create(cwd, join(parentAgentDir, "subagents", name), { projectTrusted: false });
+	checkProfileErrors(settings);
+	const current = settings.getDefaultThinkingLevel() ?? "default";
+	const choices = [current, ...["default", ...THINKING_LEVEL_OPTIONS].filter((level) => level !== current)];
+	const title = `${name} thinking (role default: ${current === "default" ? `default, ${DEFAULT_THINKING_LEVEL}` : current})`;
+	if (!argument && !pick) return title;
+	const selected = argument.toLowerCase() || (await pick?.(title, choices));
+	if (selected === undefined) return undefined;
+	const level = THINKING_LEVEL_OPTIONS.find((candidate) => candidate === selected);
+	if (!level && selected !== "default")
+		throw new Error(`Unknown thinking level "${selected}". Use ${choices.join(", ")}.`);
+	settings.setDefaultThinkingLevel(level);
+	await settings.flush();
+	checkProfileErrors(settings);
+	return `${name} thinking: ${level ?? `default (${DEFAULT_THINKING_LEVEL})`} (role default saved for future runs)`;
+}
+
 async function persistModel(name: SubagentName, settings: SettingsManager, model?: Model<Api>): Promise<string> {
 	settings.setDefaultModelAndProvider(model?.provider, model?.id);
 	await settings.flush();
@@ -84,28 +110,33 @@ export async function loadSubagentProfile(
 		modelsPath: profileFile(agentDir, parentAgentDir, "models.json"),
 		signal,
 	});
+	// An explicitly selected codemode keeps its normal capabilities. The scout default is only for batching tools.
+	const scoutBatching =
+		name === "readsubagent" && !createToolNameMatcher(settingsManager.getDefaultTools([]) ?? [])("codemode");
 	const services = await createAgentSessionServices({
 		cwd,
 		agentDir,
 		modelRuntime,
 		settingsManager,
 		resourceLoaderOptions: {
-			extensionFactories: builtInExtensions.map((extension) =>
-				extension.name === "mcp"
-					? {
-							...extension,
-							name: "mcp",
-							factory: createMcpExtension({
-								loadConfig: () => loadMcpConfig({ agentDir, cwd, projectTrusted: false }),
-								credentials: new McpOAuthCredentialStore(
-									new FileAuthStorageBackend(join(agentDir, "mcp-auth.json")),
-									agentDir,
-								),
-								logPath: join(agentDir, "mcp.log"),
-							}),
-						}
-					: extension,
-			),
+			extensionFactories: builtInExtensions.map((extension) => {
+				if (extension.name === "codemode" && scoutBatching)
+					return { ...extension, name: "codemode", factory: createCodemodeExtension({ models: false }) };
+				if (extension.name === "mcp")
+					return {
+						...extension,
+						name: "mcp",
+						factory: createMcpExtension({
+							loadConfig: () => loadMcpConfig({ agentDir, cwd, projectTrusted: false }),
+							credentials: new McpOAuthCredentialStore(
+								new FileAuthStorageBackend(join(agentDir, "mcp-auth.json")),
+								agentDir,
+							),
+							logPath: join(agentDir, "mcp.log"),
+						}),
+					};
+				return extension;
+			}),
 			noContextFiles: true,
 			agentsFilesOverride: () => ({ agentsFiles: loadProfileContext(agentDir) }),
 			systemPromptOverride: (configured) => configured ?? instructions,
@@ -117,7 +148,7 @@ export async function loadSubagentProfile(
 		...services.resourceLoader.getExtensions().errors.map(({ error }) => error),
 		modelRuntime.getError(),
 	]);
-	return services;
+	return { ...services, scoutBatching };
 }
 
 function checkProfileErrors(settings: SettingsManager, extra: (string | undefined)[] = []): void {

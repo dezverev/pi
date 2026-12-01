@@ -3,6 +3,7 @@ import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { type Api, type AssistantMessage, contentText, type ImageContent, type Model } from "@earendil-works/pi-ai";
 import { emitSessionShutdownEvent } from "../extensions/runner.ts";
+import { LIST_MCP_RESOURCE_TEMPLATES_TOOL, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL } from "../mcp-servers.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
 import type { SettingsManager } from "../settings-manager.ts";
@@ -10,7 +11,10 @@ import { type ChildActivity, createChildActivity } from "./activity.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
 import { getSubagentModels, loadSubagentProfile } from "./profile.ts";
 
+import type { RustSymbols } from "./rust-symbols.ts";
+
 export interface ChildEnvironment {
+	rustSymbols: RustSymbols;
 	agentDir: string;
 	cwd: string;
 	model?: Model<Api>;
@@ -37,7 +41,7 @@ interface ChildTask {
 }
 
 const ROLE_TOOLS: Record<SubagentName, readonly string[]> = {
-	readsubagent: ["read", "grep", "find", "ls"],
+	readsubagent: ["read", "grep", "find", "ls", "codemode"],
 	vettingagents: ["read", "bash", "grep", "find", "ls", "readsubagent"],
 	"visual-critic": [],
 };
@@ -76,8 +80,27 @@ export async function runChildAgent(
 			throw new Error("Images are blocked by Pi settings; no visual review was performed.");
 		}
 
-		const tools = settingsManager.getDefaultTools(ROLE_TOOLS[task.name]) ?? [...ROLE_TOOLS[task.name]];
-		const excludeTools = SUBAGENT_NAMES.filter((name) => !(task.name === "vettingagents" && name === "readsubagent"));
+		const rustTool = task.name === "readsubagent" ? environment.rustSymbols.toolFor(cwd) : undefined;
+		const defaults = rustTool ? [...ROLE_TOOLS[task.name], rustTool.name] : ROLE_TOOLS[task.name];
+		const tools = settingsManager.getDefaultTools(defaults) ?? [...defaults];
+		const excludeTools: string[] = SUBAGENT_NAMES.filter(
+			(name) => !(task.name === "vettingagents" && name === "readsubagent"),
+		);
+		// Ordinary Pi allowlists implicitly retain deferred MCP tools. Enabling batching by default must not expose them.
+		// An explicit mcp__ selection already makes the SDK allowlist strict; keep an existing tool_search loadout intact.
+		if (
+			services.scoutBatching &&
+			tools.includes("codemode") &&
+			!tools.includes("tool_search") &&
+			!tools.some((name) => name.startsWith("mcp__"))
+		) {
+			excludeTools.push(
+				"mcp__*",
+				...[LIST_MCP_RESOURCES_TOOL, LIST_MCP_RESOURCE_TEMPLATES_TOOL, READ_MCP_RESOURCE_TOOL].filter(
+					(name) => !tools.includes(name),
+				),
+			);
+		}
 		const sessionDir = settingsManager.getSessionDir();
 		const sessionManager =
 			environment.persist && task.name !== "visual-critic"
@@ -86,6 +109,8 @@ export async function runChildAgent(
 		const { session } = await createAgentSession({
 			...services,
 			subagentAgentDir: environment.agentDir,
+			rustSymbols: environment.rustSymbols,
+			customTools: rustTool ? [rustTool] : undefined,
 			sessionManager,
 			model,
 			tools,
