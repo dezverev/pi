@@ -114,6 +114,7 @@ import {
 	type ToolLoadout,
 	type TreePreparation,
 	type TurnStartEvent,
+	type UsageRecord,
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
@@ -3655,6 +3656,7 @@ export class AgentSession {
 						this._emit({ type: "entry_appended", entry });
 					}
 				},
+				appendUsage: (record) => this._appendUsage(record),
 				setSessionName: (name) => {
 					this.setSessionName(name);
 				},
@@ -3882,6 +3884,7 @@ export class AgentSession {
 				model: this.model,
 				persist: this.sessionFile !== undefined,
 				blockImages: this.settingsManager.getBlockImages(),
+				appendUsage: (record) => this._appendUsage(record),
 			}))) {
 				this._baseToolDefinitions.set(tool.name, tool);
 			}
@@ -4445,6 +4448,11 @@ export class AgentSession {
 		}
 
 		return result;
+	}
+
+	private _appendUsage({ kind, provider, model, usage, note }: UsageRecord): void {
+		const entry = this.sessionManager.appendUsage(kind, provider, model, usage, note);
+		this._emit({ type: "entry_appended", entry });
 	}
 
 	/**

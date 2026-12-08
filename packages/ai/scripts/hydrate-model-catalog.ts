@@ -3,6 +3,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { OPENAI_MID_CONVO_EFFORT_MODEL_IDS } from "../catalog/families/openai.ts";
 import {
 	createModelDataManifest,
 	groupProviderModelData,
@@ -29,6 +30,40 @@ function isCatalogEntry(value: unknown): value is CatalogEntry {
 	);
 }
 
+const RESPONSES_APIS = {
+	openai: "openai-responses",
+	azure: "azure-openai-responses",
+	"openai-codex": "openai-codex-responses",
+};
+
+function mergeOpenAiResponses(catalog: Record<string, unknown>, input: unknown): void {
+	if (!isRecord(input)) throw new Error("OpenAI model catalog must be an object");
+	for (const [provider, api] of Object.entries(RESPONSES_APIS)) {
+		const base: unknown = catalog[provider];
+		const overlay: unknown = input[provider];
+		if (!Array.isArray(base) || !Array.isArray(overlay)) {
+			throw new Error(`Model catalog is missing OpenAI Responses provider: ${provider}`);
+		}
+		const responses = new Map<string, CatalogEntry>();
+		for (const model of overlay) {
+			if (!isCatalogEntry(model) || model.type !== "chat" || model.api !== api) continue;
+			if (!OPENAI_MID_CONVO_EFFORT_MODEL_IDS.has(model.id)) continue;
+			if (responses.has(model.id)) throw new Error(`Duplicate OpenAI Responses model: ${provider}/${model.id}`);
+			responses.set(model.id, model);
+		}
+		for (const id of OPENAI_MID_CONVO_EFFORT_MODEL_IDS) {
+			if (!responses.has(id)) throw new Error(`Missing OpenAI Responses model: ${provider}/${id}`);
+		}
+		// Replace whole Responses records so the matching API, pricing and compatibility flags travel together.
+		catalog[provider] = [
+			...base.filter((model: unknown) =>
+				!(isCatalogEntry(model) && model.type === "chat" && model.api === api && responses.has(model.id)),
+			),
+			...responses.values(),
+		];
+	}
+}
+
 /**
  * Hydrate the checkout's provider data files from a published typed catalog
  * (`models.all.json`) without network access. With `validateOnly`, stage and
@@ -37,10 +72,13 @@ function isCatalogEntry(value: unknown): value is CatalogEntry {
 export function hydrateModelCatalog(
 	packageRoot: string,
 	catalogPath: string,
-	options: { validateOnly?: boolean } = {},
+	options: { validateOnly?: boolean; openAiCatalogPath?: string } = {},
 ): void {
 	const catalog: unknown = JSON.parse(readFileSync(catalogPath, "utf8"));
 	if (!isRecord(catalog)) throw new Error("Model catalog must be an object");
+	if (options.openAiCatalogPath) {
+		mergeOpenAiResponses(catalog, JSON.parse(readFileSync(options.openAiCatalogPath, "utf8")));
+	}
 
 	const files: Record<string, string> = {};
 	const structure: ModelDataStructure = {};
@@ -81,6 +119,9 @@ export function hydrateModelCatalog(
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-	if (process.argv.length !== 3) throw new Error("Usage: node hydrate-model-catalog.ts <models.all.json>");
-	hydrateModelCatalog(join(dirname(fileURLToPath(import.meta.url)), ".."), resolve(process.argv[2]));
+	const [, , catalogPath, openAiCatalogPath] = process.argv;
+	if (!catalogPath || process.argv.length > 4) {
+		throw new Error("Usage: node hydrate-model-catalog.ts <models.all.json> [openai-models.all.json]");
+	}
+	hydrateModelCatalog(join(dirname(fileURLToPath(import.meta.url)), ".."), catalogPath, { openAiCatalogPath });
 }

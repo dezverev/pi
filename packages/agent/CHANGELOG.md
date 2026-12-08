@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Record an aborted result for every pending tool call when a batch is interrupted ([#9986](https://github.com/earendil-works/pi/issues/9986)).
+- Read large streamed proxy lines without rescanning every partial chunk ([#12451](https://github.com/earendil-works/pi/pull/12451) by [@petrroll](https://github.com/petrroll)).
+
 ## [1.5.2] - 2026-11-10
 
 ## [1.5.1] - 2026-11-09

@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { APP_NAME } from "../src/config.ts";
 import type { SessionManager } from "../src/core/session-manager.ts";
@@ -38,14 +38,14 @@ function createSessionManager(options: {
 	sessionFile?: string;
 	sessionId?: string;
 	sessionDir?: string;
-	usesDefaultSessionDir?: boolean;
+	customSessionDir?: string;
 }): SessionManager {
 	return {
 		isPersisted: () => options.persisted ?? true,
 		getSessionFile: () => options.sessionFile,
 		getSessionId: () => options.sessionId ?? "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9d3",
-		getSessionDir: () => options.sessionDir ?? "/tmp/pi-sessions",
-		usesDefaultSessionDir: () => options.usesDefaultSessionDir ?? true,
+		getSessionDir: () => options.sessionDir ?? (options.sessionFile && dirname(options.sessionFile)),
+		getCustomSessionDir: () => options.customSessionDir,
 	} as unknown as SessionManager;
 }
 
@@ -64,8 +64,7 @@ describe("formatResumeCommand", () => {
 		const sessionManager = createSessionManager({
 			sessionFile,
 			sessionId: "test-session",
-			sessionDir: "/tmp/custom-pi-sessions",
-			usesDefaultSessionDir: false,
+			customSessionDir: "/tmp/custom-pi-sessions",
 		});
 
 		expect(formatResumeCommand(sessionManager)).toBe(
@@ -79,8 +78,7 @@ describe("formatResumeCommand", () => {
 		const sessionManager = createSessionManager({
 			sessionFile,
 			sessionId: "test-session",
-			sessionDir: "/tmp/custom pi sessions",
-			usesDefaultSessionDir: false,
+			customSessionDir: "/tmp/custom pi sessions",
 		});
 
 		expect(formatResumeCommand(sessionManager)).toBe(
@@ -94,13 +92,21 @@ describe("formatResumeCommand", () => {
 		const sessionManager = createSessionManager({
 			sessionFile,
 			sessionId: "test-session",
-			sessionDir: "/tmp/custom pi's sessions",
-			usesDefaultSessionDir: false,
+			customSessionDir: "/tmp/custom pi's sessions",
 		});
 
 		expect(formatResumeCommand(sessionManager)).toBe(
 			`${APP_NAME} --session-dir '/tmp/custom pi'\\''s sessions' --session test-session`,
 		);
+	});
+
+	// #12702: a session outside its current storage directory can't be looked up by ID.
+	it("resumes an external session by its quoted file path", () => {
+		setStdoutIsTTY(true);
+		const sessionFile = join(dirname(createTempFile()), "other session.jsonl");
+		writeFileSync(sessionFile, "\n");
+		const sessionManager = createSessionManager({ sessionFile, sessionDir: "/tmp/zzpi-sessions/--project--" });
+		expect(formatResumeCommand(sessionManager)).toBe(`${APP_NAME} --session '${sessionFile}'`);
 	});
 
 	it("returns undefined when stdout is not a TTY", () => {

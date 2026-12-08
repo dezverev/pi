@@ -124,7 +124,6 @@ export interface OpenAIResponsesStreamOptions {
 }
 
 export interface ConvertResponsesMessagesOptions {
-	includeSystemPrompt?: boolean;
 	grammarToolInputProperties?: ReadonlyMap<string, string>;
 	/** Whether later system messages are sent in place; otherwise they are folded into the leading prompt. */
 	supportsMidConvoSystemMessages?: boolean;
@@ -189,12 +188,38 @@ function renderToolRemovalNotice(names: readonly string[]): string {
 	return `The following tools are no longer available. Do not call them:\n${names.map((name) => `- ${name}`).join("\n")}`;
 }
 
+/** Render input items for replay, as used by Codex WebSocket continuation. Use `prepareResponsesPrompt` to build a request. */
 export function convertResponsesMessages<TApi extends Api>(
 	model: Model<TApi>,
 	context: TranscriptContext,
 	allowedToolCallProviders: ReadonlySet<string>,
 	options?: ConvertResponsesMessagesOptions,
 ): ResponseInput {
+	return renderResponsesTranscript(model, context, allowedToolCallProviders, options).input;
+}
+
+/** Place transcript-derived declarations and effort changes consistently in input and top-level request fields. */
+export function prepareResponsesPrompt<TApi extends Api>(
+	model: Model<TApi>,
+	context: TranscriptContext,
+	allowedToolCallProviders: ReadonlySet<string>,
+	options?: ConvertResponsesMessagesOptions & { effortBaseline?: "initial" },
+) {
+	const { input, requestTools, requestEffortBaseline } = renderResponsesTranscript(
+		model,
+		context,
+		allowedToolCallProviders,
+		options,
+	);
+	return { input, requestTools: convertResponsesTools(requestTools, options?.toolOptions), requestEffortBaseline };
+}
+
+function renderResponsesTranscript<TApi extends Api>(
+	model: Model<TApi>,
+	context: TranscriptContext,
+	allowedToolCallProviders: ReadonlySet<string>,
+	options?: ConvertResponsesMessagesOptions & { effortBaseline?: "initial" },
+) {
 	const normalizedContext = resolveTranscript(context, options?.supportsMidConvoSystemMessages);
 	const messages: ResponseInput = [];
 
@@ -263,8 +288,17 @@ export function convertResponsesMessages<TApi extends Api>(
 			tools: convertResponsesTools(tools, { ...options?.toolOptions, toolSearchResult: true }),
 		} satisfies ResponseToolSearchOutputItemParam);
 	};
-	const includeInitialSystemMessage = options?.includeSystemPrompt ?? true;
+	let requestEffortBaseline: string | undefined;
+	let previousEffort: string | undefined;
 	const pushConfigurationUpdate = (effort: string): void => {
+		if (options?.effortBaseline === "initial") {
+			if (previousEffort === effort) return;
+			previousEffort = effort;
+			if (requestEffortBaseline === undefined) {
+				requestEffortBaseline = effort;
+				return;
+			}
+		}
 		messages.push({
 			type: "configuration_update",
 			reasoning: { effort: effort as NonNullable<ResponseConfigurationUpdateItemParam.Reasoning["effort"]> },
@@ -282,20 +316,18 @@ export function convertResponsesMessages<TApi extends Api>(
 			// transformMessages keeps system messages in order, so their position matches the transcript.
 			const anchorsToolChanges = systemIndex++ >= transcriptTools.foldedSystemMessages;
 			if (anchorsToolChanges) appendSystemToolAdditions(msg, `system:${msgIndex}`);
-			if (!isLeadingSystemMessage || includeInitialSystemMessage) {
-				const parts = [isLeadingSystemMessage ? getSystemMessageText(msg) : renderSystemMessageUpdate(msg)];
-				if (anchorsToolChanges) {
-					// A redefinition is a removal plus an addition of the same name; only true removals are announced.
-					const added = new Set((msg.toolsAdded ?? []).map((tool) => tool.name));
-					const removed = (msg.toolsRemoved ?? []).map((tool) => tool.name).filter((name) => !added.has(name));
-					if (removed.length > 0) parts.push(renderToolRemovalNotice(removed));
-					// Recorded after this message's additions, whose notice precedes this removal notice.
-					for (const name of removed) unavailableTools.add(name);
-				}
-				const text = parts.filter((part) => part.length > 0).join("\n\n");
-				if (text.length > 0) {
-					messages.push({ role: instructionRole, content: sanitizeSurrogates(text) });
-				}
+			const parts = [isLeadingSystemMessage ? getSystemMessageText(msg) : renderSystemMessageUpdate(msg)];
+			if (anchorsToolChanges) {
+				// A redefinition is a removal plus an addition of the same name; only true removals are announced.
+				const added = new Set((msg.toolsAdded ?? []).map((tool) => tool.name));
+				const removed = (msg.toolsRemoved ?? []).map((tool) => tool.name).filter((name) => !added.has(name));
+				if (removed.length > 0) parts.push(renderToolRemovalNotice(removed));
+				// Recorded after this message's additions, whose notice precedes this removal notice.
+				for (const name of removed) unavailableTools.add(name);
+			}
+			const text = parts.filter((part) => part.length > 0).join("\n\n");
+			if (text.length > 0) {
+				messages.push({ role: instructionRole, content: sanitizeSurrogates(text) });
 			}
 		} else if (msg.role === "user") {
 			if (typeof msg.content === "string") {
@@ -429,7 +461,7 @@ export function convertResponsesMessages<TApi extends Api>(
 	}
 	if (options?.configurationUpdateEffort !== undefined) pushConfigurationUpdate(options.configurationUpdateEffort);
 
-	return messages;
+	return { input: messages, requestTools: transcriptTools.requestTools, requestEffortBaseline };
 }
 
 // =============================================================================

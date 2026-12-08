@@ -509,7 +509,11 @@ describe("built-in subagents", () => {
 		expect(result.isError).toBe(false);
 		const sessionFile = run.session.sessionFile;
 		if (!sessionFile) throw new Error("Missing saved session");
-		const saved = SessionManager.open(sessionFile)
+		const reopened = SessionManager.open(sessionFile);
+		const recorded = reopened.getEntries().filter((entry) => entry.type === "usage");
+		expect(recorded).toMatchObject([{ kind: "subagent", provider: "faux", model: "scout", note: name }]);
+		expect(recorded[0].usage.output).toBeGreaterThan(0);
+		const saved = reopened
 			.getEntries()
 			.find(
 				(entry) =>
@@ -529,6 +533,56 @@ describe("built-in subagents", () => {
 		expect(render(resumed)).not.toContain(childPath);
 		resumed.setExpanded(true);
 		expect(render(resumed)).toContain(`read (done): {"path":"${childPath}"}`);
+	});
+
+	test("counts a failed child's shutdown usage without charging it to the child's model", async () => {
+		const directory = profile("readsubagent", "scout");
+		mkdirSync(join(directory, "extensions"));
+		writeFileSync(
+			join(directory, "extensions", "usage.ts"),
+			`export default (pi) => pi.on("session_shutdown", () => pi.appendUsage({
+				kind: "external", provider: "auxiliary", model: "metered", usage: {
+					input: 10, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 30,
+					cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3 },
+				},
+			}));`,
+		);
+		const run = await start();
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Read this" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("", { stopReason: "error", errorMessage: "Scout failed" }),
+			fauxAssistantMessage("Finished"),
+		]);
+		await run.session.prompt("Use the scout");
+		expect(getToolResult(run, "readsubagent").isError).toBe(true);
+		const recorded = run.session.sessionManager.getEntries().filter((entry) => entry.type === "usage");
+		expect(recorded.filter(({ provider }) => provider === "auxiliary")).toMatchObject([
+			{ model: "metered", usage: { totalTokens: 30, cost: { total: 3 } } },
+		]);
+		expect(run.session.getSessionStats().cost).toBe(3);
+	});
+
+	test("records incurred scout usage when the parent cancels the run", async () => {
+		const run = await start();
+		const requested = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Read this" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("ls", {})], { stopReason: "toolUse" }),
+			async () => {
+				requested.resolve();
+				await release.promise;
+				return fauxAssistantMessage("Cancelled");
+			},
+		]);
+		const turn = run.session.prompt("Use the scout");
+		await requested.promise;
+		const cancellation = run.session.abort();
+		release.resolve();
+		await Promise.all([turn, cancellation]);
+		const recorded = run.session.sessionManager.getEntries().filter((entry) => entry.type === "usage");
+		expect(recorded).toMatchObject([{ kind: "subagent", model: "scout" }]);
+		expect(recorded[0].usage.totalTokens).toBeGreaterThan(0);
 	});
 
 	test.each(["failed", "aborted", "timeout"] as const)(
@@ -611,6 +665,11 @@ describe("built-in subagents", () => {
 		const scout = requests.find((context) => task(context).includes("Locate the configuration"));
 		if (!scout) throw new Error("Missing scout request");
 		expect(tools(scout)).toEqual(["read", "grep", "find", "ls", "codemode"]);
+		const recorded = run.session.sessionManager.getEntries().filter((entry) => entry.type === "usage");
+		expect(recorded.filter(({ model }) => model === "vetter")).toHaveLength(3);
+		expect(recorded.filter(({ model }) => model === "scout")).toMatchObject([
+			{ kind: "subagent", note: "readsubagent", usage: { output: 3 } },
+		]);
 		expect(result.details).toMatchObject({
 			lenses: Array.from({ length: 3 }, () => ({
 				status: "completed",

@@ -66,20 +66,27 @@ export function hydrateModelCatalogBytes(root, bytes, options = {}) {
 	try {
 		const catalogPath = join(directory, "models.all.json");
 		writeFileSync(catalogPath, bytes);
-		hydrateModelCatalog(join(root, "packages/ai"), catalogPath, options);
+		const openAiCatalogPath = options.openAiBytes && join(directory, "openai-models.all.json");
+		if (openAiCatalogPath) writeFileSync(openAiCatalogPath, options.openAiBytes);
+		hydrateModelCatalog(join(root, "packages/ai"), catalogPath, { validateOnly: options.validateOnly, openAiCatalogPath });
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
 }
 
-/** Hydrate generated provider data from the immutable Nix pin and verify its digest. */
-export async function hydratePinnedModelCatalog(root) {
-	const pinPath = join(root, "nix/model-catalog.json");
+function readRevision(pinPath) {
 	const revision = JSON.parse(readFileSync(pinPath, "utf8")).revision;
 	if (typeof revision !== "string" || !REVISION_RE.test(revision)) throw new Error(`Invalid pin in ${pinPath}`);
-	const bytes = await fetchRevision(revision);
-	hydrateModelCatalogBytes(root, bytes);
 	return revision;
+}
+
+/** Verify the fork's two immutable Nix pins and hydrate the base plus GPT-6 Responses models. */
+export async function hydratePinnedModelCatalog(root) {
+	const revision = readRevision(join(root, "nix/model-catalog.json"));
+	const openAiRevision = readRevision(join(root, "nix/openai-model-catalog.json"));
+	const [bytes, openAiBytes] = await Promise.all([fetchRevision(revision), fetchRevision(openAiRevision)]);
+	hydrateModelCatalogBytes(root, bytes, { openAiBytes });
+	return `${revision} + OpenAI Responses from ${openAiRevision}`;
 }
 
 /** Return why the catalog cannot hydrate this checkout, or undefined if it can. */

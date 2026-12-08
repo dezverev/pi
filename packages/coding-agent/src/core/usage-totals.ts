@@ -59,34 +59,36 @@ export interface UsageCostBreakdownEntry {
 	tokens: number;
 }
 
+type EntryUsage = { provider: string; model: string; usage: Usage } | { provider?: undefined; usage: Usage };
+
+/** Read recorded usage without guessing which model a tool or summary used. */
+export function getEntryUsage(entry: SessionEntry): EntryUsage | undefined {
+	if (entry.type === "message" && entry.message.role === "assistant") {
+		const { provider, model, responseModel, usage } = entry.message;
+		return { provider, model: responseModel ?? model, usage };
+	}
+	if (entry.type === "usage") return entry;
+	if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
+		return { usage: entry.message.usage };
+	}
+	if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) return { usage: entry.usage };
+}
+
 /** Group model-attributed usage by model and all other usage into a separate bucket. */
 export function getUsageCostBreakdown(entries: SessionEntry[]): UsageCostBreakdownEntry[] {
 	const totalsByKey = new Map<string, UsageTotals>();
 
 	for (const entry of entries) {
-		let key: string | undefined;
-		let usage: Usage | undefined;
-		if (entry.type === "message" && entry.message.role === "assistant") {
-			key = `${entry.message.provider}/${entry.message.responseModel ?? entry.message.model}`;
-			usage = entry.message.usage;
-		} else if (entry.type === "usage") {
-			key = `${entry.provider}/${entry.model}`;
-			usage = entry.usage;
-		} else if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.usage) {
-			key = "Tools/summaries";
-			usage = entry.message.usage;
-		} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
-			key = "Tools/summaries";
-			usage = entry.usage;
-		}
-		if (!key || !usage) continue;
+		const recorded = getEntryUsage(entry);
+		if (!recorded) continue;
+		const key = recorded.provider === undefined ? "Tools/summaries" : `${recorded.provider}/${recorded.model}`;
 
 		let totals = totalsByKey.get(key);
 		if (!totals) {
 			totals = createUsageTotals();
 			totalsByKey.set(key, totals);
 		}
-		addUsageToTotals(totals, usage);
+		addUsageToTotals(totals, recorded.usage);
 	}
 
 	return Array.from(totalsByKey, ([key, totals]) => ({

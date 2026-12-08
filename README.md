@@ -45,7 +45,7 @@ nix profile install .
 
 The profile install exposes `zzpi`. Use `nix build .` to produce `result/bin/zzpi`. The flake supports ARM64 and x86-64 on Linux and macOS.
 
-Nix builds are offline, so the bundled model data comes from a pi.dev model catalog revision pinned in `nix/model-catalog.json`. At runtime, Pi still overlays newer catalog data from pi.dev as usual. The Nix workflow replaces the pin on `main` when it no longer matches the checkout, for example after a provider is added or gains a new model type. To refresh it by hand:
+Nix and GitHub release builds use two reviewed pi.dev catalog revisions. `nix/model-catalog.json` supplies the base; `nix/openai-model-catalog.json` supplies only the backported GPT-6 Responses models. This keeps unrelated providers on metadata compatible with the fork. At runtime, Pi still overlays newer catalog data from pi.dev as usual. To evaluate a newer base pin by hand:
 
 ```bash
 npm run update:model-catalog-pin

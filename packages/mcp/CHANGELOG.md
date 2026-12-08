@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- On Windows, put MCP command arguments in `args` instead of embedding them in `command`, as on other platforms.
+
+### Fixed
+
+- Updated `cross-spawn` to 7.1.2 for [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m).
+- Read large Streamable HTTP events without rescanning every partial chunk ([#12451](https://github.com/earendil-works/pi/pull/12451) by [@petrroll](https://github.com/petrroll)).
+
 ## [1.5.2] - 2026-11-10
 
 ## [1.5.1] - 2026-11-09

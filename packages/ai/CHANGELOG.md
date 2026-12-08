@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added GPT-6.2 Astra and Sol to the OpenAI, Azure OpenAI, and OpenAI Codex catalogs.
+
+### Fixed
+
+- Preserve the selected thinking level and cached conversation on OpenAI Codex, including when the output token limit changes, and retry on a fresh WebSocket when the provider's connection expires ([#12269](https://github.com/earendil-works/pi/issues/12269), [#12444](https://github.com/earendil-works/pi/issues/12444), [#12229](https://github.com/earendil-works/pi/pull/12229) by [@petrroll](https://github.com/petrroll)).
+- Read large streamed events without rescanning every partial chunk ([#12451](https://github.com/earendil-works/pi/pull/12451) by [@petrroll](https://github.com/petrroll)).
+
 ## [1.5.2] - 2026-11-10
 
 ### Fixed

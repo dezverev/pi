@@ -1,7 +1,10 @@
 import { contentText } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "../agent-session.ts";
 import { estimateTokens } from "../compaction/index.ts";
-import { addUsageToTotals, createUsageTotals, type UsageTotals } from "../usage-totals.ts";
+import type { AppendUsageHandler, UsageRecord } from "../extensions/index.ts";
+import type { SessionEntry } from "../session-manager.ts";
+import { addUsageToTotals, combineUsage, createUsageTotals, getEntryUsage, type UsageTotals } from "../usage-totals.ts";
+import type { SubagentName } from "./names.ts";
 
 export interface ChildToolCall {
 	id: string;
@@ -23,6 +26,27 @@ export interface ChildActivity {
 	toolCalls: ChildToolCall[];
 	usage: ChildUsage;
 	latestOutputChars: number;
+}
+
+/** Pass the child's incurred usage to its immediate parent without adding it to model context. */
+export function recordChildUsage(entries: SessionEntry[], name: SubagentName, appendUsage: AppendUsageHandler): void {
+	const totals = new Map<string, UsageRecord>();
+	for (const entry of entries) {
+		const recorded = getEntryUsage(entry);
+		if (!recorded || (recorded.usage.totalTokens === 0 && recorded.usage.cost.total === 0)) continue;
+		const { provider, usage } = recorded;
+		// Tools and summaries can report usage without identifying a model.
+		const origin =
+			provider === undefined
+				? { provider: "subagent", model: "tools-and-summaries" }
+				: { provider, model: recorded.model };
+		const note = entry.type === "usage" && entry.kind === "subagent" ? entry.note : name;
+		const key = JSON.stringify([origin.provider, origin.model, note]);
+		const previous = totals.get(key);
+		if (previous) previous.usage = combineUsage(previous.usage, usage);
+		else totals.set(key, { kind: "subagent", ...origin, usage, note });
+	}
+	for (const record of totals.values()) appendUsage(record);
 }
 
 /** Tracks child activity for progress and saved tool details, separately from the model-visible report. */

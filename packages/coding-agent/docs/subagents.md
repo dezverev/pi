@@ -20,7 +20,7 @@ The tools work without zz-plugs or extension discovery in the parent. When migra
 
 ## Read a run
 
-Tool cards show the request scope and the child model once it is resolved. While the child runs, the card shows turns, tool calls, and output size; each vetting lens has its own status. Finished cards show the Markdown report, completion status, and reported token usage and cost when available. The captured-exchange token estimate is labeled separately. Use the configured expand key to see the full report and saved child tool history. That history is not added to the parent model's report.
+Tool cards show the request scope and the child model once it is resolved. While the child runs, the card shows turns, tool calls, and output size; each vetting lens has its own status. Finished cards show the Markdown report, completion status, and reported token usage and cost when available. The captured-exchange token estimate is labeled separately. Use the configured expand key to see the full report and saved child tool history. That history is not added to the parent model's report. The parent footer and session statistics include reported usage from all child runs, including nested scouts and runs that fail or are cancelled. Usage records do not enter the model's context.
 
 `vettingagents` and `visual-critic` also declare an `outputSchema`. Codemode receives the full `structuredContent`; the parent model sees a bounded Markdown report. Vetting returns `complete` and one result per lens. Completed lenses include a verdict, findings (`severity`, `citation`, `evidence`), and `verificationGaps`. A failed lens or malformed report makes `complete` false without dropping the other lenses. `complete` does not mean the change passed review.
 

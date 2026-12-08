@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Treat `@` file queries starting with a hyphen as search text rather than `fd` options ([#12720](https://github.com/earendil-works/pi/pull/12720) by [@acmerfight](https://github.com/acmerfight)).
+- Read large bracketed pastes without rescanning the whole paste on every chunk ([#12451](https://github.com/earendil-works/pi/pull/12451) by [@petrroll](https://github.com/petrroll)).
+
 ## [1.5.2] - 2026-11-10
 
 ## [1.5.1] - 2026-11-09

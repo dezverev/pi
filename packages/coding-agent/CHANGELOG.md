@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Subagent costs in session totals](docs/subagents.md#read-a-run)**: the footer and session statistics include nested, failed, and cancelled runs.
+- **[GPT-6.2 Astra and Sol](docs/providers.md)**: Sol is the default on OpenAI, Azure OpenAI, and Codex, with fixes for Codex caching and reconnects.
+- **Standalone extension compatibility**: the binary resolves npm dependencies declared through `main` or `exports`, including nested imports.
+
+### Breaking Changes
+
+- `SessionManager.open(path)` without `sessionDir` now uses the session working directory's default storage for new sessions, rather than the opened file's folder. Pass that folder explicitly to keep using it. SDK callers can use `getCustomSessionDir()` to distinguish custom from default storage.
+- On Windows, MCP commands must put arguments in `args`, not in the `command` string.
+
+### Added
+
+- Added GPT-6.2 Astra and Sol on OpenAI, Azure OpenAI, and OpenAI Codex. Sol is now the default on those providers.
+- Added `pi.appendUsage()` for usage not carried by session messages. Session totals now include native subagent usage, including nested scouts and calls that fail or are cancelled.
+
+### Fixed
+
+- Updated `undici`, `minimatch`, and `cross-spawn` to their patched releases.
+- Fixed standalone binaries failing to resolve extension dependencies whose entry point is declared in `package.json` `main` or `exports` ([#12046](https://github.com/earendil-works/pi/pull/12046) by [@robopipi](https://github.com/apps/robopipi)).
+- Fixed interrupted tool batches leaving calls without results after Esc ([#9986](https://github.com/earendil-works/pi/issues/9986)).
+- Fixed large session and RPC lines, streamed MCP events, and bracketed pastes stalling the process ([#12451](https://github.com/earendil-works/pi/pull/12451) by [@petrroll](https://github.com/petrroll)).
+- Fixed a lost terminal bypassing session cleanup ([#12701](https://github.com/earendil-works/pi/pull/12701) by [@petrroll](https://github.com/petrroll)).
+- Fixed session storage after continuing in another directory, and resume commands for sessions opened from elsewhere ([#12702](https://github.com/earendil-works/pi/pull/12702) by [@petrroll](https://github.com/petrroll)).
+- Fixed `@` file autocomplete treating queries starting with a hyphen as `fd` options ([#12720](https://github.com/earendil-works/pi/pull/12720) by [@acmerfight](https://github.com/acmerfight)).
+- Fixed OpenAI Codex resending cached history when thinking effort or the output limit changes, and retry on a fresh WebSocket when the provider closes an expired connection ([#12269](https://github.com/earendil-works/pi/issues/12269), [#12444](https://github.com/earendil-works/pi/issues/12444), [#12229](https://github.com/earendil-works/pi/pull/12229) by [@petrroll](https://github.com/petrroll)).
+
 ## [1.5.3] - 2026-12-01
 
 ### New Features

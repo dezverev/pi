@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { type Api, type AssistantMessage, contentText, type ImageContent, type Model } from "@earendil-works/pi-ai";
+import type { AppendUsageHandler } from "../extensions/index.ts";
 import { emitSessionShutdownEvent } from "../extensions/runner.ts";
 import { LIST_MCP_RESOURCE_TEMPLATES_TOOL, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL } from "../mcp-servers.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
 import type { SettingsManager } from "../settings-manager.ts";
-import { type ChildActivity, createChildActivity } from "./activity.ts";
+import { type ChildActivity, createChildActivity, recordChildUsage } from "./activity.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
 import { getSubagentModels, loadSubagentProfile } from "./profile.ts";
 
@@ -20,6 +21,7 @@ export interface ChildEnvironment {
 	model?: Model<Api>;
 	persist: boolean;
 	blockImages: boolean;
+	appendUsage: AppendUsageHandler;
 }
 
 export type ChildResult = ChildActivity & {
@@ -179,9 +181,14 @@ export async function runChildAgent(
 		} finally {
 			unsubscribe();
 			signal.removeEventListener("abort", stop);
-			await emitSessionShutdownEvent(session.extensionRunner, { type: "session_shutdown", reason: "quit" });
-			session.dispose();
-			await modelRuntime.settleCredentialWrites();
+			try {
+				await emitSessionShutdownEvent(session.extensionRunner, { type: "session_shutdown", reason: "quit" });
+			} finally {
+				// Harvest persisted accounting, including nested scouts and extension shutdown usage.
+				session.dispose();
+				recordChildUsage(sessionManager.getEntries(), task.name, environment.appendUsage);
+				await modelRuntime.settleCredentialWrites();
+			}
 		}
 	} catch (error) {
 		return {
