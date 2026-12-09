@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed latest-release lookup in the Windows installer on PowerShell 7 while retaining Windows PowerShell support.
+- Fixed Windows installer architecture detection on hosts without `RuntimeInformation.OSArchitecture`, including 32-bit PowerShell on 64-bit Windows.
 
 ### Removed
 

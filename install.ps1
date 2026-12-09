@@ -22,10 +22,11 @@ if (-not $Version) {
 }
 if ($Version -notmatch '^[0-9A-Za-z.+_-]+$') { throw "Invalid zzpi version: $Version" }
 
-$Architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+# WOW64 reports the native architecture separately from the PowerShell process architecture.
+$Architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 $Platform = switch ($Architecture) {
-  'Arm64' { 'windows-arm64' }
-  'X64' { 'windows-x64' }
+  'ARM64' { 'windows-arm64' }
+  'AMD64' { 'windows-x64' }
   default { throw "Unsupported Windows architecture: $Architecture" }
 }
 $Asset = "pi-$Platform.zip"
