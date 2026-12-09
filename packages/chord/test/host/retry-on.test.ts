@@ -188,11 +188,14 @@ describe("retryOn", () => {
 			serveUser(h, opens);
 		});
 		const refs = await (async () => {
+			const start = objects.length;
 			const user = host.hold(User, { id: 1 }, context);
 			await flushed();
+			// Identify this instance while held: it may already be collected after release.
+			const held = objects.slice(start).filter((ref) => ref.deref()?.label === "app.user(1)");
 			user.release();
 			await flushed();
-			return objects.filter((ref) => ref.deref()?.label === "app.user(1)");
+			return held;
 		})();
 		expect(refs.length).toBeGreaterThan(0);
 		await expectCollected(...refs);
