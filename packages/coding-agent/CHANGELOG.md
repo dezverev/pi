@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Removed
+
+- Removed the unused p2, Chord, Durable, and Env workspaces from this fork. zzpi's CLI and SDK do not depend on them.
+
 ## [1.6.2] - 2026-12-09
 
 ### Added
