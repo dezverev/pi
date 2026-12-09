@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Exported `decodePrintableKey()` for printable Kitty and xterm extended keyboard input ([#12728](https://github.com/earendil-works/pi/pull/12728) by [@acmerfight](https://github.com/acmerfight)).
+
+### Fixed
+
+- Enter on absolute path and command-argument suggestions completes the text without submitting it; Enter on a slash-command name still runs the command ([#12312](https://github.com/earendil-works/pi/pull/12312) by [@acmerfight](https://github.com/acmerfight)).
+- Keep the selected setting when cursor movement leaves the search text unchanged ([#12334](https://github.com/earendil-works/pi/pull/12334) by [@petrroll](https://github.com/petrroll)).
+- Handle shifted terminal input in `Input`, and make Shift+Backspace and Shift+Delete configurable through the standard delete bindings ([#12728](https://github.com/earendil-works/pi/pull/12728) by [@acmerfight](https://github.com/acmerfight), [#12740](https://github.com/earendil-works/pi/pull/12740) by [@petrroll](https://github.com/petrroll)).
+- Report the original terminal width error even if writing its crash log fails ([#12452](https://github.com/earendil-works/pi/pull/12452) and [#12461](https://github.com/earendil-works/pi/pull/12461) by [@petrroll](https://github.com/petrroll)).
+
 ## [1.6.1] - 2026-12-09
 
 ## [1.6.0] - 2026-12-08

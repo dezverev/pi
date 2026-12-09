@@ -64,6 +64,18 @@ describe("KeybindingsManager", () => {
 		assert.deepStrictEqual(keybindings.getKeys("tui.editor.cursorUp"), ["up"]);
 	});
 
+	it("does not let shifted-delete defaults take over configured shortcuts", () => {
+		const keybindings = new KeybindingsManager(TUI_KEYBINDINGS, {
+			"tui.editor.deleteWordBackward": "shift+backspace",
+			"tui.editor.deleteWordForward": "shift+delete",
+		});
+
+		assert.deepStrictEqual(keybindings.getKeys("tui.editor.deleteCharBackward"), ["backspace"]);
+		assert.deepStrictEqual(keybindings.getKeys("tui.editor.deleteCharForward"), ["delete", "ctrl+d"]);
+		assert.equal(keybindings.matches("\x1b[127;2u", "tui.editor.deleteWordBackward"), true);
+		assert.equal(keybindings.matches("\x1b[3;2~", "tui.editor.deleteWordForward"), true);
+	});
+
 	it("still reports direct user binding conflicts without evicting defaults", () => {
 		const keybindings = new KeybindingsManager(TUI_KEYBINDINGS, {
 			"tui.input.submit": "ctrl+x",

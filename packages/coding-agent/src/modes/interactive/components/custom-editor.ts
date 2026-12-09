@@ -147,6 +147,8 @@ export class CustomEditor extends Editor {
 		// Check all other app actions
 		for (const [action, handler] of this.actionHandlers) {
 			if (action !== "app.interrupt" && action !== "app.exit" && this.keybindings.matches(data, action)) {
+				// Like Enter, follow-up applies a file or argument suggestion without submitting the draft.
+				if (action === "app.message.followUp" && this.confirmAutocomplete() === "applied") return;
 				handler();
 				return;
 			}

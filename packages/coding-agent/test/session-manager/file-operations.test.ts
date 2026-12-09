@@ -1,12 +1,16 @@
 import { constants as bufferConstants } from "buffer";
+import type * as fs from "fs";
 import {
 	appendFileSync,
 	chmodSync,
+	close,
 	closeSync,
+	createReadStream,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	read,
 	readdirSync,
 	readFileSync,
 	rmSync,
@@ -15,10 +19,15 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { APP_NAME, ENV_AGENT_DIR, getSessionsDir } from "../../src/config.ts";
 import { findMostRecentSession, loadEntriesFromFile, SessionManager } from "../../src/core/session-manager.ts";
 import { assistantMsg, readSessionFileRoles, userMsg } from "../utilities.ts";
+
+vi.mock("fs", async (importOriginal) => {
+	const actual = await importOriginal<typeof fs>();
+	return { ...actual, createReadStream: vi.fn(actual.createReadStream) };
+});
 
 const HEADER_SCAN_LIMIT_BYTES = 1024 * 1024;
 
@@ -586,5 +595,93 @@ describe("SessionManager session file creation", () => {
 
 		session.appendMessage(userMsg("second question"));
 		expect(readSessionFileRoles(session.getSessionFile()!)).toEqual(["session", "model_change", "user"]);
+	});
+});
+
+describe("SessionManager listing abort", () => {
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = mkdtempSync(join(tmpdir(), "session-list-abort-"));
+	});
+
+	afterEach(() => {
+		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	// #11956
+	it("cancels an active listing without waiting for the next newline", async () => {
+		const file = join(tempDir, "incomplete.jsonl");
+		writeFileSync(file, "");
+		const stream = createReadStream(file, { encoding: "utf8" });
+		const started = Promise.withResolvers<void>();
+		stream._read = () => {
+			stream._read = () => {};
+			stream.push('{"type":');
+			started.resolve();
+		};
+		vi.mocked(createReadStream).mockReturnValueOnce(stream);
+		try {
+			const controller = new AbortController();
+			const listing = SessionManager.list(tempDir, tempDir, undefined, controller.signal);
+			await started.promise;
+			controller.abort();
+			await expect(listing).rejects.toMatchObject({ name: "AbortError" });
+			expect(stream.destroyed).toBe(true);
+		} finally {
+			vi.mocked(createReadStream).mockReset();
+			stream.destroy();
+		}
+	});
+
+	// #11956
+	it("handles a failed session file open after cancellation closes readline", async () => {
+		const file = join(tempDir, "vanishing.jsonl");
+		writeFileSync(file, "");
+		const opening = Promise.withResolvers<() => void>();
+		const stream = createReadStream(file, {
+			encoding: "utf8",
+			fs: {
+				open(_file: string, _flags: string, _mode: number, callback: (err: NodeJS.ErrnoException) => void) {
+					opening.resolve(() => callback(Object.assign(new Error("file vanished"), { code: "ENOENT" })));
+				},
+				read,
+				close,
+			},
+		});
+		const attached = Promise.withResolvers<void>();
+		vi.mocked(createReadStream).mockImplementationOnce(() => {
+			attached.resolve();
+			return stream;
+		});
+		const closed = new Promise<void>((resolve) => stream.once("close", resolve));
+		const controller = new AbortController();
+		const listing = SessionManager.list(tempDir, tempDir, undefined, controller.signal);
+		// The stream can start opening before the selector has received it and attached readline.
+		const [failOpen] = await Promise.all([opening.promise, attached.promise]);
+		controller.abort();
+		await expect(listing).rejects.toMatchObject({ name: "AbortError" });
+		failOpen();
+		// Unlike events.once(), this promise does not attach an error handler that would conceal the crash.
+		await closed;
+	});
+
+	// #11956
+	it("does not crash when aborted after a file that is not a session was skipped", async () => {
+		// Larger than one 64 KB stream chunk, so the file is still being read when the listing skips it.
+		writeFileSync(join(tempDir, "other.jsonl"), `{"type":"other"}\n${"x".repeat(1024 * 1024)}\n`);
+		const controller = new AbortController();
+		const uncaught: unknown[] = [];
+		const onUncaught = (error: unknown) => uncaught.push(error);
+		process.on("uncaughtException", onUncaught);
+		try {
+			expect(await SessionManager.listAll(tempDir, undefined, controller.signal)).toEqual([]);
+			// The session picker aborts its loads when it closes, after files were skipped.
+			controller.abort();
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		} finally {
+			process.off("uncaughtException", onUncaught);
+		}
+		expect(uncaught).toEqual([]);
 	});
 });

@@ -62,6 +62,8 @@ export type Keybinding = keyof Keybindings;
 
 export interface KeybindingDefinition {
 	defaultKeys: KeyId | KeyId[];
+	/** Additional defaults that yield to an explicit binding for the same key. */
+	fallbackKeys?: KeyId[];
 	description?: string;
 }
 
@@ -115,10 +117,12 @@ export const TUI_KEYBINDINGS = {
 	"tui.editor.pageDown": { defaultKeys: ["pageDown", "ctrl+pageDown"], description: "Page down" },
 	"tui.editor.deleteCharBackward": {
 		defaultKeys: "backspace",
+		fallbackKeys: ["shift+backspace"],
 		description: "Delete character backward",
 	},
 	"tui.editor.deleteCharForward": {
 		defaultKeys: ["delete", "ctrl+d"],
+		fallbackKeys: ["shift+delete"],
 		description: "Delete character forward",
 	},
 	"tui.editor.deleteWordBackward": {
@@ -262,7 +266,13 @@ export class KeybindingsManager {
 
 		for (const [id, definition] of Object.entries(this.definitions)) {
 			const userKeys = this.userBindings[id];
-			const keys = userKeys === undefined ? normalizeKeys(definition.defaultKeys) : normalizeKeys(userKeys);
+			const keys =
+				userKeys === undefined
+					? [
+							...normalizeKeys(definition.defaultKeys),
+							...(definition.fallbackKeys ?? []).filter((key) => !userClaims.has(key)),
+						]
+					: normalizeKeys(userKeys);
 			this.keysById.set(id as Keybinding, keys);
 		}
 	}

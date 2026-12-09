@@ -589,8 +589,7 @@ class SessionList implements Component, Focusable {
 		// Only triggers deletion when the query is empty; otherwise it is forwarded to the input
 		if (kb.matches(keyData, "app.session.deleteNoninvasive")) {
 			if (this.searchInput.getValue().length > 0) {
-				this.searchInput.handleInput(keyData);
-				this.filterSessions(this.searchInput.getValue());
+				this.handleSearchInput(keyData);
 				return;
 			}
 
@@ -598,22 +597,28 @@ class SessionList implements Component, Focusable {
 			return;
 		}
 
-		this.selectionTouched = true;
 		// Up arrow
 		if (kb.matches(keyData, "tui.select.up")) {
+			this.selectionTouched = true;
 			this.selectedIndex = Math.max(0, this.selectedIndex - 1);
 		}
 		// Down arrow
 		else if (kb.matches(keyData, "tui.select.down")) {
-			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + 1);
+			this.selectionTouched = true;
+			this.selectedIndex = Math.max(0, Math.min(this.filteredSessions.length - 1, this.selectedIndex + 1));
 		}
 		// Page up - jump up by maxVisible items
 		else if (kb.matches(keyData, "tui.select.pageUp")) {
+			this.selectionTouched = true;
 			this.selectedIndex = Math.max(0, this.selectedIndex - this.maxVisible);
 		}
 		// Page down - jump down by maxVisible items
 		else if (kb.matches(keyData, "tui.select.pageDown")) {
-			this.selectedIndex = Math.min(this.filteredSessions.length - 1, this.selectedIndex + this.maxVisible);
+			this.selectionTouched = true;
+			this.selectedIndex = Math.max(
+				0,
+				Math.min(this.filteredSessions.length - 1, this.selectedIndex + this.maxVisible),
+			);
 		}
 		// Enter
 		else if (kb.matches(keyData, "tui.select.confirm")) {
@@ -630,9 +635,22 @@ class SessionList implements Component, Focusable {
 		}
 		// Pass everything else to search input
 		else {
-			this.searchInput.handleInput(keyData);
-			this.filterSessions(this.searchInput.getValue());
+			this.handleSearchInput(keyData);
 		}
+	}
+
+	/** Applies a key to the search query; a changed, non-empty query selects the top row, the best match. */
+	private handleSearchInput(keyData: string): void {
+		const previousQuery = this.searchInput.getValue();
+		this.searchInput.handleInput(keyData);
+		const query = this.searchInput.getValue();
+		// Cursor keys leave the query as it is and must not move the selection.
+		if (query === previousQuery) return;
+		this.filterSessions(query);
+		if (!query.trim()) return;
+		this.selectedIndex = 0;
+		// Untouched, sessions that are still loading keep the selection on the top row instead of on this session.
+		this.selectionTouched = false;
 	}
 }
 

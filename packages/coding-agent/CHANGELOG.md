@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed shifted terminal keys being ignored in dialogs and `/tree` search, including Shift+Backspace and Shift+Delete ([#12728](https://github.com/earendil-works/pi/pull/12728) by [@acmerfight](https://github.com/acmerfight), [#12740](https://github.com/earendil-works/pi/pull/12740) by [@petrroll](https://github.com/petrroll)).
+- Apply the selected autocomplete suggestion when queuing a follow-up with Alt+Enter ([upstream fix](https://github.com/earendil-works/pi/commit/27157503e) by [@vegardstikbakke](https://github.com/vegardstikbakke)).
+- Select the best search match in `/login`, `/logout`, `/resume`, and `/scoped-models` when the query changes, and keep the highlighted row in searchable selectors when only the cursor moves ([#12246](https://github.com/earendil-works/pi/pull/12246) by [@acmerfight](https://github.com/acmerfight), [#12334](https://github.com/earendil-works/pi/pull/12334) by [@petrroll](https://github.com/petrroll)).
+- Fixed crashes when cancelling a local file read or a session listing, and when `gh` cannot start during `/share` ([#12025](https://github.com/earendil-works/pi/pull/12025) by [@houskape](https://github.com/houskape)).
+- Keep the available bash output when saving the full output fails, and report temp directory failures in `/share` and external editing without crashing ([#12452](https://github.com/earendil-works/pi/pull/12452) and [#12461](https://github.com/earendil-works/pi/pull/12461) by [@petrroll](https://github.com/petrroll)).
+
+### Removed
+
+- Stopped reporting installs and updates to `pi.dev`. Update checks and provider attribution are unchanged.
+
 ## [1.6.1] - 2026-12-09
 
 ### Fixed

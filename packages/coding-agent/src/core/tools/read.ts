@@ -73,11 +73,25 @@ const defaultReadOperations: ReadOperations = {
  * as /proc files) and other file types until EOF.
  */
 async function* readLocalFileChunks(path: string, { signal }: { signal?: AbortSignal }): AsyncIterable<Uint8Array> {
+	signal?.throwIfAborted();
 	const handle = await fsOpen(path, "r");
 	try {
+		signal?.throwIfAborted();
 		const stats = await handle.stat();
+		signal?.throwIfAborted();
 		const end = stats.isFile() && stats.size > 0 ? stats.size - 1 : undefined;
-		yield* handle.createReadStream({ end, signal, autoClose: false });
+		const stream = handle.createReadStream({ end, autoClose: false });
+		// The iterator propagates read errors while active, but a pending I/O error may arrive after it detaches.
+		stream.on("error", () => {});
+		// Destroy without an AbortError event: the read tool itself rejects on abort (#11956).
+		const onAbort = () => stream.destroy();
+		signal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			yield* stream;
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+			stream.destroy();
+		}
 	} finally {
 		await handle.close();
 	}

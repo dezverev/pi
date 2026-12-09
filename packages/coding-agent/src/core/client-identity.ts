@@ -5,7 +5,7 @@ import { isInstallTelemetryEnabled } from "./telemetry.ts";
 
 /**
  * How pi's requests identify it to providers: a detailed `User-Agent` with pi's version, and attribution to pi as a
- * CLI agent while install telemetry is enabled.
+ * CLI agent when provider attribution is enabled.
  */
 export function getClientIdentity(settingsManager: SettingsManager): ClientIdentity {
 	return {

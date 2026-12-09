@@ -298,7 +298,7 @@ export const SettingsSchema = Type.Object(
 		),
 		enableInstallTelemetry: Type.Optional(
 			Type.Boolean({
-				description: "Send an anonymous version and update ping after changelog-detected updates.",
+				description: "Include Pi attribution headers on requests to supported model providers.",
 				default: SETTINGS_DEFAULTS.enableInstallTelemetry,
 			}),
 		),
