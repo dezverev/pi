@@ -1,0 +1,39 @@
+{
+	"views": [
+		{
+			"label": "Candidate 1 — Blue AI",
+			"score": 8.5,
+			"observation": "The white-hot roots stay at the back and lower-leg nozzles as the jets lengthen. Fine sparks follow the rearward thrust line, while the sand spreads below and is left behind. No colored torso flash or suspended blast ring reads at ignition. The main distraction is the density of the dust: from the upper-right to the lower-left frame it masks the foot jets just as the mech lifts.",
+			"fatalDefects": []
+		},
+		{
+			"label": "Candidate 2 — Red AI",
+			"score": 8.3,
+			"observation": "The side angle makes the direction of acceleration particularly clear: the long amber exhaust points back over the launch site, and the last frame separates the short leg jets from the lingering dust. The flare at peak thrust merges the neighboring back jets into one broad white source, but it still reads as nozzle emission, not a body flash. The round dust front stays low rather than traveling with the torso.",
+			"fatalDefects": []
+		},
+		{
+			"label": "Candidate 3 — Player",
+			"score": 8.1,
+			"observation": "From directly behind, the ignition grows out of distinct bright nozzle points into sustained jets. The dust expands across the road and falls behind; there is no separate detonation around the body. The rear view compresses the smoke trail against the lower back and left leg, especially in the bottom row, where successive pale puffs make the exhaust look more segmented than in the reference.",
+			"fatalDefects": []
+		}
+	],
+	"receipts": [
+		{
+			"label": "Positive reference 1",
+			"observation": "The top-middle frame separates a narrow downward jet from a broad sand wake beneath it. In the top-right frame the thrust points sideways while the dust still hangs below the departing mech. That separation makes the dust read as a response from the ground rather than an explosion attached to the body."
+		}
+	],
+	"improvements": [
+		"Reduce the peak opacity of the ground dust immediately around the feet. Keep its outward spread, but let the foot jets remain visible through lift-off.",
+		"Narrow the brightest portion of the back jets slightly at peak ignition so the individual nozzle origins remain distinct, particularly on Red AI.",
+		"Vary the spacing and fade of the trailing smoke puffs so the player's rear view shows a dissipating wake rather than a chain of similar clumps."
+	],
+	"strengths": [
+		"Preserve the fixed nozzle origins and directional sparks; they explain the acceleration without a body-centered flash.",
+		"Keep the launch dust behind as the mech advances. Its separation from the moving exhaust is the clearest match to the reference.",
+		"Maintain the consistent white-core, amber-tail propulsion across Blue AI, Red AI and the player."
+	],
+	"missingEvidence": []
+}

@@ -169,7 +169,11 @@ export async function runChildAgent(
 			};
 			if (signal.aborted) return { ...details, ...abortResult(timeout) };
 			if (interrupted) return { ...details, ...interrupted };
-			const text = final ? contentText(final.content, "").trim() : "";
+			const reply = final ? contentText(final.content, "") : "";
+			// A normally stopped critic turn goes through report validation even when its reply is blank.
+			if (final?.stopReason === "stop" && task.name === "visual-critic")
+				return { ...details, status: "completed", text: reply };
+			const text = reply.trim();
 			if (final?.stopReason === "stop" && text) return { ...details, status: "completed", text };
 			return {
 				...details,

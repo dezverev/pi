@@ -848,6 +848,92 @@ describe("built-in subagents", () => {
 		});
 	});
 
+	test("accepts Astra's original dash report in one turn and keeps the scores on their images", async () => {
+		const run = await start();
+		const [blue, red, player, reference] = ["01_blue", "02_red", "03_player", "ref_flight"].map((id) => {
+			const path = join(root, `${id}.png`);
+			writeFileSync(path, PNG);
+			return path;
+		});
+		const params = {
+			brief: "Review the dash effects",
+			captures: [blue, red, player],
+			references: [reference],
+			rubric: "general",
+		};
+		const reply = readFileSync(new URL("../fixtures/visual-critic-astra-dash.json", import.meta.url), "utf8");
+		let result: unknown;
+		run.session.subscribe((event) => {
+			if (event.type === "tool_execution_end" && event.toolName === "visual-critic") result = event.result;
+		});
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("visual-critic", params)], { stopReason: "toolUse" }),
+			fauxAssistantMessage(reply),
+			fauxAssistantMessage("Done"),
+		]);
+		await run.session.prompt("Use the critic");
+		expect(result).toMatchObject({
+			isError: false,
+			details: { usage: { turns: 1 }, toolCalls: [] },
+			structuredContent: {
+				blind: true,
+				images: [{ path: blue }, { path: red }, { path: player }, { path: reference }],
+				review: {
+					verdict: "pass",
+					primary: 8.5,
+					mean: expect.closeTo(8.3),
+					fatalCount: 0,
+					views: [
+						{ label: "Candidate 1", score: 8.5 },
+						{ label: "Candidate 2", score: 8.3 },
+						{ label: "Candidate 3", score: 8.1 },
+					],
+					receipts: [{ label: "Positive reference 1" }],
+				},
+			},
+		});
+	});
+
+	test("keeps a rejected critic reply and its precise reason on the expandable tool card", async () => {
+		const run = await start();
+		const capture = join(root, "capture.png");
+		const reference = join(root, "reference.png");
+		writeFileSync(capture, PNG);
+		writeFileSync(reference, PNG);
+		const name = "visual-critic";
+		const params = { brief: "Review the motion", captures: [capture], references: [reference], rubric: "general" };
+		const reply = '  {"verdict":"incomplete","missingEvidence":42}\n';
+		const reason = "/missingEvidence: must be array";
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall(name, params)], { stopReason: "toolUse" }),
+			fauxAssistantMessage(reply),
+			fauxAssistantMessage("Done"),
+		]);
+		await run.session.prompt("Use the critic");
+		const result = getToolResult(run, name);
+		expect(result).toMatchObject({
+			isError: true,
+			details: { usage: { turns: 1 }, rejectedReply: { reply, reason } },
+		});
+		expect(contentText(result.content)).not.toContain(reply.trim());
+		initTheme("dark");
+		const card = new ToolExecutionComponent(
+			name,
+			result.toolCallId,
+			params,
+			{},
+			run.session.getToolDefinition(name),
+			new TuiMainScreen(new VirtualTerminal()),
+			root,
+		);
+		card.updateResult(result);
+		expect(stripAnsi(card.render(160).join("\n"))).not.toContain("Raw reply:");
+		card.setExpanded(true);
+		const text = stripAnsi(card.render(160).join("\n"));
+		expect(text).toContain(`Validation reason: ${JSON.stringify(reason)}`);
+		expect(text).toContain(`Raw reply: ${JSON.stringify(reply)}`);
+	});
+
 	test.each([
 		["identical turns", [".", ".", "."]],
 		["an alternating cycle", [".", "agent", ".", "agent", ".", "agent"]],

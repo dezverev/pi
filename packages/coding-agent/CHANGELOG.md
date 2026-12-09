@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the visual critic rejecting otherwise valid reviews when a reviewer adds a title after an attachment label. The expanded tool card shows rejected replies and why they were rejected.
+- The visual critic no longer fails a review solely because an auxiliary view scores higher than the primary.
+
 ## [1.6.0] - 2026-12-08
 
 ### New Features

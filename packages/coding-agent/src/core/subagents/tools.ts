@@ -11,7 +11,7 @@ import type { ToolDef } from "../tools/index.ts";
 import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
 import { formatVettingReport, limitReport } from "./report.ts";
 import { collectLens, lensInstructions, renderLens, vettingOutput } from "./vetting-result.ts";
-import { prepareVisualReview, VISUAL_CRITIC_PROMPT, visualReviewSchema } from "./visual-critic.ts";
+import { prepareVisualReview, visualCriticPrompt, visualReviewSchema } from "./visual-critic.ts";
 import { evaluateVisual, incompleteVisual, renderVisual, visualOutput } from "./visual-result.ts";
 
 const SCOUT_PROMPT = `You are a read-only codebase scout and read planner. Inspect the requested repository-relative paths and nearby supporting files. Answer focused factual questions about ordinary code, config, docs, and how-to material. Start with a short subsystem map or answer, candidate files, symbol/search/line anchors, the smallest exact ranges the parent should read, areas to skip, and explicit uncertainty. Cite repository-relative paths and lines. Keep snippets short; never dump whole files or raw tool output. Ask for a narrower question if the scope is too broad.
@@ -202,16 +202,16 @@ export function createSubagentTools(environment: () => ChildEnvironment): ToolDe
 				const { prompt, images, evidence } = prepared;
 				onUpdate?.(textResult(`Visual critic: reviewing ${images.length} images`));
 				const run = await runChildAgent(
-					{ name: "visual-critic", instructions: VISUAL_CRITIC_PROMPT, prompt, images },
+					{ name: "visual-critic", instructions: visualCriticPrompt(params.rubric), prompt, images },
 					env,
 					signal,
 					(activity) => onUpdate?.(textResult(formatChildProgress(activity), { ...activity, status: "running" })),
 				);
 				const { text, ...details } = run;
-				const review =
+				const { review, rejectedReply } =
 					run.status === "completed"
 						? evaluateVisual(text, evidence, params.rubric)
-						: incompleteVisual(`${run.status}: ${text}`);
+						: { review: incompleteVisual(`${run.status}: ${text}`) };
 				const qualification =
 					run.isolated || run.status !== "completed"
 						? ""
@@ -222,9 +222,7 @@ export function createSubagentTools(environment: () => ChildEnvironment): ToolDe
 						{
 							...details,
 							images: evidence,
-							...(run.status === "completed" && review.verdict === "incomplete"
-								? { reviewStatus: review.verdict }
-								: {}),
+							...(rejectedReply ? { reviewStatus: "incomplete", rejectedReply } : {}),
 						},
 					),
 					structuredContent: { blind: run.isolated, images: evidence, review },

@@ -4,6 +4,7 @@ import type { ToolRenderContext, ToolRenderResultOptions } from "../../../core/e
 import type { ChildActivity, ChildUsage } from "../../../core/subagents/activity.ts";
 import type { ChildResult } from "../../../core/subagents/child.ts";
 import type { SubagentName } from "../../../core/subagents/names.ts";
+import type { RejectedVisualReply } from "../../../core/subagents/visual-result.ts";
 import { createUsageTotals } from "../../../core/usage-totals.ts";
 import { getMarkdownTheme, type Theme } from "../theme/theme.ts";
 
@@ -14,6 +15,7 @@ type ChildDisplayDetails = Partial<ChildActivity & Pick<ChildResult, "durationMs
 
 export interface SubagentDisplayDetails extends ChildDisplayDetails {
 	lenses?: (ChildDisplayDetails & { label: string })[];
+	rejectedReply?: RejectedVisualReply;
 }
 
 /** Compact call preview, following the original zz-lib layout. */
@@ -65,6 +67,14 @@ export function renderSubagentResult(
 		card.addChild(new Spacer(1));
 		card.addChild(new Markdown(preview, 0, 0, getMarkdownTheme()));
 		if (short) card.addChild(new Text(context.keyHint("app.tools.expand", `to expand ${name} report`), 0, 0));
+		const rejected = details?.rejectedReply;
+		if (rejected) {
+			const diagnostics = options.expanded
+				? `Validation reason: ${JSON.stringify(rejected.reason)}\nRaw reply: ${JSON.stringify(rejected.reply)}`
+				: `Critic reply rejected (${context.keyHint("app.tools.expand", "to see why")})`;
+			card.addChild(new Spacer(1));
+			card.addChild(new Text(theme.fg("dim", diagnostics), 0, 0));
+		}
 	}
 	if (details?.lenses?.length) {
 		for (const lens of details.lenses) {

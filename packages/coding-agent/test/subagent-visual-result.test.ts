@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { evaluateVisual } from "../src/core/subagents/visual-result.ts";
+import { evaluateVisual, renderVisual } from "../src/core/subagents/visual-result.ts";
 
 const evidence = ["Candidate 1", "Candidate 2", "Positive reference 1"].map((label) => ({ label }));
 const report = {
@@ -10,7 +10,7 @@ const report = {
 	missingEvidence: [],
 };
 function evaluate(changes: object) {
-	return evaluateVisual(JSON.stringify({ ...report, ...changes }), evidence, "general");
+	return evaluateVisual(JSON.stringify({ ...report, ...changes }), evidence, "general").review;
 }
 
 describe("visual gate", () => {
@@ -24,16 +24,54 @@ describe("visual gate", () => {
 				JSON.stringify({ ...report, gutCheck, receipts }),
 				[...evidence.slice(0, 2), ...receipts],
 				"mech",
-			).verdict,
+			).review.verdict,
 		).toBe("fail");
 	});
-	test("passes at the boundary, but a stronger auxiliary view or low mean fails", () => {
-		expect(evaluate({})).toMatchObject({ verdict: "pass", primary: 7.5, mean: 7.5 });
-		for (const score of [7.49, 8])
-			expect(evaluate({ views: [{ ...report.views[0], score }, report.views[1]] })).toMatchObject({
-				verdict: "fail",
-				primary: 7.5,
-			});
+	test.each([
+		{ primary: 7.5, auxiliary: 7.5, verdict: "pass", failedChecks: [] },
+		{ primary: 7.8, auxiliary: 8, verdict: "pass", failedChecks: [] },
+		{ primary: 7.5, auxiliary: 7.49, verdict: "fail", failedChecks: ["Mean below 7.5."] },
+		{ primary: 7.4, auxiliary: 9, verdict: "fail", failedChecks: ["Primary below 7.5."] },
+	])("primary $primary and auxiliary $auxiliary: $verdict", ({ primary, auxiliary, verdict, failedChecks }) => {
+		const views = [
+			{ ...report.views[0], score: auxiliary },
+			{ ...report.views[1], score: primary },
+		];
+		expect(evaluate({ views })).toMatchObject({ verdict, failedChecks, primary, mean: (primary + auxiliary) / 2 });
+	});
+	test("keeps a titled low score as a complete FAIL in attachment order", () => {
+		const result = evaluate({
+			views: [
+				{ ...report.views[0], label: "Candidate 2 – Red", score: 7.1 },
+				{ ...report.views[1], label: "Candidate 1 — Blue", score: 2 },
+			],
+			receipts: [{ ...report.receipts[0], label: "Positive reference 1 - Target" }],
+		});
+		expect(result).toMatchObject({
+			verdict: "fail",
+			primary: 2,
+			mean: 4.55,
+			receipts: [{ label: "Positive reference 1" }],
+		});
+		const text = renderVisual(result);
+		expect(text).toContain("| Candidate 1 | 2 | FAIL |");
+		expect(text).toContain("| Candidate 2 | 7.1 | BORDERLINE |");
+	});
+	test.each([
+		["Candidate 2 — Another view", "Duplicate assessment for Candidate 2."],
+		["Candidate 10 — Blue AI", 'Unexpected assessment label: "Candidate 10 — Blue AI".'],
+		["Blue AI", 'Unexpected assessment label: "Blue AI".'],
+	])("does not guess a match for %s", (label, reason) => {
+		expect(evaluate({ views: [report.views[0], { ...report.views[1], label }] })).toEqual({
+			verdict: "incomplete",
+			missingEvidence: [reason],
+		});
+	});
+	test("names the invalid score field and the violated constraint", () => {
+		expect(evaluate({ views: [{ ...report.views[0], score: 11 }, report.views[1]] })).toEqual({
+			verdict: "incomplete",
+			missingEvidence: ["/views/0/score: must be <= 10"],
+		});
 	});
 	test.each([
 		"PASS",
@@ -45,9 +83,11 @@ describe("visual gate", () => {
 		JSON.stringify({ ...report, missingEvidence: ["Reference not visible"] }),
 		JSON.stringify({ ...report, views: [{ ...report.views[0], score: 11 }, report.views[1]] }),
 	])("withholds scores on incomplete or invalid evidence %#", (text) => {
-		const result = evaluateVisual(text, evidence, "general");
-		expect(result.verdict).toBe("incomplete");
-		expect(result).not.toHaveProperty("mean");
+		const { review, rejectedReply } = evaluateVisual(text, evidence, "general");
+		expect(review.verdict).toBe("incomplete");
+		expect(review).not.toHaveProperty("mean");
+		expect(rejectedReply).toEqual({ reply: text, reason: expect.any(String) });
+		if (text === "PASS") expect(renderVisual(review)).not.toContain(text);
 	});
 	test.each([
 		["general", "other", 6.5],
@@ -67,7 +107,9 @@ describe("visual gate", () => {
 				{ ...report.views[1], score: 10, fatalDefects: [{ kind, region: "left arm", defect: "Detached" }] },
 			],
 		};
-		expect(evaluateVisual(JSON.stringify(input), [...evidence.slice(0, 2), ...receipts], rubric)).toMatchObject({
+		expect(
+			evaluateVisual(JSON.stringify(input), [...evidence.slice(0, 2), ...receipts], rubric).review,
+		).toMatchObject({
 			verdict: "fail",
 			fatalCount: 1,
 			primary: cap,
