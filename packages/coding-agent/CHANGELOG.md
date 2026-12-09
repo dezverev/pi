@@ -2,13 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- Bash results expose `fullOutputError` (`full_output_error` in structured tool output) when truncated output could not be saved to a temp file ([#12452](https://github.com/earendil-works/pi/pull/12452) and [#12461](https://github.com/earendil-works/pi/pull/12461) by [@petrroll](https://github.com/petrroll)).
+
 ### Fixed
 
 - Fixed shifted terminal keys being ignored in dialogs and `/tree` search, including Shift+Backspace and Shift+Delete ([#12728](https://github.com/earendil-works/pi/pull/12728) by [@acmerfight](https://github.com/acmerfight), [#12740](https://github.com/earendil-works/pi/pull/12740) by [@petrroll](https://github.com/petrroll)).
-- Apply the selected autocomplete suggestion when queuing a follow-up with Alt+Enter ([upstream fix](https://github.com/earendil-works/pi/commit/27157503e) by [@vegardstikbakke](https://github.com/vegardstikbakke)).
+- Enter on absolute path and command-argument suggestions completes the text without submitting it; Enter on a slash-command name still runs the command ([#12312](https://github.com/earendil-works/pi/pull/12312) by [@acmerfight](https://github.com/acmerfight)).
+- Apply the selected autocomplete suggestion when queuing a follow-up with Alt+Enter ([upstream fix](https://github.com/earendil-works/pi/commit/27157503e) by [@vegarsti](https://github.com/vegarsti)).
 - Select the best search match in `/login`, `/logout`, `/resume`, and `/scoped-models` when the query changes, and keep the highlighted row in searchable selectors when only the cursor moves ([#12246](https://github.com/earendil-works/pi/pull/12246) by [@acmerfight](https://github.com/acmerfight), [#12334](https://github.com/earendil-works/pi/pull/12334) by [@petrroll](https://github.com/petrroll)).
-- Fixed crashes when cancelling a local file read or a session listing, and when `gh` cannot start during `/share` ([#12025](https://github.com/earendil-works/pi/pull/12025) by [@houskape](https://github.com/houskape)).
+- Fixed crashes when cancelling a local file read or a session listing, and when `gh` cannot start during `/share` ([#12025](https://github.com/earendil-works/pi/pull/12025) by [@petrroll](https://github.com/petrroll)).
 - Keep the available bash output when saving the full output fails, and report temp directory failures in `/share` and external editing without crashing ([#12452](https://github.com/earendil-works/pi/pull/12452) and [#12461](https://github.com/earendil-works/pi/pull/12461) by [@petrroll](https://github.com/petrroll)).
+- Preserve the end of a long bash output line when it exceeds the display limit, including when followed by a blank line ([#12092](https://github.com/earendil-works/pi/pull/12092) and [#12355](https://github.com/earendil-works/pi/pull/12355) by [@robopipi](https://github.com/apps/robopipi)).
+- Report the original terminal width error even when the crash log cannot be written ([#12452](https://github.com/earendil-works/pi/pull/12452) by [@petrroll](https://github.com/petrroll)).
 
 ### Removed
 
