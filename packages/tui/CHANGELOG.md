@@ -5,6 +5,7 @@
 ### Added
 
 - Exported `decodePrintableKey()` for printable Kitty and xterm extended keyboard input ([#12728](https://github.com/earendil-works/pi/pull/12728) by [@acmerfight](https://github.com/acmerfight)).
+- Added the protected `Editor.confirmAutocomplete()` method so subclasses can apply the selected suggestion and distinguish insert-only completions from slash commands that should be submitted ([upstream change](https://github.com/earendil-works/pi/commit/27157503e) by [@vegarsti](https://github.com/vegarsti)).
 
 ### Fixed
 
