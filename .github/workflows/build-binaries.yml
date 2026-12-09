@@ -205,7 +205,7 @@ jobs:
           echo "root=${root}" >> "${GITHUB_OUTPUT}"
           echo "binary=${binary}" >> "${GITHUB_OUTPUT}"
 
-      - name: Check installer scripts
+      - name: Check and test Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -215,6 +215,10 @@ jobs:
             (Resolve-Path install.ps1), [ref] $tokens, [ref] $errors
           ) | Out-Null
           if ($errors.Count -ne 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+          powershell.exe -NoProfile -NonInteractive -File scripts/test-windows-installer.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -NonInteractive -File scripts/test-windows-installer.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke-test binary
         shell: bash

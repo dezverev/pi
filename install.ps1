@@ -9,7 +9,15 @@ $Bin = if ($env:ZZPI_INSTALL_BIN_DIR) { $env:ZZPI_INSTALL_BIN_DIR } else { Join-
 
 if (-not $Version) {
   $Response = Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseBase/latest"
-  $Version = $Response.BaseResponse.ResponseUri.Segments[-1].TrimEnd('/')
+  # Windows PowerShell uses HttpWebResponse; PowerShell 7 uses HttpResponseMessage.
+  $ReleaseUri = $null
+  if ($Response.BaseResponse.PSObject.Properties['ResponseUri']) {
+    $ReleaseUri = $Response.BaseResponse.ResponseUri
+  } elseif ($Response.BaseResponse.PSObject.Properties['RequestMessage']) {
+    $ReleaseUri = $Response.BaseResponse.RequestMessage.RequestUri
+  }
+  if (-not $ReleaseUri) { throw 'Could not determine the latest zzpi release URL' }
+  $Version = $ReleaseUri.Segments[-1].TrimEnd('/')
   $Version = $Version -replace '^v', ''
 }
 if ($Version -notmatch '^[0-9A-Za-z.+_-]+$') { throw "Invalid zzpi version: $Version" }

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed latest-release lookup in the Windows installer on PowerShell 7 while retaining Windows PowerShell support.
+
 ### Removed
 
 - Removed the unused p2, Chord, Durable, and Env workspaces from this fork. zzpi's CLI and SDK do not depend on them.
