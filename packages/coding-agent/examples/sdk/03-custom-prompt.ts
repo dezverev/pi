@@ -18,8 +18,8 @@ const agentDir = getAgentDir();
 const loader1 = new DefaultResourceLoader({
 	cwd,
 	agentDir,
-	systemPromptOverride: () => `You are a helpful assistant that speaks like a pirate.
-Always end responses with "Arrr!"`,
+	systemPromptOverride: () => `You are a concise assistant.
+Give the answer first, then a brief explanation when useful.`,
 	// Needed to avoid DefaultResourceLoader appending APPEND_SYSTEM.md from ~/.pi/agent or <cwd>/.pi.
 	appendSystemPromptOverride: () => [],
 });

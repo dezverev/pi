@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Removed the novelty `ArminComponent` export from the SDK.
+
 ### Fixed
 
 - Fixed latest-release lookup in the Windows installer on PowerShell 7 while retaining Windows PowerShell support.
@@ -10,6 +14,8 @@
 ### Removed
 
 - Removed the unused p2, Chord, Durable, and Env workspaces from this fork. zzpi's CLI and SDK do not depend on them.
+- Removed the hidden `/arminsayshi` and `/dementedelves` commands and their dedicated components and image asset.
+- Removed the Snake, tic-tac-toe, DOOM overlay, rainbow editor, and pirate prompt extension examples.
 
 ## [1.6.2] - 2026-12-09
 

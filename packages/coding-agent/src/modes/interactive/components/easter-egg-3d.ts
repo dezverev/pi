@@ -13,16 +13,14 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { theme } from "../theme/theme.ts";
-import { ARMIN_HEIGHT, ARMIN_WIDTH, isArminPixel } from "./armin.ts";
 import { formatKeyText } from "./keybinding-hints.ts";
 
 /**
- * Fullscreen 3D easter eggs: the pi logo (header logo click) and Armin (/arminsayshi). Both are bitmaps built from
- * one block per pixel. The current screen dissolves into braille dust while the model spins in the center and its
- * blocks play a sliding puzzle. Leaving plays the same timeline backwards, so the screen reassembles.
+ * Fullscreen 3D pi logo (header logo click), built from one block per pixel. The current screen dissolves into
+ * braille dust while the model spins in the center and its blocks play a sliding puzzle. Leaving plays the same
+ * timeline backwards, so the screen reassembles.
  *
  * The pi logo lifts off the header, flies to the center, and grows; the dust spreads out from the header logo.
- * Armin grows out of a speck at the center; the dust spreads out from the center.
  *
  * The blocks are ray cast per braille dot. A braille cell holds 2x4 roughly square dots, so one pixel of a
  * half-block bitmap is exactly 2x2 dots, and the header logo (4x2 cells) is 8x8 dots when it lifts off.
@@ -141,16 +139,6 @@ function piLogoModel(origin: { column: number; row: number }): Model {
 		widthShare: 0.35,
 		puzzleMoves: (random) => (random < 0.4 ? 2 : 1),
 		origin,
-	});
-}
-
-function arminModel(color: Rgb): Model {
-	return createModel(ARMIN_WIDTH, ARMIN_HEIGHT, (column, row) => (isArminPixel(column, row) ? color : undefined), {
-		// Far enough that the perspective stays mild for a figure about 36 blocks tall.
-		cameraDistance: 80,
-		widthShare: 0.45,
-		puzzleMoves: (random, blockCount) => Math.round(blockCount * (0.03 + random * 0.04)),
-		origin: undefined,
 	});
 }
 
@@ -833,9 +821,9 @@ class BlockRaster {
 }
 
 /**
- * Which easter egg to play. The pi logo lifts off the header logo, whose top-left cell is at `column`, `row`.
+ * The pi logo lifts off the header logo, whose top-left cell is at `column`, `row`.
  */
-export type EasterEgg3d = { kind: "pi-logo"; column: number; row: number } | { kind: "armin" };
+export type EasterEgg3d = { kind: "pi-logo"; column: number; row: number };
 
 let playing = false;
 
@@ -859,8 +847,7 @@ export async function playEasterEgg3d(tui: TUI, screen: readonly string[], egg: 
 		playing = false;
 		return;
 	}
-	const model =
-		egg.kind === "armin" ? arminModel(toRgb(theme.colors.accent)) : piLogoModel({ column: egg.column, row: egg.row });
+	const model = piLogoModel({ column: egg.column, row: egg.row });
 	const animation = new EasterEgg3dAnimation(tui, screen, model, colors, () => {
 		playing = false;
 		overlay.hide();

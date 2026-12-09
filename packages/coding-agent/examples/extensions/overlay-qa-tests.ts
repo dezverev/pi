@@ -4,7 +4,7 @@
  * Usage: pi --extension ./examples/extensions/overlay-qa-tests.ts
  *
  * Commands:
- *   /overlay-animation  - Real-time animation demo (~30 FPS, proves DOOM-like rendering works)
+ *   /overlay-animation  - Real-time animation demo (~30 FPS)
  *   /overlay-anchors    - Cycle through all 9 anchor positions
  *   /overlay-margins    - Test margin and offset options
  *   /overlay-stack      - Test stacked overlays
@@ -28,7 +28,7 @@ import { spawn } from "child_process";
 let globalToggleHandle: OverlayHandle | null = null;
 
 export default function (pi: ExtensionAPI) {
-	// Animation demo - proves overlays can handle real-time updates (like pi-doom would need)
+	// Animation demo - proves overlays can handle real-time updates
 	pi.registerCommand("overlay-animation", {
 		description: "Test real-time animation in overlay (~30 FPS)",
 		handler: async (_args: string, ctx: ExtensionCommandContext) => {
@@ -760,7 +760,7 @@ class SidepanelComponent extends BaseOverlay {
 	}
 }
 
-// Animation demo - proves overlays can handle real-time updates like pi-doom
+// Animation demo - proves overlays can handle real-time updates
 class AnimationDemoComponent extends BaseOverlay {
 	private tui: TUI;
 	private frame = 0;
@@ -778,7 +778,7 @@ class AnimationDemoComponent extends BaseOverlay {
 	}
 
 	private startAnimation(): void {
-		// Run at ~30 FPS (same as DOOM target)
+		// Run at ~30 FPS
 		this.interval = setInterval(() => {
 			this.frame++;
 			this.framesSinceLastFps++;
@@ -835,8 +835,7 @@ class AnimationDemoComponent extends BaseOverlay {
 
 		lines.push(border("│") + padLine(``) + border("│"));
 		lines.push(border("│") + padLine(th.fg("dim", " This proves overlays can handle")) + border("│"));
-		lines.push(border("│") + padLine(th.fg("dim", " real-time game-like rendering.")) + border("│"));
-		lines.push(border("│") + padLine(th.fg("dim", " (pi-doom uses same approach)")) + border("│"));
+		lines.push(border("│") + padLine(th.fg("dim", " continuous updates and animation.")) + border("│"));
 		lines.push(border("│") + padLine(``) + border("│"));
 		lines.push(border("│") + padLine(th.fg("dim", " Press Esc to close")) + border("│"));
 		lines.push(border(`╰${"─".repeat(innerW)}╯`));
