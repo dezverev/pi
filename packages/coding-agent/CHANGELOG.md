@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Subagent settings](docs/subagents.md#enable-and-disable):** Choose whether `readsubagent` and `vettingagents` load at startup or on `/reload`.
+- **[Goal review](docs/subagents.md#goal-mode):** A review either confirms the goal is done or returns unfinished work to the same session.
+
 ### Added
 
 - Added `/settings` switches to control whether `readsubagent` and `vettingagents` load at startup and on `/reload`.
