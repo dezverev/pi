@@ -1,23 +1,33 @@
-import { getCapabilities, type ImageTranscoder, setImageTranscoder } from "@earendil-works/pi-tui";
+import { getCapabilities, type ImageTranscoder, setImageTranscoder, setSixelDecoder } from "@earendil-works/pi-tui";
 import { applyExifOrientation } from "./exif-orientation.ts";
 import { loadPhoton } from "./photon.ts";
 
 type Photon = NonNullable<Awaited<ReturnType<typeof loadPhoton>>>;
 
-function encodePng(photon: Photon, bytes: Uint8Array): Uint8Array | null {
+function withOrientedImage<T>(
+	photon: Photon,
+	bytes: Uint8Array,
+	convert: (image: InstanceType<Photon["PhotonImage"]>) => T,
+): T | null {
 	try {
-		const rawImage = photon.PhotonImage.new_from_byteslice(bytes);
-		const image = applyExifOrientation(photon, rawImage, bytes);
-		if (image !== rawImage) rawImage.free();
+		const raw = photon.PhotonImage.new_from_byteslice(bytes);
 		try {
-			return new Uint8Array(image.get_bytes());
+			const image = applyExifOrientation(photon, raw, bytes);
+			try {
+				return convert(image);
+			} finally {
+				if (image !== raw) image.free();
+			}
 		} finally {
-			image.free();
+			raw.free();
 		}
 	} catch {
-		// Conversion failed
 		return null;
 	}
+}
+
+function encodePng(photon: Photon, bytes: Uint8Array): Uint8Array | null {
+	return withOrientedImage(photon, bytes, (image) => new Uint8Array(image.get_bytes()));
 }
 
 export async function convertImageBytesToPng(bytes: Uint8Array): Promise<Uint8Array | null> {
@@ -60,30 +70,57 @@ export async function convertToPng(
  */
 export async function loadPngTranscoder(): Promise<ImageTranscoder | undefined> {
 	const photon = await loadPhoton();
-	if (!photon) return undefined;
+	return photon ? makePngTranscoder(photon) : undefined;
+}
+
+function makePngTranscoder(photon: Photon): ImageTranscoder {
 	return (base64Data) => {
 		const pngBytes = encodePng(photon, new Uint8Array(Buffer.from(base64Data, "base64")));
 		return pngBytes ? Buffer.from(pngBytes).toString("base64") : null;
 	};
 }
 
-let pngTranscoderLoad: Promise<boolean> | undefined;
-let pngTranscoderRegistered = false;
+let imageCodecsLoad: Promise<boolean> | undefined;
+let imageCodecsRegistered = false;
 
 /**
- * On Kitty-protocol terminals, register photon as pi-tui's image transcoder so non-PNG images render.
+ * Register Photon for Kitty's PNG conversion and Sixel's scaled RGBA decoding.
  * Loads photon once. `onRegistered` runs after registration so callers can re-render images that
  * showed text fallbacks; it is not called if the transcoder was already registered or cannot load.
  */
-export function ensurePngTranscoder(onRegistered: () => void): void {
-	if (pngTranscoderRegistered || getCapabilities().images !== "kitty") return;
-	pngTranscoderLoad ??= loadPngTranscoder().then((transcoder) => {
-		if (!transcoder) return false;
-		setImageTranscoder(transcoder);
-		pngTranscoderRegistered = true;
+export function ensureImageCodecs(onRegistered: () => void): void {
+	const protocol = getCapabilities().images;
+	if (imageCodecsRegistered) return;
+	if (protocol !== "kitty" && protocol !== "sixel") {
+		// Negotiation may finish after startup. Load Photon on the first actual Sixel render,
+		// not in every Windows console or when image output is disabled.
+		setSixelDecoder(() => {
+			setSixelDecoder(undefined);
+			ensureImageCodecs(onRegistered);
+			return null;
+		});
+		return;
+	}
+	imageCodecsLoad ??= loadPhoton().then((photon) => {
+		if (!photon) return false;
+		setImageTranscoder(makePngTranscoder(photon));
+		setSixelDecoder((data, maxWidth, maxHeight) =>
+			withOrientedImage(photon, Buffer.from(data, "base64"), (image) => {
+				const scale = Math.min(maxWidth / image.get_width(), maxHeight / image.get_height());
+				const width = Math.max(1, Math.round(image.get_width() * scale));
+				const height = Math.max(1, Math.round(image.get_height() * scale));
+				const resized = photon.resize(image, width, height, photon.SamplingFilter.Triangle);
+				try {
+					return { width, height, pixels: resized.get_raw_pixels() };
+				} finally {
+					resized.free();
+				}
+			}),
+		);
+		imageCodecsRegistered = true;
 		return true;
 	});
-	void pngTranscoderLoad.then((registered) => {
+	void imageCodecsLoad.then((registered) => {
 		if (registered) onRegistered();
 	});
 }

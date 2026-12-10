@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### New Features
+
+- Pi now shows inline image previews in [Windows Terminal](docs/terminal-setup.md#windows-terminal) when Sixel is supported. No configuration is needed.
+
 ## [1.7.0] - 2026-12-09
 
 ### Breaking Changes

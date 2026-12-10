@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Support Sixel image rows in Windows Terminal with an application-provided pixel decoder.
+
 ## [1.7.0] - 2026-12-09
 
 ## [1.6.2] - 2026-12-09

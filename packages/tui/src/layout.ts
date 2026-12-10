@@ -1,6 +1,7 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
 import { getLayoutNode } from "./layout-node.ts";
+import { SIXEL_PREFIX } from "./sixel.ts";
 import { cropKittyImageLine, getKittyImageMetadata, getMaxKittyImageRows, isImageLine } from "./terminal-image.ts";
 import { type Component, CURSOR_MARKER, compositeTuiLine } from "./tui.ts";
 import {
@@ -253,6 +254,7 @@ function replaceScrollbarCell(
 	replacement: string,
 	preserveTargetBackground: boolean,
 ): string {
+	if (line.includes(SIXEL_PREFIX)) return `${line}\x1b[${column + 1}G\x1b[0m${replacement}`;
 	if (isImageLine(line)) return line;
 
 	const graphemeRange = getGraphemeCellRange(line, column);

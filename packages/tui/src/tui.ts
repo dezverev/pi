@@ -4,6 +4,7 @@
 
 import { performance } from "node:perf_hooks";
 import { isKeyRelease, matchesKey } from "./keys.ts";
+import { SIXEL_PREFIX } from "./sixel.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	parseOscColorResponse,
@@ -436,6 +437,10 @@ export function compositeTuiLine(
 	overlayWidth: number,
 	totalWidth: number,
 ): string {
+	if (baseLine.includes(SIXEL_PREFIX)) {
+		const overlay = sliceWithWidth(overlayLine, 0, overlayWidth, true);
+		return `${baseLine}\x1b[${startCol + 1}G${SEGMENT_RESET}${overlay.text}${" ".repeat(Math.max(0, overlayWidth - overlay.width))}${SEGMENT_RESET}`;
+	}
 	if (isImageLine(baseLine)) return baseLine;
 
 	const afterStart = startCol + overlayWidth;
@@ -961,6 +966,11 @@ export abstract class TuiBase extends Container implements TUI {
 		this.terminal.start(
 			(data) => this.handleTerminalInput(data),
 			() => this.requestRender(),
+			() => {
+				this.invalidate();
+				this.queryCellSize();
+				this.requestRender();
+			},
 		);
 		this.afterTerminalStart();
 		this.terminal.hideCursor();

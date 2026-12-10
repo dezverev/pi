@@ -1,12 +1,19 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { deleteKittyImage, isImageLine } from "./terminal-image.ts";
+import { fitSixelAtBottom, SIXEL_PREFIX } from "./sixel.ts";
+import { deleteKittyImage, getCellDimensions, isImageLine } from "./terminal-image.ts";
 import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
 import { visibleWidth } from "./utils.ts";
 
 /** OSC 133 prompt markers at the start of a rendered line. Fullscreen uses them for prompt navigation. */
 const OSC133_ZONE_PREFIX = /^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+/;
+
+// Reserve the next row before painting: Windows Terminal otherwise scrolls early when a
+// six-pixel band straddles the bottom margin. Don't scroll past the final output row.
+function prepareSixelLine(line: string, hasNextRow: boolean): string {
+	return hasNextRow ? `\n\x1b[A${line}` : fitSixelAtBottom(line, getCellDimensions().heightPx);
+}
 
 const KITTY_SEQUENCE_PREFIX = "\x1b_G";
 const MAX_RENDER_WRITE_CHARS = 1024 * 1024;
@@ -302,7 +309,9 @@ export class TuiMainScreen extends TuiBase implements TUI {
 					i += imageReservedRows - 1;
 					continue;
 				}
-				output.append(line);
+				output.append(
+					isImage && line.includes(SIXEL_PREFIX) ? prepareSixelLine(line, i + 1 < newLines.length) : line,
+				);
 			}
 			output.append("\x1b[?2026l"); // End synchronized output
 			output.flush();
@@ -553,7 +562,11 @@ export class TuiMainScreen extends TuiBase implements TUI {
 				].join("\n");
 				throw new Error(errorMsg);
 			}
-			output.append(line);
+			output.append(
+				isImage && line.includes(SIXEL_PREFIX) && i >= viewportTop + height - 1
+					? prepareSixelLine(line, i < renderEnd)
+					: line,
+			);
 		}
 
 		// Track where cursor ended up after rendering

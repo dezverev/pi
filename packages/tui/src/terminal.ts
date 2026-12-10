@@ -10,6 +10,7 @@ import {
 	type ProgramStatus,
 } from "./program-status.ts";
 import { StdinBuffer } from "./stdin-buffer.ts";
+import { recordWindowsTerminalAttributes } from "./terminal-image.ts";
 import { replaceControlCharacters } from "./utils.ts";
 
 const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
@@ -85,7 +86,7 @@ export function normalizeAppleTerminalInput(data: string, isAppleTerminal: boole
  */
 export interface Terminal {
 	// Start the terminal with input and resize handlers
-	start(onInput: (data: string) => void, onResize: () => void): void;
+	start(onInput: (data: string) => void, onResize: () => void, onCapabilitiesChange?: () => void): void;
 
 	// Stop the terminal and restore state
 	stop(): void;
@@ -204,7 +205,7 @@ export class ProcessTerminal implements Terminal {
 		return this._modifyOtherKeysActive;
 	}
 
-	start(onInput: (data: string) => void, onResize: () => void): void {
+	start(onInput: (data: string) => void, onResize: () => void, onCapabilitiesChange?: () => void): void {
 		this.inputHandler = onInput;
 		this.resizeHandler = onResize;
 
@@ -234,7 +235,7 @@ export class ProcessTerminal implements Terminal {
 
 		// Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no Kitty response.
 		// See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
-		this.queryAndEnableKittyProtocol();
+		this.queryAndEnableKittyProtocol(onCapabilitiesChange);
 	}
 
 	/**
@@ -245,7 +246,7 @@ export class ProcessTerminal implements Terminal {
 	 * This is done here (after stdinBuffer parsing) rather than on raw stdin
 	 * to handle the case where the response arrives split across multiple events.
 	 */
-	private setupStdinBuffer(): void {
+	private setupStdinBuffer(onCapabilitiesChange?: () => void): void {
 		this.stdinBuffer = new StdinBuffer({ escapeTimeout: resolveEscapeTimeoutMs() });
 
 		// Forward individual sequences to the input handler
@@ -264,6 +265,12 @@ export class ProcessTerminal implements Terminal {
 				return; // Wait briefly for the rest of a split Kitty response.
 			}
 			if (negotiation && this.handleKeyboardProtocolNegotiationSequence(negotiation.parsed)) {
+				if (
+					negotiation.parsed.type === "device-attributes" &&
+					recordWindowsTerminalAttributes(negotiation.sequence)
+				) {
+					onCapabilitiesChange?.();
+				}
 				return;
 			}
 
@@ -299,8 +306,8 @@ export class ProcessTerminal implements Terminal {
 	 * The OSC 7501 program status query shares the DA sentinel: a terminal that supports it replies
 	 * before DA. `PI_PROGRAM_STATUS=1` or `0` skips the query.
 	 */
-	private queryAndEnableKittyProtocol(): void {
-		this.setupStdinBuffer();
+	private queryAndEnableKittyProtocol(onCapabilitiesChange?: () => void): void {
+		this.setupStdinBuffer(onCapabilitiesChange);
 		process.stdin.on("data", this.stdinDataHandler!);
 		this.keyboardProtocolPushed = true;
 		this.pendingKeyboardProtocolDeviceAttributes += 1;

@@ -3,8 +3,9 @@ import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { TerminalColorMode } from "./colors.ts";
+import { renderSixelRows, SIXEL_PREFIX } from "./sixel.ts";
 
-export type ImageProtocol = "kitty" | "iterm2" | null;
+export type ImageProtocol = "kitty" | "iterm2" | "sixel" | null;
 
 export interface TerminalCapabilities {
 	images: ImageProtocol;
@@ -30,6 +31,23 @@ export interface ImageRenderOptions {
 	imageId?: number;
 	/** Whether Kitty should apply its default cursor movement after placement. */
 	moveCursor?: boolean;
+}
+
+let windowsTerminalSixel = false;
+
+export function recordWindowsTerminalAttributes(sequence: string): boolean {
+	if (!process.env.WT_SESSION && process.platform !== "win32") return false;
+	// DA1's first parameter is the device class. Only subsequent parameters advertise features.
+	const supported = sequence.slice(3, -1).split(";").slice(1).includes("4");
+	if (windowsTerminalSixel === supported) return false;
+	// Compute the effect on image detection only. A fullscreen renderer may have temporarily
+	// suppressed iTerm2 in the live cache; an unrelated DA1 must not undo that override.
+	const before = detectCapabilities(() => false).images;
+	windowsTerminalSixel = supported;
+	const after = detectCapabilities(() => false).images;
+	if (after === before || capabilityOverrides.images !== undefined) return false;
+	resetCapabilitiesCache();
+	return true;
 }
 
 let cachedCapabilities: TerminalCapabilities | null = null;
@@ -125,7 +143,7 @@ function detectCapabilitiesFromEnvironment(tmuxForwardsHyperlink: () => boolean)
 	}
 
 	if (process.env.WT_SESSION) {
-		return { images: null, trueColor: true, hyperlinks: true };
+		return { images: windowsTerminalSixel ? "sixel" : null, trueColor: true, hyperlinks: true };
 	}
 
 	// Alacritty does not set TERM_PROGRAM. It sets TERM=alacritty when its terminfo entry is
@@ -143,7 +161,7 @@ function detectCapabilitiesFromEnvironment(tmuxForwardsHyperlink: () => boolean)
 	// a cmd.exe launched directly from Win+R. Modern Windows consoles support
 	// truecolor; keep hyperlinks off unless we positively detected support above.
 	if (isWindowsConsole) {
-		return { images: null, trueColor: true, hyperlinks: false };
+		return { images: windowsTerminalSixel ? "sixel" : null, trueColor: true, hyperlinks: false };
 	}
 
 	// Unknown terminal: be conservative. OSC 8 is rendered invisibly as "just
@@ -164,7 +182,7 @@ export function detectCapabilities(tmuxForwardsHyperlink: () => boolean = probeT
 	);
 	const imageProtocol = process.env.PI_IMAGE_PROTOCOL?.toLowerCase();
 	const images =
-		imageProtocol === "kitty" || imageProtocol === "iterm2"
+		imageProtocol === "kitty" || imageProtocol === "iterm2" || imageProtocol === "sixel"
 			? imageProtocol
 			: imageProtocol === "none" || imageProtocol === "0"
 				? null
@@ -224,7 +242,7 @@ export function isImageLine(line: string): boolean {
 		return true;
 	}
 	// Slow path: sequence elsewhere (multi-row images have cursor-up prefix)
-	return line.includes(KITTY_PREFIX) || line.includes(ITERM2_PREFIX);
+	return line.includes(KITTY_PREFIX) || line.includes(ITERM2_PREFIX) || line.includes(SIXEL_PREFIX);
 }
 
 /**
@@ -694,7 +712,7 @@ export function renderImage(
 	base64Data: string,
 	imageDimensions: ImageDimensions,
 	options: ImageRenderOptions = {},
-): { sequence: string; columns: number; rows: number; imageId?: number } | null {
+): { sequence: string; columns: number; rows: number; imageId?: number; lines?: string[] } | null {
 	const caps = getCapabilities();
 
 	if (!caps.images) {
@@ -702,6 +720,22 @@ export function renderImage(
 	}
 
 	const maxWidth = options.maxWidthCells ?? 80;
+	if (caps.images === "sixel") {
+		const cell = getCellDimensions();
+		const raster = renderSixelRows(
+			base64Data,
+			maxWidth * cell.widthPx,
+			(options.maxHeightCells ?? Infinity) * cell.heightPx,
+			cell.heightPx,
+		);
+		if (!raster) return null;
+		return {
+			sequence: raster.lines.join("\r\n"),
+			lines: raster.lines,
+			rows: raster.lines.length,
+			columns: Math.ceil(raster.width / cell.widthPx),
+		};
+	}
 	// Reduce Kitty's cell-aligned distortion without shrinking iTerm2 reservations.
 	const size = calculateImageCellSize(
 		imageDimensions,
@@ -760,7 +794,8 @@ export function hyperlink(text: string, url: string): string {
 function shortenImagePath(filename: string): string {
 	const home = homedir();
 	if (home && (filename === home || filename.startsWith(`${home}/`) || filename.startsWith(`${home}\\`))) {
-		return `~${filename.slice(home.length)}`;
+		const relative = filename.slice(home.length);
+		return `~${process.platform === "win32" ? relative.replaceAll("\\", "/") : relative}`;
 	}
 	return filename;
 }

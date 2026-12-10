@@ -18,12 +18,14 @@ import {
 	type ScrollbarGeometry,
 } from "./layout.ts";
 import { getLayoutNode } from "./layout-node.ts";
+import { fitSixelAtBottom, SIXEL_PREFIX } from "./sixel.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
 	deleteAllKittyPlacements,
 	deleteKittyImage,
 	getCapabilities,
+	getCellDimensions,
 	getKittyImagePlacement,
 	getKittyImagePlacementRows,
 	type ImageProtocol,
@@ -417,7 +419,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			let buffer = `${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}${DISABLE_AUTOWRAP}`;
 			for (let row = 0; row < this.lastDocument.length; row++) {
 				if (row > 0) buffer += "\r\n";
-				buffer += `\r\x1b[2K${this.lastDocument[row] ?? ""}`;
+				const line = this.lastDocument[row] ?? "";
+				// A CRLF follows even the final transcript row. Reserve it before drawing the strip.
+				buffer += `\r\x1b[2K${line.includes(SIXEL_PREFIX) ? "\n\x1b[A" : ""}${line}`;
 			}
 			buffer += `\x1b[0m${ENABLE_AUTOWRAP}\r\n\x1b[?25h${END_SYNCHRONIZED_OUTPUT}`;
 			this.terminal.write(buffer);
@@ -1717,9 +1721,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const fullRedraw =
 			this.previousScreen.length === 0 || this.previousScreenWidth !== width || this.previousScreenHeight !== height;
 		const changedRows = screen.map((line, row) => line !== this.previousScreen[row]);
-		const imageAnchorsNeedRedraw = screen.some(
-			(line, row) => changedRows[row] && (isImageLine(line) || isImageLine(this.previousScreen[row] ?? "")),
-		);
+		const imageAnchorsNeedRedraw =
+			(this.imageProtocol === "kitty" || this.imageProtocol === "iterm2") &&
+			screen.some(
+				(line, row) => changedRows[row] && (isImageLine(line) || isImageLine(this.previousScreen[row] ?? "")),
+			);
 		const imageCellsNeedRedraw =
 			!imageAnchorsNeedRedraw &&
 			this.imageProtocol === "kitty" &&
@@ -1777,7 +1783,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		} else {
 			for (let row = 0; row < height; row++) {
 				if (!fullRedraw && !imagesNeedRedraw && screen[row] === this.previousScreen[row]) continue;
-				buffer += `\x1b[${row + 1};1H\x1b[2K${preparedKittyScreen.lines[row] ?? ""}`;
+				const line = preparedKittyScreen.lines[row] ?? "";
+				buffer += `\x1b[${row + 1};1H\x1b[2K${row === height - 1 ? fitSixelAtBottom(line, getCellDimensions().heightPx) : line}`;
 			}
 		}
 

@@ -515,6 +515,12 @@ function ansiCodeLength(str: string, pos: number): number {
 		return 0;
 	}
 
+	// DCS (including Sixel) ends at ST; its printable payload has zero text width.
+	if (next === "P") {
+		const end = str.indexOf("\x1b\\", pos + 2);
+		return end < 0 ? 0 : end + 2 - pos;
+	}
+
 	// OSC sequence: ESC ] ... BEL or ESC ] ... ST (ESC \)
 	// Used for hyperlinks (OSC 8), window titles, etc.
 	// APC sequence: ESC _ ... BEL or ESC _ ... ST (ESC \)
@@ -1353,7 +1359,8 @@ export function sliceWithWidth(
 				// Keep original order: codes from before the range must precede codes at the boundary
 				result += pendingAnsi + ansi.code;
 				pendingAnsi = "";
-			} else if (currentCol < startCol && !ansi.code.startsWith("\x1b_")) pendingAnsi += ansi.code;
+			} else if (currentCol < startCol && !ansi.code.startsWith("\x1b_") && !ansi.code.startsWith("\x1bP"))
+				pendingAnsi += ansi.code;
 			i += ansi.length;
 			continue;
 		}

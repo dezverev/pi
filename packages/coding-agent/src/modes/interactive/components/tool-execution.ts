@@ -16,7 +16,7 @@ import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../
 export type { ToolRenderers };
 
 import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
-import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
+import { ensureImageCodecs } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
 
@@ -382,8 +382,8 @@ export class ToolExecutionComponent extends Container {
 									{ fallbackColor: (s: string) => theme.fg("toolOutput", s) },
 									{ maxWidthCells: source.widthCells },
 								);
-					if (source.mimeType !== "image/png") {
-						ensurePngTranscoder(() => {
+					if (caps.images === "sixel" || source.mimeType !== "image/png") {
+						ensureImageCodecs(() => {
 							this.invalidate();
 							this.ui.requestRender();
 						});

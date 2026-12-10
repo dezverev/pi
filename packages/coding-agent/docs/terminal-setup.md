@@ -166,6 +166,8 @@ Add these bindings to Zed's `keymap.json`:
 
 ## Windows Terminal
 
+Pi displays inline images in Windows Terminal when the session advertises Sixel support. Open a Windows Terminal tab, start Pi, and ask it to read a local PNG to try it. Classic Console Host and older versions that do not advertise support keep the text placeholder.
+
 Windows Terminal uses Pi's Windows and WSL shortcut defaults. See [Keybindings](keybindings.md) for the complete list.
 
 ### Forward Shift+Enter
@@ -213,7 +215,7 @@ Pi automatically detects OSC 8 hyperlinks, inline image protocols, and truecolor
 | Capability | Environment variable | Setting |
 |---|---|---|
 | Hyperlinks | `PI_HYPERLINKS=1\|0\|auto` | `terminal.hyperlinks: true\|false\|"auto"` |
-| Inline images | `PI_IMAGE_PROTOCOL=kitty\|iterm2\|none\|auto` | `terminal.images: "kitty"\|"iterm2"\|false\|"auto"` |
+| Inline images | `PI_IMAGE_PROTOCOL=kitty\|iterm2\|sixel\|none\|auto` | `terminal.images: "kitty"\|"iterm2"\|"sixel"\|false\|"auto"` |
 | Truecolor | `PI_TRUE_COLOR=1\|0\|auto` | `terminal.trueColor: true\|false\|"auto"` |
 
 Settings take precedence over environment variables. An unset value or `auto` preserves automatic detection.
