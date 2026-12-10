@@ -15,6 +15,7 @@ import { getSubagentModels, loadSubagentProfile } from "./profile.ts";
 import type { RustSymbols } from "./rust-symbols.ts";
 
 export interface ChildEnvironment {
+	allowReadSubagent: boolean;
 	rustSymbols: RustSymbols;
 	agentDir: string;
 	cwd: string;
@@ -86,7 +87,7 @@ export async function runChildAgent(
 		const defaults = rustTool ? [...ROLE_TOOLS[task.name], rustTool.name] : ROLE_TOOLS[task.name];
 		const tools = settingsManager.getDefaultTools(defaults) ?? [...defaults];
 		const excludeTools: string[] = SUBAGENT_NAMES.filter(
-			(name) => !(task.name === "vettingagents" && name === "readsubagent"),
+			(name) => !(task.name === "vettingagents" && name === "readsubagent" && environment.allowReadSubagent),
 		);
 		// Ordinary Pi allowlists implicitly retain deferred MCP tools. Enabling batching by default must not expose them.
 		// An explicit mcp__ selection already makes the SDK allowlist strict; keep an existing tool_search loadout intact.

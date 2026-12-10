@@ -5111,6 +5111,8 @@ export class InteractiveMode {
 					autoResizeImages: this.settingsManager.getImageAutoResize(),
 					blockImages: this.settingsManager.getBlockImages(),
 					enableSkillCommands: this.settingsManager.getEnableSkillCommands(),
+					useReadSubagent: this.settingsManager.getUseReadSubagent(),
+					useVettingAgents: this.settingsManager.getUseVettingAgents(),
 					steeringMode: this.session.steeringMode,
 					followUpMode: this.session.followUpMode,
 					transport: this.settingsManager.getTransport(),
@@ -5176,6 +5178,8 @@ export class InteractiveMode {
 						this.settingsManager.setEnableSkillCommands(enabled);
 						this.setupAutocompleteProvider();
 					},
+					onUseReadSubagentChange: (enabled) => this.settingsManager.setUseReadSubagent(enabled),
+					onUseVettingAgentsChange: (enabled) => this.settingsManager.setUseVettingAgents(enabled),
 					onSteeringModeChange: (mode) => {
 						this.session.setSteeringMode(mode);
 					},

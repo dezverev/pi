@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `/settings` switches to control whether `readsubagent` and `vettingagents` load at startup and on `/reload`.
+
+### Fixed
+
+- Goal review now continues on unresolved or repeated findings instead of stopping as blocked. Reviewers receive recent shell and visual critic evidence from the goal, not just the worker's summary.
+
 ## [1.7.2] - 2026-12-10
 
 ### New Features

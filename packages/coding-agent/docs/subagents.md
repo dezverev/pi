@@ -16,13 +16,17 @@ Vetting runs three sessions in parallel. Use one full pass and at most one narro
 
 Start from an idle session with `/goal Add CSV export and test empty input` or `/goal @docs/export design.md`. The file path is relative to the session's working directory unless absolute. Pi reads the text once; editing the design later does not change the goal for that run.
 
-The current session does the work. When it would otherwise settle, three fresh `vettingagents` sessions receive the original brief and a bounded excerpt of user and assistant text from this goal. They can inspect the workspace, but do not receive the full parent transcript. If a reviewer identifies unfinished work, Pi sends the findings back to the **same** worker and reviews again when it stops. All three reviewers must explicitly approve without findings or verification gaps to finish successfully. A failed review, a blocker requiring human input, or a repeated worker response with identical findings ends the run without approval.
+The current session does the work. When it would otherwise settle, three fresh `vettingagents` sessions receive the goal, excerpts of its conversation, recent visual critic results with image paths, and the success or error status of recent shell calls named in the brief or worker progress. These shell receipts do not include uncited arguments or shell output. They can inspect the workspace without receiving the full parent transcript.
+
+The review decision is **done or continue**. All three reviewers must approve with no outstanding findings or verification gaps to finish. Otherwise Pi sends their findings back to the same worker, even if the findings repeat. Reviewers check what the goal and project require: “ready for the owner to try” does not require an owner playtest unless that is an acceptance criterion. Goal mode does not grant permission to perform restricted actions. An execution error (for example, the review service failing to return a valid report) is an error, not a verdict.
 
 Each round incurs three reviewer runs. `/goal` shows whether goal mode is on. `/goal off` cancels pending review and prevents another automatic turn without interrupting work already underway. Escape aborts the run. Goals do not restart when a session is resumed. Enable `vettingagents` before starting; its normal profile, tool permissions, and usage accounting apply.
 
 ## Enable and disable
 
 In the terminal, use `/<tool> on`, `/<tool> off`, `/<tool> toggle`, or `/<tool> status`, for example `/readsubagent off`. With no argument, the command shows status. These commands change the current session's tool loadout without making a model call. They cannot bypass `--exclude-tools` or an explicit `--tools` allowlist. Set `"defaultTools": ["-readsubagent", "-vettingagents", "-visual-critic"]` in your ordinary [settings](settings.md#tools) to start new sessions with them off.
+
+For a persistent change, set **Use readsubagent** or **Use vettingsubagents** to `false` in `/settings`, then run `/reload`. Pi no longer registers the chosen tool, so its slash command cannot turn it back on. Disabling `readsubagent` also removes it from vetting lenses. To load a tool again, set its option to `true` and run `/reload`. These options are saved in the agent directory, apply on startup, and do not affect `visual-critic`.
 
 The tools work without zz-plugs or extension discovery in the parent. When migrating, disable the old `readsubagent` and `vettingagents` zz-plugs and the `visual-critic` custom plug so their lifecycle hooks and guidance do not also run. The native visual tool takes structured arguments, not a JSON string in `task`. The built-in scout does not intercept direct reads.
 

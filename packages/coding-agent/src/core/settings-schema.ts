@@ -355,6 +355,18 @@ export const SettingsSchema = Type.Object(
 				description: "Model patterns for cycling, in the same format as the --models CLI flag.",
 			}),
 		),
+		useReadSubagent: Type.Optional(
+			Type.Boolean({
+				description: "Load readsubagent at startup and on /reload. Agent-directory setting only.",
+				default: SETTINGS_DEFAULTS.useReadSubagent,
+			}),
+		),
+		useVettingAgents: Type.Optional(
+			Type.Boolean({
+				description: "Load vettingagents at startup and on /reload. Agent-directory setting only.",
+				default: SETTINGS_DEFAULTS.useVettingAgents,
+			}),
+		),
 		defaultTools: Type.Optional(
 			Type.Array(Type.String(), {
 				description:

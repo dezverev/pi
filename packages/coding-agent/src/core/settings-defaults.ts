@@ -33,6 +33,8 @@ export const SETTINGS_DEFAULTS = {
 	enableAnalytics: false,
 	disableSkills: false,
 	enableSkillCommands: true,
+	useReadSubagent: true,
+	useVettingAgents: true,
 	terminal: {
 		showImages: true,
 		imageWidthCells: 60,

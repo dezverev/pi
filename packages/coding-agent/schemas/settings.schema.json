@@ -500,6 +500,16 @@
       },
       "description": "Model patterns for cycling, in the same format as the --models CLI flag."
     },
+    "useReadSubagent": {
+      "type": "boolean",
+      "description": "Load readsubagent at startup and on /reload. Agent-directory setting only.",
+      "default": true
+    },
+    "useVettingAgents": {
+      "type": "boolean",
+      "description": "Load vettingagents at startup and on /reload. Agent-directory setting only.",
+      "default": true
+    },
     "defaultTools": {
       "type": "array",
       "items": {

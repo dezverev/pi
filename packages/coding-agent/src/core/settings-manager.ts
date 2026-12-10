@@ -1362,6 +1362,26 @@ export class SettingsManager {
 		return this.settings.enabledModels;
 	}
 
+	getUseReadSubagent(): boolean {
+		return this.globalSettings.useReadSubagent ?? SETTINGS_DEFAULTS.useReadSubagent;
+	}
+
+	setUseReadSubagent(enabled: boolean): void {
+		this.globalSettings.useReadSubagent = enabled;
+		this.markModified("useReadSubagent");
+		this.save();
+	}
+
+	getUseVettingAgents(): boolean {
+		return this.globalSettings.useVettingAgents ?? SETTINGS_DEFAULTS.useVettingAgents;
+	}
+
+	setUseVettingAgents(enabled: boolean): void {
+		this.globalSettings.useVettingAgents = enabled;
+		this.markModified("useVettingAgents");
+		this.save();
+	}
+
 	/** The resolved `defaultTools` selection, or undefined when no settings layer sets it. */
 	getDefaultTools(defaults: readonly string[] = DEFAULT_TOOL_NAMES): string[] | undefined {
 		const tools = this.settings.defaultTools;

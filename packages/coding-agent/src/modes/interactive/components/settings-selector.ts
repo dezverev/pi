@@ -68,6 +68,8 @@ export interface SettingsConfig {
 	autoResizeImages: boolean;
 	blockImages: boolean;
 	enableSkillCommands: boolean;
+	useReadSubagent: boolean;
+	useVettingAgents: boolean;
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	transport: Transport;
@@ -110,6 +112,8 @@ export interface SettingsCallbacks {
 	onAutoResizeImagesChange: (enabled: boolean) => void;
 	onBlockImagesChange: (blocked: boolean) => void;
 	onEnableSkillCommandsChange: (enabled: boolean) => void;
+	onUseReadSubagentChange: (enabled: boolean) => void;
+	onUseVettingAgentsChange: (enabled: boolean) => void;
 	onSteeringModeChange: (mode: "all" | "one-at-a-time") => void;
 	onFollowUpModeChange: (mode: "all" | "one-at-a-time") => void;
 	onTransportChange: (transport: Transport) => void;
@@ -488,6 +492,20 @@ export class SettingsSelectorComponent extends Container {
 				label: "Auto-compact",
 				description: "Automatically compact context when it gets too large",
 				currentValue: config.autoCompact ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
+				id: "use-readsubagent",
+				label: "Use readsubagent",
+				description: "Load the readsubagent tool (takes effect after /reload)",
+				currentValue: config.useReadSubagent ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
+				id: "use-vetting-agents",
+				label: "Use vettingsubagents",
+				description: "Load the vettingagents tool (takes effect after /reload)",
+				currentValue: config.useVettingAgents ? "true" : "false",
 				values: ["true", "false"],
 			},
 			{
@@ -901,6 +919,12 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "skill-commands":
 						callbacks.onEnableSkillCommandsChange(newValue === "true");
+						break;
+					case "use-readsubagent":
+						callbacks.onUseReadSubagentChange(newValue === "true");
+						break;
+					case "use-vetting-agents":
+						callbacks.onUseVettingAgentsChange(newValue === "true");
 						break;
 					case "steering-mode":
 						callbacks.onSteeringModeChange(newValue as "all" | "one-at-a-time");

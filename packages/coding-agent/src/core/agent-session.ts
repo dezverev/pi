@@ -482,6 +482,8 @@ export class AgentSession {
 	private _subagentAgentDir: string;
 	private readonly rustSymbols: RustSymbols;
 	private readonly ownsRustSymbols: boolean;
+	/** Registration settings are applied only when building the runtime, not when /settings saves them. */
+	private readonly _unloadedSubagents = new Set<string>();
 	private _disabledSubagents = new Set<string>();
 	private _goalController?: AbortController;
 	private _goalReviewController?: AbortController;
@@ -1641,11 +1643,11 @@ export class AgentSession {
 	}
 
 	/**
-	 * Whether `--tools` and `--exclude-tools` keep the tool registered. MCP tools stay registered
+	 * Whether runtime settings, `--tools`, and `--exclude-tools` allow registration. MCP tools stay registered
 	 * unless the allowlist filters them (see `_allowlistFiltersMcp`).
 	 */
 	private _isAllowedTool(name: string): boolean {
-		if (this._excludedTools?.(name)) return false;
+		if (this._unloadedSubagents.has(name) || this._excludedTools?.(name)) return false;
 		if (!this._allowedTools || this._allowedTools(name)) return true;
 		return !this._allowlistFiltersMcp && isMcpToolName(name);
 	}
@@ -2395,9 +2397,13 @@ export class AgentSession {
 		const command = parseSubagentCommand(text);
 		if (!command) return false;
 		const { name, action } = command;
-		if (!this._baseToolDefinitions.has(name)) return false;
 		const notify = (message: string, level: "info" | "warning" = "info") =>
 			this._extensionUIContext?.notify(message, level);
+		if (this._unloadedSubagents.has(name)) {
+			notify(`${name} is disabled in /settings. Enable it there and run /reload.`, "warning");
+			return true;
+		}
+		if (!this._baseToolDefinitions.has(name)) return false;
 		if (!this._toolRegistry.has(name)) {
 			notify(`${name} is unavailable in this session's tool selection.`, "warning");
 			return true;
@@ -3991,9 +3997,14 @@ export class AgentSession {
 		this._baseToolDefinitions = new Map(
 			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
 		);
+		this._unloadedSubagents.clear();
+		if (!this.settingsManager.getUseReadSubagent()) this._unloadedSubagents.add("readsubagent");
+		if (!this.settingsManager.getUseVettingAgents()) this._unloadedSubagents.add("vettingagents");
+		for (const name of this._unloadedSubagents) this._pendingToolNames.delete(name);
 		if (!this._baseToolsOverride) {
 			for (const tool of createSubagentTools(() => ({
 				agentDir: this._subagentAgentDir,
+				allowReadSubagent: !this._unloadedSubagents.has("readsubagent"),
 				rustSymbols: this.rustSymbols,
 				cwd: this._cwd,
 				model: this.model,
@@ -4001,7 +4012,7 @@ export class AgentSession {
 				blockImages: this.settingsManager.getBlockImages(),
 				appendUsage: (record) => this._appendUsage(record),
 			}))) {
-				this._baseToolDefinitions.set(tool.name, tool);
+				if (!this._unloadedSubagents.has(tool.name)) this._baseToolDefinitions.set(tool.name, tool);
 			}
 		}
 
@@ -4048,13 +4059,12 @@ export class AgentSession {
 		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
 		oldRunner.invalidate();
 		const getDefaultTools = () =>
-			this._usesDefaultTools
-				? applyToolModifiers(
-						this.settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES,
-						this._defaultToolModifiers,
-					)
-				: [];
-		const previousDefaultTools = new Set(getDefaultTools());
+			applyToolModifiers(
+				this._usesDefaultTools ? (this.settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES) : [],
+				this._defaultToolModifiers,
+			);
+		// A default subagent that was not loaded counts as newly added when its setting is enabled.
+		const previousDefaultTools = new Set(getDefaultTools().filter((name) => !this._unloadedSubagents.has(name)));
 		await this.settingsManager.reload();
 		this.syncQueueModesFromSettings();
 		resetApiProviders();

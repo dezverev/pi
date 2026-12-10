@@ -64,6 +64,24 @@ describe("SettingsSelectorComponent", () => {
 		expect(onWheelScrollLinesChange.mock.calls.flat()).toEqual([10, "auto", 1]);
 	});
 
+	it("changes each subagent loading setting independently", () => {
+		const onUseReadSubagentChange = vi.fn();
+		const onUseVettingAgentsChange = vi.fn();
+		const config = {
+			useReadSubagent: true,
+			useVettingAgents: false,
+			availableDefaultModels: [],
+		} as unknown as SettingsConfig;
+		const callbacks = { onUseReadSubagentChange, onUseVettingAgentsChange } as unknown as SettingsCallbacks;
+		for (const label of ["Use readsubagent", "Use vettingsubagents"]) {
+			const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+			for (const character of label) list.handleInput(character);
+			list.handleInput("\r");
+		}
+		expect(onUseReadSubagentChange.mock.calls).toEqual([[false]]);
+		expect(onUseVettingAgentsChange.mock.calls).toEqual([[true]]);
+	});
+
 	it("cycles through share destinations", () => {
 		const onSessionShareDestinationChange = vi.fn();
 		const config = {

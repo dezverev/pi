@@ -97,11 +97,13 @@ describe("built-in subagents", () => {
 
 	async function start(options?: {
 		persist?: boolean;
+		settingsManager?: SettingsManager;
+		noTools?: "all" | "builtin";
 		tools?: string[];
 		excludeTools?: string[];
 		extensions?: InlineExtension[];
 	}) {
-		const settingsManager = SettingsManager.inMemory();
+		const settingsManager = options?.settingsManager ?? SettingsManager.inMemory();
 		const resourceLoader = new DefaultResourceLoader({
 			cwd: root,
 			agentDir,
@@ -122,6 +124,7 @@ describe("built-in subagents", () => {
 			sessionManager,
 			model: harness.getModel(),
 			modelRuntime: harness.session.modelRuntime,
+			noTools: options?.noTools,
 			tools: options?.tools,
 			excludeTools: options?.excludeTools,
 		});
@@ -156,6 +159,102 @@ describe("built-in subagents", () => {
 			"readsubagent: on",
 		]);
 		expect(session.messages).toEqual([]);
+	});
+
+	test("unloads subagents on reload and lets saved settings load them again", async () => {
+		mkdirSync(join(root, ".pi"));
+		writeFileSync(
+			join(root, ".pi", "settings.json"),
+			JSON.stringify({ useReadSubagent: true, useVettingAgents: true }),
+		);
+		const { session } = await start({ settingsManager: SettingsManager.create(root, agentDir) });
+		const notify = vi.fn();
+		await session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+		const registered = () =>
+			session
+				.getAllTools()
+				.map(({ name }) => name)
+				.filter((name) => SUBAGENT_NAMES.some((subagent) => subagent === name));
+		expect(registered()).toEqual(SUBAGENT_NAMES);
+		session.settingsManager.setUseReadSubagent(false);
+		session.settingsManager.setUseVettingAgents(false);
+		expect(registered()).toEqual(SUBAGENT_NAMES);
+		await session.reload();
+		expect(registered()).toEqual(["visual-critic"]);
+		expect(session.getActiveToolNames()).toEqual(["read", "bash", "edit", "write", "visual-critic"]);
+		expect(session.getCallableToolNames()).not.toContain("readsubagent");
+		expect(session.getCallableToolNames()).not.toContain("vettingagents");
+		expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"))).toMatchObject({
+			useReadSubagent: false,
+			useVettingAgents: false,
+		});
+		await session.prompt("/readsubagent on");
+		await session.prompt("/vettingagents on");
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("readsubagent is disabled in /settings"), "warning");
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("vettingagents is disabled in /settings"), "warning");
+		expect(session.messages).toEqual([]);
+		await expect(session.prompt("/goal Check the results")).rejects.toThrow("requires vettingagents");
+
+		session.settingsManager.setUseReadSubagent(true);
+		await session.reload();
+		expect(registered()).toEqual(["readsubagent", "visual-critic"]);
+		expect(session.getActiveToolNames()).toContain("readsubagent");
+		await session.prompt("/readsubagent off");
+		session.settingsManager.setUseReadSubagent(false);
+		await session.reload();
+		session.settingsManager.setUseReadSubagent(true);
+		session.settingsManager.setUseVettingAgents(true);
+		await session.reload();
+		expect(registered()).toEqual(SUBAGENT_NAMES);
+		expect(session.getActiveToolNames()).toContain("vettingagents");
+		expect(session.getActiveToolNames()).not.toContain("readsubagent");
+	});
+
+	test("reloading an unloaded subagent honors the current default tool selection", async () => {
+		const { session } = await start({ settingsManager: SettingsManager.create(root, agentDir) });
+		expect(session.getActiveToolNames()).toContain("readsubagent");
+		session.settingsManager.setUseReadSubagent(false);
+		await session.reload();
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ defaultTools: ["-readsubagent"] }));
+		await session.reload();
+		expect(session.getToolDefinition("readsubagent")).toBeDefined();
+		expect(session.getActiveToolNames()).not.toContain("readsubagent");
+	});
+
+	test("reloading honors explicit tool modifiers and exclusions when subagents are re-enabled", async () => {
+		const { session } = await start({
+			settingsManager: SettingsManager.inMemory({ useReadSubagent: false, useVettingAgents: false }),
+			noTools: "builtin",
+			tools: ["+readsubagent", "+vettingagents"],
+			excludeTools: ["vettingagents"],
+		});
+		expect(session.getActiveToolNames()).toEqual([]);
+		session.settingsManager.setUseReadSubagent(true);
+		session.settingsManager.setUseVettingAgents(true);
+		await session.reload();
+		expect(session.getActiveToolNames()).toEqual(["readsubagent"]);
+		expect(session.getToolDefinition("vettingagents")).toBeUndefined();
+	});
+
+	test("a saved scout opt-out wins over explicit tool selection, including in vetting lenses", async () => {
+		const run = await start({
+			settingsManager: SettingsManager.inMemory({ useReadSubagent: false }),
+			tools: ["readsubagent", "vettingagents"],
+		});
+		expect(run.session.getAllTools().map(({ name }) => name)).toEqual(["vettingagents"]);
+		const review = (context: TranscriptContext) => {
+			expect(tools(context)).not.toContain("readsubagent");
+			return fauxAssistantMessage(JSON.stringify({ verdict: "APPROVE", findings: [], verificationGaps: [] }));
+		};
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("vettingagents", { task: "Verify the plan" })], { stopReason: "toolUse" }),
+			review,
+			review,
+			review,
+			fauxAssistantMessage("Vetting done"),
+		]);
+		await run.session.prompt("Call all three lenses");
+		expect(getToolResult(run, "vettingagents").isError).toBe(false);
 	});
 
 	test.skipIf(spawnSync("rust-analyzer", ["--version"], { timeout: 5000 }).status !== 0)(
@@ -680,17 +779,106 @@ describe("built-in subagents", () => {
 		expect(run.session.getLastAssistantText()).toBe("Finished");
 	});
 
-	test.each([
-		["DONE", "Goal not verified"],
-		["BLOCKED", "Goal blocked"],
-	])("exposes a %s verdict with a gap without restarting the worker", async (verdict, reason) => {
+	test("keeps working on mixed and repeated findings until all three reviews are clear", async () => {
 		const run = await start();
-		const reply = fauxAssistantMessage(
-			JSON.stringify({ verdict, findings: [], verificationGaps: ["Owner decision needed"] }),
-		);
-		run.setResponses([fauxAssistantMessage("First attempt"), reply, reply, reply]);
-		await expect(run.session.prompt("/goal Check the results")).rejects.toThrow(reason);
-		expect(run.session.messages.at(-1)).toMatchObject({ role: "custom", content: expect.stringContaining(reason) });
+		const report = (verdict: string, ...verificationGaps: string[]) =>
+			fauxAssistantMessage(JSON.stringify({ verdict, findings: [], verificationGaps }));
+		const mixed = [
+			report("BLOCKED", "Ask before opening the owner's window."),
+			report("Correct the assertion count."),
+			report("DONE", "Cite the verification result."),
+		];
+		const worker = (ctx: TranscriptContext) => {
+			const feedback = ctx.messages.at(-1);
+			expect(feedback?.role).toBe("user");
+			expect(JSON.stringify(feedback)).toContain("Ask before opening");
+			expect(JSON.stringify(feedback)).toContain("Correct the assertion count");
+			expect(JSON.stringify(feedback)).toContain("Cite the verification result");
+			return fauxAssistantMessage("Checking the deliverable.");
+		};
+		run.setResponses([
+			fauxAssistantMessage("Checking the deliverable."),
+			...mixed,
+			worker,
+			...mixed,
+			worker,
+			report("DONE"),
+			report("DONE"),
+			report("DONE"),
+		]);
+		await run.session.prompt("/goal Check the results");
+		expect(run.session.messages.filter((m) => m.role === "custom" && m.customType === "goal-review")).toHaveLength(2);
+		expect(run.getPendingResponseCount()).toBe(0);
+	});
+
+	test("retains cited shell and visual receipts after compaction and a text-only finish", async () => {
+		const run = await start({
+			extensions: [
+				(pi) => {
+					pi.on("agent_before_settle", (event) => {
+						const last = event.context.contextEntries.at(-1);
+						if (
+							last?.messages.some(
+								(m) => m.role === "assistant" && contentText(m.content).includes("Ready for the owner"),
+							)
+						)
+							return {
+								entries: [
+									...event.entries,
+									{
+										type: "compaction",
+										summary: "Earlier work summarized",
+										firstKeptEntryId: last.sourceEntry.id,
+									},
+								],
+							};
+					});
+				},
+			],
+		});
+		const captures = [join(root, "actual.png")];
+		const references = [join(root, "reference.png")];
+		for (const path of [...captures, ...references]) writeFileSync(path, PNG);
+		const review = (ctx: TranscriptContext) => {
+			const request = task(ctx);
+			expect(request).toContain("bash call succeeded; cited command(s): echo check-passed");
+			expect(request).not.toContain("uncited-private-output");
+			expect(request).toContain("PASS · mean 7.78 / 10");
+			expect(request).toContain("fatal defects 0");
+			expect(request).toContain("actual.png");
+			expect(request).not.toContain("pre-goal-shell-output");
+			return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", findings: [], verificationGaps: [] }));
+		};
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "echo pre-goal-shell-output" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Earlier turn complete"),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "echo uncited-private-output && echo check-passed" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(
+				[fauxToolCall("visual-critic", { brief: "Review the capture", captures, references, rubric: "general" })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				JSON.stringify({
+					views: [{ label: "Candidate 1", score: 7.78, observation: "Readable", fatalDefects: [] }],
+					receipts: [{ label: "Positive reference 1", observation: "Readable" }],
+					improvements: [],
+					strengths: ["Readable"],
+					missingEvidence: [],
+				}),
+			),
+			fauxAssistantMessage("I ran `echo check-passed`. Ready for the owner to try."),
+			review,
+			review,
+			review,
+		]);
+		await run.session.prompt("Unrelated job");
+		await run.session.prompt("/goal Produce and verify the deliverable");
+		expect(run.session.sessionManager.getBranch().some((e) => e.type === "compaction")).toBe(true);
+		expect(run.getPendingResponseCount()).toBe(0);
 	});
 
 	test("abort during goal input preflight prevents even the first worker request", async () => {
