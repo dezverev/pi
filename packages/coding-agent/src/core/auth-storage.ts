@@ -10,7 +10,7 @@ import lockfile from "proper-lockfile";
 import { setTimeout as sleep } from "timers/promises";
 import { getAgentDir } from "../config.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
-import { getFileRevision, normalizePath } from "../utils/paths.ts";
+import { normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
 
@@ -44,7 +44,7 @@ type AuthFileReload = {
 
 type AuthFileReadState = {
 	data: AuthStorageData;
-	revision?: string;
+	content?: string;
 	reload?: AuthFileReload;
 };
 
@@ -339,11 +339,7 @@ export class AuthStorage implements CredentialStore {
 		if (authPath && !sharedAuthFileReadState) {
 			sharedAuthFileReadState = { authPath, readState: this.readState };
 		}
-		if (authPath) {
-			const revision = getFileRevision(authPath);
-			if (revision !== undefined && revision === this.readState.revision) return;
-		}
-		this.reload();
+		if (!this.hasCurrentFileContent()) this.reload();
 	}
 
 	static create(authPath: string = join(getAgentDir(), "auth.json")): AuthStorage {
@@ -368,24 +364,29 @@ export class AuthStorage implements CredentialStore {
 		return JSON.parse(stripBom(content)) as AuthStorageData;
 	}
 
-	private updateReadState(data: AuthStorageData, revision?: string): void {
+	private hasCurrentFileContent(): boolean {
+		if (!this.authPath || this.readState.content === undefined) return false;
+		try {
+			// Same-size rewrites can share both timestamps. Only reuse data from the locked
+			// snapshot if its contents still match; never parse or adopt an unlocked read.
+			return readFileSync(this.authPath, "utf-8") === this.readState.content;
+		} catch {
+			return false;
+		}
+	}
+
+	private updateReadState(data: AuthStorageData, content?: string): void {
 		this.readState.data = data;
-		this.readState.revision = revision;
+		this.readState.content = this.authPath ? content : undefined;
 	}
 
 	/**
 	 * Reload credentials from storage.
 	 */
 	reload(): void {
-		let content: string | undefined;
-		let revision: string | undefined;
 		try {
-			this.storage.withLock((current) => {
-				content = current;
-				revision = this.authPath ? getFileRevision(this.authPath) : undefined;
-				return { result: undefined };
-			});
-			this.updateReadState(this.parseStorageData(content), revision);
+			const content = this.storage.withLock((current) => ({ result: current }));
+			this.updateReadState(this.parseStorageData(content), content);
 		} catch {
 			// Preserve the last valid in-memory snapshot.
 		}
@@ -394,8 +395,7 @@ export class AuthStorage implements CredentialStore {
 	private async reloadFromStorageAsync(options?: AuthOperationOptions): Promise<AuthStorageData> {
 		return this.storage.withLockAsync(async (content) => {
 			const currentData = this.parseStorageData(content);
-			const revision = this.authPath ? getFileRevision(this.authPath) : undefined;
-			this.updateReadState(currentData, revision);
+			this.updateReadState(currentData, content);
 			return { result: currentData };
 		}, options);
 	}
@@ -406,9 +406,8 @@ export class AuthStorage implements CredentialStore {
 			const reload = this.reloadFromStorageAsync(options);
 			return options?.signal ? reload : reload.catch(() => this.readState.data);
 		}
-		const revision = getFileRevision(this.authPath);
-		if (revision !== undefined && revision === this.readState.revision) return this.readState.data;
 		if (!this.readState.reload) {
+			if (this.hasCurrentFileContent()) return this.readState.data;
 			const controller = new AbortController();
 			const reload: AuthFileReload = {
 				controller,
@@ -454,13 +453,13 @@ export class AuthStorage implements CredentialStore {
 		options?: AuthOperationOptions,
 	): Promise<Credential | undefined> {
 		let latestData = this.readState.data;
-		let revision: string | undefined;
+		let unchangedContent: string | undefined;
 		const result = await this.storage.withLockAsync(async (content) => {
 			const currentData = this.parseStorageData(content);
 			const next = await fn(currentData[provider]);
 			if (next === undefined) {
 				latestData = currentData;
-				revision = this.authPath ? getFileRevision(this.authPath) : undefined;
+				unchangedContent = content;
 				return { result: currentData[provider] };
 			}
 
@@ -468,7 +467,7 @@ export class AuthStorage implements CredentialStore {
 			latestData = merged;
 			return { result: next, next: JSON.stringify(merged, null, 2) };
 		}, options);
-		this.updateReadState(latestData, revision);
+		this.updateReadState(latestData, unchangedContent);
 		return result;
 	}
 

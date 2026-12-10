@@ -5,6 +5,7 @@ import { type CredentialStore, createModels, type Provider } from "@earendil-wor
 import lockfile from "proper-lockfile";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthStorage, FileAuthStorageBackend } from "../src/core/auth-storage.ts";
+import * as paths from "../src/utils/paths.ts";
 
 describe("AuthStorage", () => {
 	const tempDir = join(tmpdir(), `pi-test-auth-storage-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -114,6 +115,8 @@ describe("AuthStorage", () => {
 	});
 
 	test("keeps a coalesced reload alive while another credential reader is waiting", async () => {
+		// Model a filesystem where both same-length writes land in one timestamp tick.
+		vi.spyOn(paths, "getFileRevision").mockReturnValue("same-file-revision");
 		writeAuthJson({ anthropic: { type: "api_key", key: "old" } });
 		const storage = AuthStorage.create(authJsonPath);
 		writeAuthJson({ anthropic: { type: "api_key", key: "new" } });
@@ -133,8 +136,10 @@ describe("AuthStorage", () => {
 
 		firstController.abort();
 		await expect(first).rejects.toMatchObject({ name: "AbortError" });
+		// Only the locked read is authoritative, not the change noticed before lock acquisition.
+		writeAuthJson({ anthropic: { type: "api_key", key: "final" } });
 		grantLock?.();
-		await expect(second).resolves.toEqual({ type: "api_key", key: "new" });
+		await expect(second).resolves.toEqual({ type: "api_key", key: "final" });
 		expect(lockSpy).toHaveBeenCalledTimes(1);
 		expect(release).toHaveBeenCalledTimes(1);
 	});

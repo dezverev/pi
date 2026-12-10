@@ -6,6 +6,10 @@
 
 - Pi now shows inline image previews in [Windows Terminal](docs/terminal-setup.md#windows-terminal) when Sixel is supported. No configuration is needed.
 
+### Fixed
+
+- Reload updated credentials even when `auth.json` keeps the same size and timestamps.
+
 ## [1.7.0] - 2026-12-09
 
 ### Breaking Changes
