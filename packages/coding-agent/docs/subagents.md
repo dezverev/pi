@@ -12,6 +12,14 @@ The parent is instructed to call these tools when the task calls for them; the u
 
 Vetting runs three sessions in parallel. Use one full pass and at most one narrow follow-up for blockers after substantial fixes. Leave `maxReportChars` unset unless you need a smaller report: the default is 100,000 characters combined, up to 32,767 per lens. On truncation, verdicts, blockers, and major findings take priority. If a lens fails, the other reports are still returned and the aggregate is marked incomplete. The reviewer's read-only shell policy is an instruction, not a sandbox.
 
+## Goal mode
+
+Start from an idle session with `/goal Add CSV export and test empty input` or `/goal @docs/export design.md`. The file path is relative to the session's working directory unless absolute. Pi reads the text once; editing the design later does not change the goal for that run.
+
+The current session does the work. When it would otherwise settle, three fresh `vettingagents` sessions receive the original brief and a bounded excerpt of user and assistant text from this goal. They can inspect the workspace, but do not receive the full parent transcript. If a reviewer identifies unfinished work, Pi sends the findings back to the **same** worker and reviews again when it stops. All three reviewers must explicitly approve without findings or verification gaps to finish successfully. A failed review, a blocker requiring human input, or a repeated worker response with identical findings ends the run without approval.
+
+Each round incurs three reviewer runs. `/goal` shows whether goal mode is on. `/goal off` cancels pending review and prevents another automatic turn without interrupting work already underway. Escape aborts the run. Goals do not restart when a session is resumed. Enable `vettingagents` before starting; its normal profile, tool permissions, and usage accounting apply.
+
 ## Enable and disable
 
 In the terminal, use `/<tool> on`, `/<tool> off`, `/<tool> toggle`, or `/<tool> status`, for example `/readsubagent off`. With no argument, the command shows status. These commands change the current session's tool loadout without making a model call. They cannot bypass `--exclude-tools` or an explicit `--tools` allowlist. Set `"defaultTools": ["-readsubagent", "-vettingagents", "-visual-critic"]` in your ordinary [settings](settings.md#tools) to start new sessions with them off.

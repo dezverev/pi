@@ -20,6 +20,11 @@ export interface BuiltinSlashCommand {
 export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "settings", description: "Open settings menu" },
 	{ name: "model", description: "Select model (opens selector UI)", argumentHint: "<provider/model>" },
+	{
+		name: "goal",
+		description: "Work until independent vetting confirms the goal",
+		argumentHint: "<prompt> | @file | off",
+	},
 	...SUBAGENT_NAMES.map((name) => ({
 		name,
 		description: `Toggle ${name} or set its model or thinking level`,

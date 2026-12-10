@@ -20,6 +20,7 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 
 | Command | Description |
 |---|---|
+| `/goal <prompt>` or `/goal @path/to/design.md` | Start [goal mode](subagents.md#goal-mode); `/goal off` stops automatic review and continuation |
 | `/readsubagent [on\|off\|toggle\|status]` | Control the non-debug scout |
 | `/vettingagents [on\|off\|toggle\|status]` | Control the three-lens reviewer |
 | `/visual-critic [on\|off\|toggle\|status]` | Control the independent visual reviewer |

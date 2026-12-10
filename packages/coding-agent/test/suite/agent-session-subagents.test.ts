@@ -10,11 +10,12 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { setKeybindings, TuiMainScreen } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal.ts";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
-import type { ExtensionUIContext } from "../../src/core/extensions/index.ts";
+import type { ExtensionUIContext, InlineExtension } from "../../src/core/extensions/index.ts";
 import { KeybindingsManager } from "../../src/core/keybindings.ts";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
@@ -94,14 +95,20 @@ describe("built-in subagents", () => {
 		return directory;
 	}
 
-	async function start(options?: { persist?: boolean; tools?: string[]; excludeTools?: string[] }) {
+	async function start(options?: {
+		persist?: boolean;
+		tools?: string[];
+		excludeTools?: string[];
+		extensions?: InlineExtension[];
+	}) {
 		const settingsManager = SettingsManager.inMemory();
 		const resourceLoader = new DefaultResourceLoader({
 			cwd: root,
 			agentDir,
 			settingsManager,
 			noExtensions: true,
-			extensionFactories: options?.tools?.includes("codemode") ? [createCodemodeExtension()] : [],
+			extensionFactories:
+				options?.extensions ?? (options?.tools?.includes("codemode") ? [createCodemodeExtension()] : []),
 		});
 		await resourceLoader.reload();
 		const sessionManager = options?.persist
@@ -611,6 +618,161 @@ describe("built-in subagents", () => {
 			expect(output).not.toContain("✓ visual-critic");
 		},
 	);
+
+	test("reviews a goal document in separate sessions and continues the same worker until unanimous approval", async () => {
+		const run = await start();
+		const notify = vi.fn();
+		await run.session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+		const path = join(root, "design brief.md");
+		writeFileSync(path, "Test empty CSV input");
+		const review = (context: TranscriptContext) => {
+			const request = task(context);
+			expect(context.messages.map((m) => m.role)).toEqual(["system", "user"]);
+			expect(request).toContain("Test empty CSV input");
+			expect(request).toContain("CSV implemented");
+			expect(request).not.toMatch(/private history|mutated brief/);
+			const missing = request.startsWith("Assigned lens: Research") && !request.includes("Test passes");
+			return fauxAssistantMessage(
+				JSON.stringify({
+					verdict: missing ? "CONTINUE" : "DONE",
+					findings: [],
+					verificationGaps: missing ? ["Add an empty-input regression test."] : [],
+				}),
+			);
+		};
+		run.setResponses([
+			fauxAssistantMessage("private history"),
+			() => {
+				writeFileSync(path, "mutated brief");
+				return fauxAssistantMessage("CSV implemented");
+			},
+			review,
+			review,
+			review,
+			(ctx) => {
+				expect(JSON.stringify(ctx.messages)).toContain("private history");
+				expect(JSON.stringify(ctx.messages.at(-1))).toContain("Add an empty-input regression test.");
+				return fauxAssistantMessage("Test passes");
+			},
+			review,
+			review,
+			review,
+			fauxAssistantMessage("ordinary reply"),
+		]);
+		await run.session.prompt("unrelated turn");
+		await run.session.prompt("/goal @design brief.md");
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("all three vetting agents approved"), "info");
+		expect(
+			run.session.sessionManager.getEntries().filter((e) => e.type === "usage" && e.model === "vetter"),
+		).toHaveLength(6);
+		await run.session.prompt("ordinary turn");
+		expect(run.getPendingResponseCount()).toBe(0);
+	});
+
+	test("incomplete goal reviews never approve or restart the worker", async () => {
+		const run = await start();
+		run.setResponses([
+			fauxAssistantMessage("Finished"),
+			...Array.from({ length: 3 }, () => fauxAssistantMessage("malformed")),
+		]);
+		await expect(run.session.prompt("/goal Finish the design")).rejects.toThrow("Goal not verified");
+		expect(run.session.isIdle).toBe(true);
+		expect(run.session.getLastAssistantText()).toBe("Finished");
+	});
+
+	test.each([
+		["DONE", "Goal not verified"],
+		["BLOCKED", "Goal blocked"],
+	])("exposes a %s verdict with a gap without restarting the worker", async (verdict, reason) => {
+		const run = await start();
+		const reply = fauxAssistantMessage(
+			JSON.stringify({ verdict, findings: [], verificationGaps: ["Owner decision needed"] }),
+		);
+		run.setResponses([fauxAssistantMessage("First attempt"), reply, reply, reply]);
+		await expect(run.session.prompt("/goal Check the results")).rejects.toThrow(reason);
+		expect(run.session.messages.at(-1)).toMatchObject({ role: "custom", content: expect.stringContaining(reason) });
+	});
+
+	test("abort during goal input preflight prevents even the first worker request", async () => {
+		const requested = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const run = await start({
+			extensions: [
+				(pi) => {
+					pi.on("input", async () => {
+						requested.resolve();
+						await release.promise;
+					});
+				},
+			],
+		});
+		run.setResponses([fauxAssistantMessage("Should not run")]);
+		const turn = run.session.prompt("/goal Create a file");
+		await requested.promise;
+		await run.session.abort();
+		release.resolve();
+		await turn;
+		expect(run.getPendingResponseCount()).toBe(1);
+		expect(run.session.messages).toHaveLength(0);
+	});
+
+	test("vets a terminating tool result against the input-hook transformed goal", async () => {
+		const run = await start({
+			extensions: [
+				(pi) => {
+					pi.on("input", () => ({ action: "transform", text: "Return the approved text only" }));
+					pi.registerTool({
+						name: "deliver",
+						label: "Deliver",
+						description: "Return the final answer",
+						parameters: Type.Object({}),
+						execute: async () => ({
+							content: [{ type: "text", text: "public answer" }],
+							details: {},
+							terminate: true,
+						}),
+					});
+				},
+			],
+		});
+		const review = (ctx: TranscriptContext) => {
+			expect(task(ctx)).toContain("public answer");
+			expect(task(ctx)).toContain("Return the approved text only");
+			expect(task(ctx)).not.toContain("sensitive raw input");
+			return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", findings: [], verificationGaps: [] }));
+		};
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("deliver", {})], { stopReason: "toolUse" }),
+			review,
+			review,
+			review,
+		]);
+		await run.session.prompt("/goal sensitive raw input");
+		expect(
+			run.session.sessionManager.getEntries().filter((e) => e.type === "usage" && e.model === "vetter"),
+		).toHaveLength(3);
+	});
+
+	test("/goal off discards a review already in flight", async () => {
+		const run = await start();
+		const requested = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const review = async () => {
+			requested.resolve();
+			await release.promise;
+			return fauxAssistantMessage(
+				JSON.stringify({ verdict: "CONTINUE", findings: [], verificationGaps: ["Do more"] }),
+			);
+		};
+		run.setResponses([fauxAssistantMessage("First attempt"), review, review, review]);
+		const turn = run.session.prompt("/goal Check the results");
+		await requested.promise;
+		await run.session.prompt("/goal off");
+		release.resolve();
+		await turn;
+		expect(run.session.messages.at(-1)?.role).toBe("assistant");
+		expect(run.session.isIdle).toBe(true);
+	});
 
 	test("runs three fresh lenses, and the nested scout uses its own profile", async () => {
 		const run = await start();

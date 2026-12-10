@@ -4956,6 +4956,8 @@ export class InteractiveMode {
 
 	private isExtensionCommand(text: string): boolean {
 		if (!text.startsWith("/")) return false;
+		// Like extension commands, native goal controls must not wait in the compaction queue.
+		if (text === "/goal" || /^\/goal\s+off$/u.test(text)) return true;
 
 		const extensionRunner = this.session.extensionRunner;
 

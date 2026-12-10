@@ -143,6 +143,7 @@ import {
 } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
+import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goal.ts";
 import { parseSubagentCommand, subagentArgumentHint, subagentName } from "./subagents/names.ts";
 import { configureSubagentModel, configureSubagentThinking } from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
@@ -482,6 +483,9 @@ export class AgentSession {
 	private readonly rustSymbols: RustSymbols;
 	private readonly ownsRustSymbols: boolean;
 	private _disabledSubagents = new Set<string>();
+	private _goalController?: AbortController;
+	private _goalReviewController?: AbortController;
+	private readonly _goalInputs = new Set<Promise<unknown>>();
 	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
 	private _cwd: string;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
@@ -1494,6 +1498,7 @@ export class AgentSession {
 	 * Call this when completely done with the session.
 	 */
 	dispose(): void {
+		this._goalController?.abort();
 		if (this.ownsRustSymbols) this.rustSymbols.dispose();
 		try {
 			this.abortRetry();
@@ -1961,7 +1966,8 @@ export class AgentSession {
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void, goal?: GoalRun): Promise<void> {
+		const priorLeaf = goal ? this.sessionManager.getLeafId() : null;
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
 		let messages: AgentMessage[];
@@ -1989,12 +1995,16 @@ export class AgentSession {
 		try {
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
+				const response = this._lastAssistantMessage;
 				if (await this._handlePostAgentRun()) {
 					if (this._agentRunAbortRequested) break;
 					await this.agent.continue();
 					continue;
 				}
-				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+				if (this._agentRunAbortRequested) break;
+				if (!(await this._runBeforeSettleBoundary())) {
+					if (!goal || !response || !(await this._continueGoal(goal, priorLeaf, response))) break;
+				}
 				if (this._agentRunAbortRequested) break;
 				await this.agent.continue();
 			}
@@ -2004,6 +2014,7 @@ export class AgentSession {
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
+			if (goal?.signal === this._goalController?.signal) this._goalController = undefined;
 			await this._emitAgentSettled();
 		}
 	}
@@ -2105,6 +2116,58 @@ export class AgentSession {
 		return !this._agentRunAbortRequested && this.agent.hasQueuedMessages();
 	}
 
+	private async _continueGoal(goal: GoalRun, priorLeaf: string | null, response: AssistantMessage): Promise<boolean> {
+		if (goal.signal.aborted || this._agentRunAbortRequested || this._lastActivityOutcome !== "completed")
+			return false;
+		this._extensionUIContext?.notify("Checking the goal with three vetting agents…", "info");
+		const controller = new AbortController();
+		this._goalReviewController = controller;
+		let followUp: string | undefined;
+		let failure: Error | undefined;
+		try {
+			followUp = await reviewGoal(goal, this.sessionManager, priorLeaf, {
+				assistantMessage: response,
+				tools: this._getCallableTools(),
+				context: { messages: this.messages, tools: this.agent.state.tools },
+				beforeToolCall: (context) => this._beforeToolCall(context),
+				afterToolCall: (context) => this._afterToolCall(context),
+				signal: AbortSignal.any([goal.signal, controller.signal]),
+			});
+		} catch (error) {
+			failure = error instanceof Error ? error : new Error(String(error));
+		} finally {
+			this._goalReviewController = undefined;
+		}
+		// Input accepted during review takes precedence, including input still in an async hook.
+		while (this._goalInputs.size > 0) await Promise.allSettled(this._goalInputs);
+		if (this.agent.hasQueuedMessages()) return true;
+		if (goal.signal.aborted || controller.signal.aborted) return false;
+		if (failure) {
+			this._appendCustomMessage({
+				role: "custom",
+				customType: "goal-review",
+				content: failure.message,
+				display: true,
+				details: undefined,
+				timestamp: Date.now(),
+			});
+			throw failure;
+		}
+		if (!followUp) {
+			this._extensionUIContext?.notify("Goal complete: all three vetting agents approved.", "info");
+			return false;
+		}
+		this._appendCustomMessage({
+			role: "custom",
+			customType: "goal-review",
+			content: followUp,
+			display: true,
+			details: undefined,
+			timestamp: Date.now(),
+		});
+		return true;
+	}
+
 	private async _runBeforeSettleBoundary(): Promise<boolean> {
 		if (!this._extensionRunner.hasHandlers("agent_before_settle")) return this.agent.hasQueuedMessages();
 		this._isBeforeSettle = true;
@@ -2187,6 +2250,36 @@ export class AgentSession {
 		}
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
+		if (expandPromptTemplates && goalCommand.test(text)) {
+			const argument = text.slice(5).trim();
+			if (argument === "off" || !argument) {
+				if (argument === "off") this._goalController?.abort();
+				const active = this._goalController && !this._goalController.signal.aborted;
+				this._extensionUIContext?.notify(
+					`Goal mode: ${active ? "on" : "off"}. Usage: /goal <prompt>, /goal @file, /goal off.`,
+					"info",
+				);
+				preflightResult?.("handled");
+				return;
+			}
+			if (!this.isIdle || this._promptPreflightCount || this._goalController)
+				throw new Error("Start a goal when the session is idle.");
+			if (!this.getCallableToolNames().includes("vettingagents"))
+				throw new Error("Goal mode requires vettingagents to be enabled.");
+			const brief = readGoal(argument, this._cwd);
+			const controller = new AbortController();
+			this._goalController = controller;
+			try {
+				await this._submitPrompt(
+					`Work toward the following goal. Report what you completed and how you verified it. Independent goal review runs automatically when you stop.\n\n${brief}`,
+					options,
+					controller.signal,
+				);
+			} finally {
+				if (this._goalController === controller) this._goalController = undefined;
+			}
+			return;
+		}
 		// Commands can run immediately, even during streaming, without submitting a model prompt.
 		if (expandPromptTemplates && text.startsWith("/")) {
 			if ((await this._tryExecuteSubagentCommand(text)) || (await this._tryExecuteExtensionCommand(text))) {
@@ -2196,6 +2289,10 @@ export class AgentSession {
 			}
 		}
 
+		await this._submitPrompt(text, options);
+	}
+
+	private async _submitPrompt(text: string, options?: PromptOptions, goalSignal?: AbortSignal): Promise<void> {
 		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
 			throw new Error(
 				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
@@ -2207,11 +2304,24 @@ export class AgentSession {
 		this._promptPreflightCount++;
 		let trigger: BeforeAgentStartTrigger | undefined;
 		try {
-			trigger = await this._preparePrompt(text, options);
+			trigger = await this._trackGoalInput(this._preparePrompt(text, options));
 		} finally {
 			this._promptPreflightCount--;
 		}
-		if (trigger) await this._startRun(trigger, () => preflightResult?.("started"));
+		if (!trigger) return;
+		if (goalSignal?.aborted) {
+			options?.preflightResult?.("handled");
+			return;
+		}
+		const goal =
+			goalSignal && trigger.messageType === "user" ? { brief: trigger.prompt, signal: goalSignal } : undefined;
+		await this._startRun(trigger, () => options?.preflightResult?.("started"), goal);
+	}
+
+	private _trackGoalInput<T>(input: Promise<T>): Promise<T> {
+		if (!this._goalController || !this.isStreaming) return input;
+		this._goalInputs.add(input);
+		return input.finally(() => this._goalInputs.delete(input));
 	}
 
 	/**
@@ -2452,7 +2562,7 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive");
+		return this._trackGoalInput(this._queueUserInput(text, images, "steer", options?.source ?? "interactive"));
 	}
 
 	/**
@@ -2468,7 +2578,7 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
+		return this._trackGoalInput(this._queueUserInput(text, images, "followUp", options?.source ?? "interactive"));
 	}
 
 	/**
@@ -2484,6 +2594,7 @@ export class AgentSession {
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.steer(message);
+		this._goalReviewController?.abort();
 	}
 
 	/**
@@ -2499,6 +2610,7 @@ export class AgentSession {
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.followUp(message);
+		this._goalReviewController?.abort();
 	}
 
 	/** Replace a queued user message's images in place with normalized ones, appending hints to its text. */
@@ -2520,6 +2632,7 @@ export class AgentSession {
 	 * Reject commands that must execute immediately instead of entering the queue.
 	 */
 	private _throwIfExtensionCommand(text: string): void {
+		if (goalCommand.test(text)) throw new Error("Goal commands cannot be queued. Use prompt() instead.");
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
 		const command = this._extensionRunner.getCommand(commandName);
@@ -2690,6 +2803,7 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
+		this._goalController?.abort();
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
 		}
@@ -3162,6 +3276,7 @@ export class AgentSession {
 	 * Cancel in-progress compaction (manual or auto).
 	 */
 	abortCompaction(): void {
+		if (this.isCompacting) this._goalController?.abort();
 		this._compactionAbortController?.abort();
 		this._autoCompactionAbortController?.abort();
 	}

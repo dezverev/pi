@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Goal mode](docs/subagents.md#goal-mode):** Start with `/goal <prompt>` or `/goal @file`. Three independent reviewers check the result against the goal and send unfinished work back to the same session.
+
+### Added
+
+- Added [goal mode](docs/subagents.md#goal-mode): `/goal <prompt>` or `/goal @file` runs the worker until three independent vetters approve, returning unfinished work to the same session.
+
 ## [1.7.1] - 2026-12-10
 
 ### New Features
