@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated the transitive `ws` dependency to fix a [high-severity memory exhaustion vulnerability](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
+
 ## [1.7.3] - 2026-12-10
 
 ## [1.7.2] - 2026-12-10

@@ -67,19 +67,26 @@ describe("SettingsSelectorComponent", () => {
 	it("changes each subagent loading setting independently", () => {
 		const onUseReadSubagentChange = vi.fn();
 		const onUseVettingAgentsChange = vi.fn();
+		const onUseImplementationSubagentChange = vi.fn();
 		const config = {
 			useReadSubagent: true,
 			useVettingAgents: false,
+			useImplementationSubagent: true,
 			availableDefaultModels: [],
 		} as unknown as SettingsConfig;
-		const callbacks = { onUseReadSubagentChange, onUseVettingAgentsChange } as unknown as SettingsCallbacks;
-		for (const label of ["Use readsubagent", "Use vettingsubagents"]) {
+		const callbacks = {
+			onUseReadSubagentChange,
+			onUseVettingAgentsChange,
+			onUseImplementationSubagentChange,
+		} as unknown as SettingsCallbacks;
+		for (const label of ["Use readsubagent", "Use vettingsubagents", "Use implementationsubagent"]) {
 			const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
 			for (const character of label) list.handleInput(character);
 			list.handleInput("\r");
 		}
 		expect(onUseReadSubagentChange.mock.calls).toEqual([[false]]);
 		expect(onUseVettingAgentsChange.mock.calls).toEqual([[true]]);
+		expect(onUseImplementationSubagentChange.mock.calls).toEqual([[false]]);
 	});
 
 	it("cycles through share destinations", () => {

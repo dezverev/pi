@@ -70,6 +70,7 @@ export interface SettingsConfig {
 	enableSkillCommands: boolean;
 	useReadSubagent: boolean;
 	useVettingAgents: boolean;
+	useImplementationSubagent: boolean;
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	transport: Transport;
@@ -114,6 +115,7 @@ export interface SettingsCallbacks {
 	onEnableSkillCommandsChange: (enabled: boolean) => void;
 	onUseReadSubagentChange: (enabled: boolean) => void;
 	onUseVettingAgentsChange: (enabled: boolean) => void;
+	onUseImplementationSubagentChange: (enabled: boolean) => void;
 	onSteeringModeChange: (mode: "all" | "one-at-a-time") => void;
 	onFollowUpModeChange: (mode: "all" | "one-at-a-time") => void;
 	onTransportChange: (transport: Transport) => void;
@@ -506,6 +508,13 @@ export class SettingsSelectorComponent extends Container {
 				label: "Use vettingsubagents",
 				description: "Load the vettingagents tool (takes effect after /reload)",
 				currentValue: config.useVettingAgents ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
+				id: "use-implementation-subagent",
+				label: "Use implementationsubagent",
+				description: "Load the implementationsubagent tool (takes effect after /reload)",
+				currentValue: config.useImplementationSubagent ? "true" : "false",
 				values: ["true", "false"],
 			},
 			{
@@ -925,6 +934,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "use-vetting-agents":
 						callbacks.onUseVettingAgentsChange(newValue === "true");
+						break;
+					case "use-implementation-subagent":
+						callbacks.onUseImplementationSubagentChange(newValue === "true");
 						break;
 					case "steering-mode":
 						callbacks.onSteeringModeChange(newValue as "all" | "one-at-a-time");

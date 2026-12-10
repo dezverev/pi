@@ -367,6 +367,12 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.useVettingAgents,
 			}),
 		),
+		useImplementationSubagent: Type.Optional(
+			Type.Boolean({
+				description: "Load implementationsubagent at startup and on /reload. Agent-directory setting only.",
+				default: SETTINGS_DEFAULTS.useImplementationSubagent,
+			}),
+		),
 		defaultTools: Type.Optional(
 			Type.Array(Type.String(), {
 				description:

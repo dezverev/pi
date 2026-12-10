@@ -21,6 +21,7 @@ import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
+import { IMPLEMENTATION_DOC_ROOT } from "../../src/core/subagents/implementation-docs.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "../../src/core/subagents/names.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import { ToolExecutionComponent } from "../../src/modes/interactive/components/tool-execution.ts";
@@ -76,6 +77,7 @@ describe("built-in subagents", () => {
 		);
 		profile("readsubagent", "scout");
 		profile("vettingagents", "vetter");
+		profile("implementationsubagent", "scout");
 		profile("visual-critic", "critic");
 	});
 
@@ -97,6 +99,7 @@ describe("built-in subagents", () => {
 
 	async function start(options?: {
 		persist?: boolean;
+		sessionManager?: SessionManager;
 		settingsManager?: SettingsManager;
 		noTools?: "all" | "builtin";
 		tools?: string[];
@@ -113,9 +116,11 @@ describe("built-in subagents", () => {
 				options?.extensions ?? (options?.tools?.includes("codemode") ? [createCodemodeExtension()] : []),
 		});
 		await resourceLoader.reload();
-		const sessionManager = options?.persist
-			? SessionManager.create(root, join(root, "parent-sessions"))
-			: SessionManager.inMemory(root);
+		const sessionManager =
+			options?.sessionManager ??
+			(options?.persist
+				? SessionManager.create(root, join(root, "parent-sessions"))
+				: SessionManager.inMemory(root));
 		const { session } = await createAgentSession({
 			cwd: root,
 			agentDir,
@@ -165,7 +170,7 @@ describe("built-in subagents", () => {
 		mkdirSync(join(root, ".pi"));
 		writeFileSync(
 			join(root, ".pi", "settings.json"),
-			JSON.stringify({ useReadSubagent: true, useVettingAgents: true }),
+			JSON.stringify({ useReadSubagent: true, useVettingAgents: true, useImplementationSubagent: true }),
 		);
 		const { session } = await start({ settingsManager: SettingsManager.create(root, agentDir) });
 		const notify = vi.fn();
@@ -178,20 +183,23 @@ describe("built-in subagents", () => {
 		expect(registered()).toEqual(SUBAGENT_NAMES);
 		session.settingsManager.setUseReadSubagent(false);
 		session.settingsManager.setUseVettingAgents(false);
+		session.settingsManager.setUseImplementationSubagent(false);
 		expect(registered()).toEqual(SUBAGENT_NAMES);
 		await session.reload();
 		expect(registered()).toEqual(["visual-critic"]);
 		expect(session.getActiveToolNames()).toEqual(["read", "bash", "edit", "write", "visual-critic"]);
 		expect(session.getCallableToolNames()).not.toContain("readsubagent");
 		expect(session.getCallableToolNames()).not.toContain("vettingagents");
+		expect(session.getCallableToolNames()).not.toContain("implementationsubagent");
 		expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"))).toMatchObject({
 			useReadSubagent: false,
 			useVettingAgents: false,
+			useImplementationSubagent: false,
 		});
-		await session.prompt("/readsubagent on");
-		await session.prompt("/vettingagents on");
-		expect(notify).toHaveBeenCalledWith(expect.stringContaining("readsubagent is disabled in /settings"), "warning");
-		expect(notify).toHaveBeenCalledWith(expect.stringContaining("vettingagents is disabled in /settings"), "warning");
+		for (const name of ["readsubagent", "vettingagents", "implementationsubagent"]) {
+			await session.prompt(`/${name} on`);
+			expect(notify).toHaveBeenCalledWith(expect.stringContaining(`${name} is disabled in /settings`), "warning");
+		}
 		expect(session.messages).toEqual([]);
 		await expect(session.prompt("/goal Check the results")).rejects.toThrow("requires vettingagents");
 
@@ -204,9 +212,11 @@ describe("built-in subagents", () => {
 		await session.reload();
 		session.settingsManager.setUseReadSubagent(true);
 		session.settingsManager.setUseVettingAgents(true);
+		session.settingsManager.setUseImplementationSubagent(true);
 		await session.reload();
 		expect(registered()).toEqual(SUBAGENT_NAMES);
 		expect(session.getActiveToolNames()).toContain("vettingagents");
+		expect(session.getActiveToolNames()).toContain("implementationsubagent");
 		expect(session.getActiveToolNames()).not.toContain("readsubagent");
 	});
 
@@ -256,6 +266,242 @@ describe("built-in subagents", () => {
 		await run.session.prompt("Call all three lenses");
 		expect(getToolResult(run, "vettingagents").isError).toBe(false);
 	});
+
+	test("implementation mode restores its branch state and shares the native profile controls without a model turn", async () => {
+		const name = "implementationsubagent";
+		const { session } = await start();
+		const notify = vi.fn();
+		const setStatus = vi.fn();
+		await session.bindExtensions({ uiContext: createTestUiContext({ notify, setStatus }) });
+		const before = session.sessionManager.appendCustomEntry("branch-start");
+		expect(session.systemPrompt).toContain("only for already-designed coding work");
+		expect(setStatus).toHaveBeenLastCalledWith("implementationsubagent-mode", "implementation subagent: on");
+		await session.prompt("/implementation-mode off");
+		const off = session.sessionManager.getLeafId();
+		if (!off || off === before) throw new Error("Mode change was not saved");
+		await session.reload();
+		expect(session.getCallableToolNames()).not.toContain(name);
+		expect(session.systemPrompt).not.toContain("only for already-designed coding work");
+		await session.navigateTree(before, { summarize: false });
+		expect(session.getCallableToolNames()).toContain(name);
+		await session.navigateTree(off, { summarize: false });
+		expect(session.getCallableToolNames()).not.toContain(name);
+		await session.prompt("/implementationsubagent model vetter");
+		await session.prompt("/implementationsubagent config");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("model: faux/vetter"), "info");
+		await session.prompt("/implementation-mode toggle");
+		expect(session.getCallableToolNames()).toContain(name);
+		expect(session.messages).toEqual([]);
+	});
+
+	test.each([
+		{ tools: ["-implementationsubagent"] },
+		{ noTools: "builtin" as const },
+		{ excludeTools: ["implementationsubagent"] },
+		{ tools: ["read"] },
+	])("does not restore saved implementation mode over CLI selection %j", async (options) => {
+		const { session } = await start({ persist: true });
+		await session.prompt("/implementationsubagent off");
+		await session.prompt("/implementationsubagent on");
+		const file = session.sessionFile;
+		if (!file) throw new Error("No saved session");
+		session.dispose();
+		const resumed = await start({ ...options, sessionManager: SessionManager.open(file) });
+		expect(resumed.session.getCallableToolNames()).not.toContain("implementationsubagent");
+		await resumed.session.reload();
+		expect(resumed.session.getCallableToolNames()).not.toContain("implementationsubagent");
+	});
+
+	const implementationArgs = {
+		implementationDoc: `${IMPLEMENTATION_DOC_ROOT}/nested/export.md`,
+		task: "Write the empty export fixture only",
+		acceptanceCriteria: ["The fixture contains the expected export header"],
+		focusedValidation: ["Read the export fixture and check its header"],
+	};
+
+	test("delegates one piece with real writes, live activity, a persistent ledger and nested scout usage", async () => {
+		const name = "implementationsubagent";
+		const directory = profile(name, "vetter");
+		writeFileSync(join(directory, "SYSTEM.md"), "Configured implementation profile");
+		const ledger = `${IMPLEMENTATION_DOC_ROOT}/ledgers/nested/export.ledger.md`;
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "ledgers", "nested"), { recursive: true });
+		writeFileSync(join(root, implementationArgs.implementationDoc), "Approved design lives only on disk");
+		writeFileSync(join(root, ledger), "An earlier piece finished\n");
+		const run = await start({ persist: true });
+		initTheme("dark");
+		setKeybindings(new KeybindingsManager());
+		const call = fauxToolCall(name, implementationArgs);
+		const card = new ToolExecutionComponent(
+			name,
+			call.id,
+			implementationArgs,
+			{},
+			run.session.getToolDefinition(name),
+			new TuiMainScreen(new VirtualTerminal()),
+			root,
+		);
+		const render = () => stripAnsi(card.render(140).join("\n"));
+		const progress: string[] = [];
+		let structured: unknown;
+		run.session.subscribe((event) => {
+			if (event.type === "tool_execution_update" && event.toolName === name) {
+				card.updateResult({ ...event.partialResult, isError: false }, true);
+				progress.push(render());
+			}
+			if (event.type === "tool_execution_end" && event.toolName === name)
+				structured = event.result.structuredContent;
+		});
+		let marker = "";
+		run.setResponses([
+			(ctx) => {
+				expect(getCurrentSystemPrompt(ctx.messages)).toContain("Advance only when handoffAccepted=true");
+				return fauxAssistantMessage([call], { stopReason: "toolUse" });
+			},
+			(ctx) => {
+				expect(tools(ctx)).toEqual(["read", "bash", "edit", "write", "grep", "find", "ls", "readsubagent"]);
+				const system = getCurrentSystemPrompt(ctx.messages);
+				expect(system).toContain("Configured implementation profile");
+				expect(system).toContain("Do not debug failures");
+				expect(system).toContain("Confidence protocol (mandatory");
+				const prompt = task(ctx);
+				expect(prompt).not.toMatch(/Approved design lives only on disk|Parent-only text/);
+				marker = /<!-- implementationsubagent-confidence:([\w-]+):initial:85% -->/.exec(prompt)?.[0] ?? "";
+				expect(marker).not.toBe("");
+				return fauxAssistantMessage(
+					[
+						fauxToolCall("read", { path: implementationArgs.implementationDoc }),
+						fauxToolCall("read", { path: ledger }),
+					],
+					{ stopReason: "toolUse" },
+				);
+			},
+			() =>
+				fauxAssistantMessage(
+					[fauxToolCall("write", { path: ledger, content: `An earlier piece finished\n${marker}` })],
+					{ stopReason: "toolUse" },
+				),
+			fauxAssistantMessage(
+				[fauxToolCall("readsubagent", { question: "What is the path of the design document?" })],
+				{ stopReason: "toolUse" },
+			),
+			(ctx) => {
+				expect(tools(ctx)).toEqual(["read", "grep", "find", "ls", "codemode"]);
+				return fauxAssistantMessage(implementationArgs.implementationDoc);
+			},
+			fauxAssistantMessage([fauxToolCall("write", { path: "export.csv", content: "id,name\n" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxToolCall("read", { path: "export.csv" })], { stopReason: "toolUse" }),
+			() =>
+				fauxAssistantMessage(
+					[
+						fauxToolCall("write", {
+							path: ledger,
+							content: `An earlier piece finished\n${marker}\n${marker.replace(":initial:85%", ":final:93%")}`,
+						}),
+					],
+					{ stopReason: "toolUse" },
+				),
+			fauxAssistantMessage(
+				"## Status\ncompleted\n\n## Confidence\n85%\n\n## Summary\nWrote and checked export.csv.",
+			),
+			fauxAssistantMessage("Ready for parent review"),
+		]);
+		await run.session.prompt("Parent-only text: Delegate the empty export fixture.");
+		const result = getToolResult(run, name);
+		expect(result.isError, contentText(result.content)).toBe(false);
+		expect(structured).toMatchObject({
+			handoffAccepted: true,
+			confidence: 85,
+			minimumObservedConfidence: 85,
+			documentUnchanged: true,
+			ledgerUpdated: true,
+			ledgerPath: ledger,
+		});
+		expect(result.details).toMatchObject({
+			model: "faux/vetter",
+			sessionFile: expect.any(String),
+			toolCalls: expect.arrayContaining([expect.objectContaining({ name: "write", isError: false })]),
+		});
+		expect(progress.some((frame) => frame.includes("running write") && frame.includes("faux/vetter"))).toBe(true);
+		card.updateResult(result, false);
+		card.setExpanded(true);
+		expect(render()).toContain("completed · faux/vetter");
+		expect(render()).toContain("handoffAccepted=true");
+		expect(render()).toContain("write (done)");
+		expect(readFileSync(join(root, "export.csv"), "utf8")).toBe("id,name\n");
+		expect(readFileSync(join(root, ledger), "utf8")).toContain("An earlier piece finished");
+		expect(run.session.sessionManager.getEntries().filter((e) => e.type === "usage")).toMatchObject(
+			expect.arrayContaining([
+				expect.objectContaining({ kind: "subagent", note: name, model: "vetter" }),
+				expect.objectContaining({ kind: "subagent", note: "readsubagent", model: "scout" }),
+			]),
+		);
+	});
+
+	test.each(["mismatched confidence", "changed design", "missing ledger", "low confidence", "malformed report"])(
+		"rejects an implementation handoff with %s",
+		async (failure) => {
+			const run = await start(
+				failure === "changed design"
+					? { excludeTools: ["readsubagent", "bash"] }
+					: { settingsManager: SettingsManager.inMemory({ useReadSubagent: false }) },
+			);
+			mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+			const path = join(root, implementationArgs.implementationDoc);
+			writeFileSync(path, "Approved design");
+			const ledger = join(root, IMPLEMENTATION_DOC_ROOT, "ledgers", "nested", "export.ledger.md");
+			const name = "implementationsubagent";
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall(name, implementationArgs)], { stopReason: "toolUse" }),
+				(ctx) => {
+					expect(tools(ctx)).not.toContain("readsubagent");
+					if (failure === "changed design") expect(tools(ctx)).not.toContain("bash");
+					const initial =
+						/<!-- implementationsubagent-confidence:[\w-]+:initial:85% -->/.exec(task(ctx))?.[0] ?? "";
+					expect(initial).not.toBe("");
+					if (failure === "changed design") writeFileSync(path, "Modified design");
+					const low = failure === "low confidence";
+					if (failure !== "missing ledger") {
+						mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "ledgers", "nested"), { recursive: true });
+						writeFileSync(
+							ledger,
+							`${initial}\n${initial.replace(":initial:85%", low ? ":final:70%" : ":final:85%")}`,
+						);
+					}
+					return fauxAssistantMessage(
+						failure === "malformed report"
+							? "Done"
+							: low
+								? "## Status\nblocked\n\n## Confidence\n70%\n\n## Low-confidence reason\nThe approved header is not specified.\n\n## Clarifications needed\nWhich header should the export use?"
+								: `## Status\ncompleted\n\n## Confidence\n${failure === "mismatched confidence" ? 90 : 85}%`,
+					);
+				},
+				fauxAssistantMessage("Parent handles the handoff"),
+			]);
+			await run.session.prompt("Try the bounded piece");
+			const result = getToolResult(run, name);
+			expect(result.details).toMatchObject({
+				status: "blocked",
+				executionStatus: "completed",
+				handoffAccepted: false,
+			});
+			expect(contentText(result.content)).toContain("handoffAccepted=false");
+			if (failure === "malformed report")
+				expect(result.details).toMatchObject({
+					parseErrorCode: "status-heading-missing",
+					parseErrorKind: "format",
+				});
+			if (failure === "low confidence")
+				expect(result.details).toMatchObject({
+					confidenceEvidenceValid: true,
+					confidenceGatePassed: false,
+					minimumObservedConfidence: 70,
+					pieceStatus: "blocked",
+				});
+		},
+	);
 
 	test.skipIf(spawnSync("rust-analyzer", ["--version"], { timeout: 5000 }).status !== 0)(
 		"opts a real scout into a warm Rust workspace without exposing the tool to the parent",
@@ -735,7 +981,14 @@ describe("built-in subagents", () => {
 				JSON.stringify({
 					verdict: missing ? "CONTINUE" : "DONE",
 					findings: [],
-					verificationGaps: missing ? ["Add an empty-input regression test."] : [],
+					verificationGaps: missing ? ["The empty-input regression is unverified."] : [],
+					...(missing && {
+						goal: {
+							progress: "unchanged",
+							evidence: "No focused CSV test was run.",
+							nextAction: { step: "Add an empty-input regression test.", repeatsEarlierAttempt: false },
+						},
+					}),
 				}),
 			);
 		};
@@ -779,36 +1032,332 @@ describe("built-in subagents", () => {
 		expect(run.session.getLastAssistantText()).toBe("Finished");
 	});
 
-	test("keeps working on mixed and repeated findings until all three reviews are clear", async () => {
+	const goalDone = () => fauxAssistantMessage(JSON.stringify({ verdict: "DONE", findings: [], verificationGaps: [] }));
+	const goalContinue = (
+		progress: "answer" | "toolEvidence" | "unchanged",
+		evidence: string,
+		step?: string,
+		repeatsEarlierAttempt = false,
+	) =>
+		fauxAssistantMessage(
+			JSON.stringify({
+				verdict: "CONTINUE",
+				findings: [],
+				verificationGaps: ["The requested check is still incomplete."],
+				goal: { progress, evidence, nextAction: step ? { step, repeatsEarlierAttempt } : undefined },
+			}),
+		);
+
+	test("continues through a repeated finding when the worker is making material progress", async () => {
 		const run = await start();
-		const report = (verdict: string, ...verificationGaps: string[]) =>
-			fauxAssistantMessage(JSON.stringify({ verdict, findings: [], verificationGaps }));
-		const mixed = [
-			report("BLOCKED", "Ask before opening the owner's window."),
-			report("Correct the assertion count."),
-			report("DONE", "Cite the verification result."),
-		];
-		const worker = (ctx: TranscriptContext) => {
-			const feedback = ctx.messages.at(-1);
-			expect(feedback?.role).toBe("user");
-			expect(JSON.stringify(feedback)).toContain("Ask before opening");
-			expect(JSON.stringify(feedback)).toContain("Correct the assertion count");
-			expect(JSON.stringify(feedback)).toContain("Cite the verification result");
-			return fauxAssistantMessage("Checking the deliverable.");
+		const action = "Write the missing empty-input fixture and verify its CSV header.";
+		const nextStep = "Run the CSV parser on the fixture and check that it returns no rows.";
+		const review = (context: TranscriptContext) => {
+			const request = task(context);
+			if (request.includes('"recentAttempts":[]')) return goalContinue("unchanged", "No fixture yet.", action);
+			expect(request).toContain(`"nextAction":"${action}"`);
+			expect(request).toContain('"newWorkerToolResults":["write"]');
+			expect(request).toContain("Header type now specified in the fixture.");
+			return goalContinue("toolEvidence", "A focused fixture now narrows the missing check.", nextStep);
 		};
 		run.setResponses([
-			fauxAssistantMessage("Checking the deliverable."),
-			...mixed,
-			worker,
-			...mixed,
-			worker,
-			report("DONE"),
-			report("DONE"),
-			report("DONE"),
+			fauxAssistantMessage("The normal case works."),
+			review,
+			goalDone(),
+			goalDone(),
+			(ctx) => {
+				expect(JSON.stringify(ctx.messages.at(-1))).toContain(action);
+				return fauxAssistantMessage([fauxToolCall("write", { path: "export.csv", content: "id\n" })], {
+					stopReason: "toolUse",
+				});
+			},
+			fauxAssistantMessage("Header type now specified in the fixture."),
+			review,
+			review,
+			goalDone(),
+			(ctx) => {
+				const feedback = JSON.stringify(ctx.messages.at(-1));
+				expect(feedback).toContain(nextStep);
+				expect(feedback).not.toContain("No material progress");
+				return fauxAssistantMessage("The required CSV fixtures are now ready.");
+			},
+			goalDone(),
+			goalDone(),
+			goalDone(),
 		]);
 		await run.session.prompt("/goal Check the results");
 		expect(run.session.messages.filter((m) => m.role === "custom" && m.customType === "goal-review")).toHaveLength(2);
 		expect(run.getPendingResponseCount()).toBe(0);
+	});
+
+	test("makes successive substantive revisions to a text deliverable without tools", async () => {
+		const run = await start();
+		const followUp = (answer: string) => (ctx: TranscriptContext) => {
+			expect(JSON.stringify(ctx.messages.at(-1))).not.toContain("No material progress");
+			return fauxAssistantMessage(answer);
+		};
+		const review = (evidence: string, action: string) =>
+			Array.from({ length: 3 }, () => goalContinue("answer", evidence, action));
+		run.setResponses([
+			fauxAssistantMessage("Design: cache up to 100 rows."),
+			...review("The proposal specifies a capacity.", "Add an eviction algorithm and a worked example."),
+			followUp("Use LRU: inserting row 101 evicts the least recently accessed row."),
+			...review("The answer now specifies and illustrates eviction.", "Specify what to return for a cache miss."),
+			followUp("On a miss, load the row from disk and insert it using LRU."),
+			...review("The design now covers cache misses.", "Explain how concurrent misses for the same key are merged."),
+			followUp("Keep a shared in-flight promise per key until the disk read settles."),
+			goalDone(),
+			goalDone(),
+			goalDone(),
+		]);
+		await run.session.prompt("/goal Write a complete cache design in this reply");
+		expect(run.getPendingResponseCount()).toBe(0);
+		expect(run.session.getLastAssistantText()).toContain("shared in-flight promise");
+	});
+
+	test.each(["status only", "repeated check", "noisy check"] as const)(
+		"stops the goal when a worker rephrases the same impasse with %s",
+		async (behavior) => {
+			const run = await start();
+			writeFileSync(join(root, "offscreen.txt"), "Vulkan smoke passed offscreen only.");
+			const worker = (attempt: number) => {
+				const status = fauxAssistantMessage(
+					[
+						"The build works offscreen. Native verification still needs desktop access.",
+						"No new run was made. A real-window check requires a permitted session.",
+						"Physical controls are unobserved. Please arrange a desktop session.",
+					][attempt],
+				);
+				if (behavior === "status only") return [status];
+				const call =
+					behavior === "repeated check"
+						? fauxToolCall("read", { path: "offscreen.txt" })
+						: fauxToolCall("bash", { command: `echo 'Vulkan passed offscreen only; ${attempt + 10}ms'` });
+				return [fauxAssistantMessage([call], { stopReason: "toolUse" }), status];
+			};
+			const review = (attempt: number) => (ctx: TranscriptContext) => {
+				const request = task(ctx);
+				if (attempt > 0) {
+					expect(request).toContain('"recentAttempts":[{');
+					expect(request).toContain("The build works offscreen.");
+					const novel = behavior === "noisy check" ? '["bash"]' : "[]";
+					expect(request).toContain(`"newWorkerToolResults":${novel}`);
+				}
+				const noisyLens = request.startsWith("Assigned lens: Research");
+				// One lens misreads timing noise as evidence; for identical results even a majority cannot reset the guard.
+				const progress = behavior !== "noisy check" || noisyLens ? "toolEvidence" : "unchanged";
+				return goalContinue(
+					progress,
+					`Attempt ${attempt}: the same required live check is unobserved.`,
+					attempt === 0
+						? "Inspect the native launcher for a built-in smoke mode."
+						: noisyLens
+							? "Look through the desktop launcher for a smoke-test switch."
+							: "Run the input-mapping test in isolation to narrow the unverified behavior.",
+					attempt > 0 && noisyLens,
+				);
+			};
+			const [lastAction, ...lastStatus] = worker(2);
+			run.setResponses([
+				...worker(0),
+				review(0),
+				review(0),
+				review(0),
+				...worker(1),
+				review(1),
+				review(1),
+				review(1),
+				(ctx) => {
+					const feedback = JSON.stringify(ctx.messages.at(-1));
+					expect(feedback).toContain("No material progress in the last attempt. Change tactics");
+					expect(feedback).toContain("Next action: Run the input-mapping test in isolation");
+					expect(feedback).not.toContain("Look through the desktop launcher");
+					return lastAction;
+				},
+				...lastStatus,
+				review(2),
+				review(2),
+				review(2),
+				fauxAssistantMessage("Must not be called"),
+			]);
+			await run.session.prompt("/goal Verify Night Woods in a real window");
+			expect(run.session.messages.at(-1)).toMatchObject({
+				role: "custom",
+				content: expect.stringContaining(
+					"Goal stalled, not verified: No material progress across 2 automatic attempts",
+				),
+			});
+			expect(run.session.isIdle).toBe(true);
+			expect(run.getPendingResponseCount()).toBe(1);
+		},
+	);
+
+	test("does not redispatch a worker when reviewers cannot name an authorized next action", async () => {
+		const run = await start();
+		run.setResponses([
+			fauxAssistantMessage("The original machine is unavailable."),
+			goalContinue("unchanged", "The required machine is unavailable and no substitute is in scope."),
+			goalContinue("unchanged", "No authorized action can verify the machine-specific behavior now."),
+			goalDone(),
+			fauxAssistantMessage("Must not be called"),
+		]);
+		await run.session.prompt("/goal Verify the behavior on the original machine");
+		expect(run.session.messages.at(-1)).toMatchObject({
+			role: "custom",
+			content: expect.stringContaining("no useful authorized action"),
+		});
+		expect(run.getPendingResponseCount()).toBe(1);
+	});
+
+	test("does not send replaced answers or cached reviews of removed evidence to later reviewers", async () => {
+		let firstResponseId: string | undefined;
+		const run = await start({
+			extensions: [
+				(pi) => {
+					pi.on("agent_before_settle", (event) => {
+						const last = event.context.contextEntries.at(-1);
+						if (!last || !last.messages.some((m) => m.role === "assistant")) return;
+						if (!firstResponseId) {
+							firstResponseId = last.sourceEntry.id;
+							return {
+								entries: [
+									{
+										type: "context_edit",
+										targetId: firstResponseId,
+										replacement: { content: "Visible fixture path." },
+									},
+								],
+							};
+						}
+						return { entries: [{ type: "context_edit", targetId: firstResponseId, replacement: null }] };
+					});
+				},
+			],
+		});
+		const firstReview = (ctx: TranscriptContext) => {
+			expect(task(ctx)).toContain('"latestWorkerResponse":"Visible fixture path."');
+			expect(task(ctx)).not.toContain("Private path");
+			return goalContinue(
+				"unchanged",
+				"Visible fixture path. The header is unknown.",
+				"Check the empty CSV header.",
+			);
+		};
+		const lastReview = (ctx: TranscriptContext) => {
+			expect(task(ctx)).toContain('"recentAttempts":[]');
+			expect(task(ctx)).not.toMatch(/Private path|Visible fixture path/);
+			return goalContinue("unchanged", "No additional evidence.", "Check the empty CSV header.");
+		};
+		run.setResponses([
+			fauxAssistantMessage("Private path"),
+			firstReview,
+			firstReview,
+			firstReview,
+			fauxAssistantMessage("Header still not verified."),
+			lastReview,
+			lastReview,
+			lastReview,
+			fauxAssistantMessage("Must not repeat the same action"),
+		]);
+		await run.session.prompt("/goal Verify the CSV fixture");
+		expect(run.getPendingResponseCount()).toBe(1);
+		expect(run.session.messages.at(-1)).toMatchObject({
+			role: "custom",
+			content: expect.stringContaining("no useful authorized action"),
+		});
+	});
+
+	test.each(["replace", "remove"] as const)("honors a context edit to %s the initiating goal prompt", async (edit) => {
+		const run = await start({
+			extensions: [
+				(pi) => {
+					pi.on("agent_before_settle", (event) => {
+						const goalEntry = event.context.contextEntries.find((entry) =>
+							entry.messages.some((m) => m.role === "user"),
+						);
+						if (!goalEntry) throw new Error("Missing goal entry");
+						return {
+							entries: [
+								{
+									type: "context_edit",
+									targetId: goalEntry.sourceEntry.id,
+									replacement: edit === "replace" ? { content: "Verify the public fixture." } : null,
+								},
+							],
+						};
+					});
+				},
+			],
+		});
+		const review = (ctx: TranscriptContext) => {
+			expect(task(ctx)).toContain('"goal":"Verify the public fixture."');
+			expect(task(ctx)).not.toContain("Private goal text");
+			return goalDone();
+		};
+		run.setResponses([fauxAssistantMessage("Fixture ready."), review, review, review]);
+		await run.session.prompt("/goal Private goal text");
+		expect(run.getPendingResponseCount()).toBe(edit === "replace" ? 0 : 3);
+		if (edit === "remove") {
+			expect(run.session.messages.at(-1)).toMatchObject({
+				role: "custom",
+				content: expect.stringContaining("the goal instruction is no longer available"),
+			});
+		}
+	});
+
+	test("a queued status check supersedes an in-flight review without resetting the stall guard", async () => {
+		const run = await start();
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let pendingReviews = 0;
+		const supersededReview = async () => {
+			if (++pendingReviews === 3) started.resolve();
+			await release.promise;
+			return goalContinue("unchanged", "No progress.", "Stale action that the worker must not receive.");
+		};
+		const firstReview = goalContinue(
+			"unchanged",
+			"Offscreen evidence only.",
+			"Inspect the launch options for a smoke mode.",
+		);
+		const alternateReview = goalContinue(
+			"unchanged",
+			"No smoke mode is available.",
+			"Run the input-mapping test in isolation.",
+		);
+		run.setResponses([
+			fauxAssistantMessage("The build works offscreen."),
+			firstReview,
+			firstReview,
+			firstReview,
+			fauxAssistantMessage("The launcher offers no smoke mode."),
+			supersededReview,
+			supersededReview,
+			supersededReview,
+			(ctx) => {
+				expect(JSON.stringify(ctx.messages.at(-1))).toContain("How's it going?");
+				expect(JSON.stringify(ctx.messages)).not.toContain("Stale action");
+				return fauxAssistantMessage("No new verification has happened.");
+			},
+			alternateReview,
+			alternateReview,
+			alternateReview,
+			fauxAssistantMessage("Isolated tests did not establish native behavior."),
+			alternateReview,
+			alternateReview,
+			alternateReview,
+			fauxAssistantMessage("Must not be called"),
+		]);
+		const turn = run.session.prompt("/goal Verify native controls");
+		await started.promise;
+		await run.session.prompt("How's it going?", { streamingBehavior: "steer" });
+		release.resolve();
+		await turn;
+		expect(run.session.messages.at(-1)).toMatchObject({
+			role: "custom",
+			content: expect.stringContaining("No material progress across 2 automatic attempts"),
+		});
+		expect(run.getPendingResponseCount()).toBe(1);
 	});
 
 	test("retains cited shell and visual receipts after compaction and a text-only finish", async () => {

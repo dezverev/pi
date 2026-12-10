@@ -23,6 +23,8 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/goal <prompt>` or `/goal @path/to/design.md` | Start [goal mode](subagents.md#goal-mode); `/goal off` stops automatic review and continuation |
 | `/readsubagent [on\|off\|toggle\|status]` | Control the non-debug scout |
 | `/vettingagents [on\|off\|toggle\|status]` | Control the three-lens reviewer |
+| `/implementationsubagent [on\|off\|toggle\|status\|config]` | Control the implementation worker or show its profile configuration |
+| `/implementation-mode [on\|off\|toggle\|status]` | Toggle the implementation worker on the current session branch |
 | `/visual-critic [on\|off\|toggle\|status]` | Control the independent visual reviewer |
 | `/<subagent> thinking [level\|default]` | Pick, set, or reset that role’s default thinking level |
 

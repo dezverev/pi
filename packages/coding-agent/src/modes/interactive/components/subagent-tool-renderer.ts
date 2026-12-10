@@ -9,7 +9,7 @@ import { createUsageTotals } from "../../../core/usage-totals.ts";
 import { getMarkdownTheme, type Theme } from "../theme/theme.ts";
 
 type ChildDisplayDetails = Partial<ChildActivity & Pick<ChildResult, "durationMs" | "stopReason">> & {
-	status?: ChildResult["status"] | "running";
+	status?: ChildResult["status"] | "running" | "blocked";
 	reviewStatus?: "incomplete" | "invalid_report";
 };
 

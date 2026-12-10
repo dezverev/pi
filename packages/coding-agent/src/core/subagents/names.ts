@@ -1,8 +1,8 @@
-export const SUBAGENT_NAMES = ["readsubagent", "vettingagents", "visual-critic"] as const;
+export const SUBAGENT_NAMES = ["readsubagent", "vettingagents", "implementationsubagent", "visual-critic"] as const;
 export type SubagentName = (typeof SUBAGENT_NAMES)[number];
 
 export function subagentArgumentHint(name: SubagentName): string {
-	return `[on|off|toggle|status|model [<provider/model>|default]|thinking [<level>|default]${name === "readsubagent" ? "|rust [on|off|status]" : ""}]`;
+	return `[on|off|toggle|status|model [<provider/model>|default]|thinking [<level>|default]${name === "readsubagent" ? "|rust [on|off|status]" : name === "implementationsubagent" ? "|config" : ""}]`;
 }
 
 export function subagentName(name: string): SubagentName | undefined {
@@ -11,6 +11,9 @@ export function subagentName(name: string): SubagentName | undefined {
 
 export function parseSubagentCommand(text: string): { name: SubagentName; action: string } | undefined {
 	const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/u.exec(text);
-	const name = match && subagentName(match[1]);
-	return name ? { name, action: match[2]?.trim() || "status" } : undefined;
+	if (!match) return undefined;
+	const action = match[2]?.trim() || "status";
+	if (match[1] === "implementation-mode") return { name: "implementationsubagent", action: action.toLowerCase() };
+	const name = subagentName(match[1]);
+	return name ? { name, action } : undefined;
 }

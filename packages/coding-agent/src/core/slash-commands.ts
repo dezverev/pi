@@ -30,6 +30,7 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 		description: `Toggle ${name} or set its model or thinking level`,
 		argumentHint: subagentArgumentHint(name),
 	})),
+	{ name: "implementation-mode", description: "Toggle implementation mode", argumentHint: "[on|off|toggle|status]" },
 	{ name: "tree", description: "Navigate session tree (switch branches)" },
 	{ name: "thinking", description: "Set thinking level", argumentHint: "<level>" },
 	{ name: "scoped-models", description: "Enable/disable models for Ctrl+P cycling" },

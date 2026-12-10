@@ -145,7 +145,7 @@ import type { SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
 import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goal.ts";
 import { parseSubagentCommand, subagentArgumentHint, subagentName } from "./subagents/names.ts";
-import { configureSubagentModel, configureSubagentThinking } from "./subagents/profile.ts";
+import { configureSubagentModel, configureSubagentThinking, describeSubagentProfile } from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
@@ -174,6 +174,7 @@ import {
  * the runtime would take them as an explicit API key instead of the stored OAuth login (#11520).
  */
 const runtimeStreamFunctions = new WeakMap<StreamFn, ModelRuntime>();
+const IMPLEMENTATION_MODE_ENTRY = "implementationsubagent-mode-state";
 
 /** Mark `streamFn` as resolving auth through `modelRuntime` on its own. */
 export function markRuntimeStreamFunction(streamFn: StreamFn, modelRuntime: ModelRuntime): void {
@@ -500,6 +501,7 @@ export class AgentSession {
 	private _pendingToolNames = new Set<string>();
 	private _usesDefaultTools: boolean;
 	private _defaultToolModifiers: string[];
+	private readonly _excludedToolNames?: readonly string[];
 	/** Matches the `--tools` entries: tool names or patterns. */
 	private _allowedTools?: (name: string) => boolean;
 	/**
@@ -562,6 +564,7 @@ export class AgentSession {
 			this._allowlistFiltersMcp =
 				config.allowedToolNames.length === 0 || config.allowedToolNames.some((entry) => entry.startsWith("mcp__"));
 		}
+		this._excludedToolNames = config.excludedToolNames;
 		this._excludedTools = config.excludedToolNames ? createToolNameMatcher(config.excludedToolNames) : undefined;
 		this._baseToolsOverride = config.baseToolsOverride;
 		this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
@@ -581,6 +584,11 @@ export class AgentSession {
 			includeAllExtensionTools: true,
 		});
 		if (this._usesDefaultTools) this._restoreToolsFromTranscript(this._defaultToolModifiers);
+		else {
+			const active = this.getActiveToolNames();
+			const restored = this._applySavedImplementationMode(active);
+			if (restored !== active) this._setActiveTools(restored);
+		}
 	}
 
 	get modelRuntime(): ModelRuntime {
@@ -1640,6 +1648,32 @@ export class AgentSession {
 		const tools = this._applyToolLoadout(toolNames);
 		for (const tool of tools) this._pendingToolNames.delete(tool.name);
 		this._rebuildSystemPrompt(tools.map((tool) => tool.name));
+		this._updateImplementationStatus();
+	}
+
+	private _updateImplementationStatus(): void {
+		this._extensionUIContext?.setStatus(
+			"implementationsubagent-mode",
+			this.getActiveToolNames().includes("implementationsubagent") ? "implementation subagent: on" : undefined,
+		);
+	}
+
+	private _applySavedImplementationMode(names: string[], fallback?: boolean): string[] {
+		const entry = this.sessionManager
+			.getBranch()
+			.findLast((item) => item.type === "custom" && item.customType === IMPLEMENTATION_MODE_ENTRY);
+		const saved = entry?.type === "custom" ? (entry.data as { enabled?: unknown } | undefined)?.enabled : undefined;
+		const enabled = typeof saved === "boolean" ? saved : fallback;
+		const name = "implementationsubagent";
+		if (saved === false) this._disabledSubagents.add(name);
+		else this._disabledSubagents.delete(name);
+		if (enabled === undefined || enabled === names.includes(name)) return names;
+		if (!enabled) return names.filter((tool) => tool !== name);
+		// A saved mode is not a new opt-in over a CLI request to start without the tool.
+		const canRestore = this._usesDefaultTools
+			? applyToolModifiers([name], this._defaultToolModifiers).includes(name)
+			: this._initialActiveToolNames?.includes(name);
+		return canRestore ? [...names, name] : names;
 	}
 
 	/**
@@ -1932,8 +1966,22 @@ export class AgentSession {
 		const systemMessages = this.sessionManager
 			.getBranch()
 			.flatMap((entry) => (entry.type === "message" && entry.message.role === "system" ? [entry.message] : []));
-		// No recorded loadout: keep the current tools.
-		if (systemMessages.length === 0) return;
+		// No recorded loadout: keep the current tools, using branch-local mode state for the implementation worker.
+		if (systemMessages.length === 0) {
+			const name = "implementationsubagent";
+			const implementationDefault =
+				this._initialActiveToolNames &&
+				(this._usesDefaultTools
+					? applyToolModifiers(
+							this.settingsManager.getDefaultTools() ?? DEFAULT_TOOL_NAMES,
+							this._defaultToolModifiers,
+						).includes(name)
+					: (this._allowedTools?.(name) ?? this._initialActiveToolNames.includes(name)));
+			const active = this.getActiveToolNames();
+			const restored = this._applySavedImplementationMode(active, implementationDefault);
+			if (restored !== active) this._setActiveTools(restored);
+			return;
+		}
 		// Tools the branch ever added or removed. Removed tools stay inactive.
 		const mentioned = new Set(
 			systemMessages
@@ -1955,7 +2003,7 @@ export class AgentSession {
 		// activated when they register. Excluded tools never register, so they are not kept pending.
 		this._pendingToolNames = new Set(names.filter((name) => this._isAllowedTool(name)));
 		// Ignores names that are not registered.
-		this._setActiveTools(names);
+		this._setActiveTools(this._applySavedImplementationMode(names));
 	}
 
 	// =========================================================================
@@ -2124,10 +2172,9 @@ export class AgentSession {
 		this._extensionUIContext?.notify("Checking the goal with three vetting agents…", "info");
 		const controller = new AbortController();
 		this._goalReviewController = controller;
-		let followUp: string | undefined;
-		let failure: Error | undefined;
+		let decision: Awaited<ReturnType<typeof reviewGoal>> | Error;
 		try {
-			followUp = await reviewGoal(goal, this.sessionManager, priorLeaf, {
+			decision = await reviewGoal(goal, this.sessionManager, priorLeaf, {
 				assistantMessage: response,
 				tools: this._getCallableTools(),
 				context: { messages: this.messages, tools: this.agent.state.tools },
@@ -2136,7 +2183,7 @@ export class AgentSession {
 				signal: AbortSignal.any([goal.signal, controller.signal]),
 			});
 		} catch (error) {
-			failure = error instanceof Error ? error : new Error(String(error));
+			decision = error instanceof Error ? error : new Error(String(error));
 		} finally {
 			this._goalReviewController = undefined;
 		}
@@ -2144,29 +2191,21 @@ export class AgentSession {
 		while (this._goalInputs.size > 0) await Promise.allSettled(this._goalInputs);
 		if (this.agent.hasQueuedMessages()) return true;
 		if (goal.signal.aborted || controller.signal.aborted) return false;
-		if (failure) {
-			this._appendCustomMessage({
-				role: "custom",
-				customType: "goal-review",
-				content: failure.message,
-				display: true,
-				details: undefined,
-				timestamp: Date.now(),
-			});
-			throw failure;
-		}
-		if (!followUp) {
+		if (!(decision instanceof Error) && decision.status === "done") {
 			this._extensionUIContext?.notify("Goal complete: all three vetting agents approved.", "info");
 			return false;
 		}
 		this._appendCustomMessage({
 			role: "custom",
 			customType: "goal-review",
-			content: followUp,
+			content: decision.message,
 			display: true,
 			details: undefined,
 			timestamp: Date.now(),
 		});
+		if (decision instanceof Error) throw decision;
+		if (decision.status === "stalled") return false;
+		goal.checkpoint = { ...decision.checkpoint, leaf: this.sessionManager.getLeafId() };
 		return true;
 	}
 
@@ -2273,7 +2312,7 @@ export class AgentSession {
 			this._goalController = controller;
 			try {
 				await this._submitPrompt(
-					`Work toward the following goal. Report what you completed and how you verified it. Independent goal review runs automatically when you stop.\n\n${brief}`,
+					`Work toward the following goal. Finish when the requested result is verified and ready to hand to the user, not after the user has accepted it. Report what you completed and the evidence. If review asks for more work, take a concrete action that advances a requirement; change tactics if the last attempt did not help. Do not recheck unchanged evidence or repeat a status report as a substitute for progress. Independent goal review runs automatically when you stop.\n\n${brief}`,
 					options,
 					controller.signal,
 				);
@@ -2315,8 +2354,7 @@ export class AgentSession {
 			options?.preflightResult?.("handled");
 			return;
 		}
-		const goal =
-			goalSignal && trigger.messageType === "user" ? { brief: trigger.prompt, signal: goalSignal } : undefined;
+		const goal = goalSignal && trigger.messageType === "user" ? { signal: goalSignal } : undefined;
 		await this._startRun(trigger, () => options?.preflightResult?.("started"), goal);
 	}
 
@@ -2403,7 +2441,7 @@ export class AgentSession {
 			notify(`${name} is disabled in /settings. Enable it there and run /reload.`, "warning");
 			return true;
 		}
-		if (!this._baseToolDefinitions.has(name)) return false;
+		if (!this._baseToolDefinitions.has(name) && name !== "implementationsubagent") return false;
 		if (!this._toolRegistry.has(name)) {
 			notify(`${name} is unavailable in this session's tool selection.`, "warning");
 			return true;
@@ -2411,6 +2449,15 @@ export class AgentSession {
 		if (name === "readsubagent" && /^rust(?:\s|$)/u.test(action)) {
 			try {
 				notify(await this.rustSymbols.command(action.slice(4).trim() || "status"));
+			} catch (error) {
+				if (!this._extensionRunner.hasUI()) throw error;
+				notify(error instanceof Error ? error.message : String(error), "warning");
+			}
+			return true;
+		}
+		if (name === "implementationsubagent" && action === "config") {
+			try {
+				notify(describeSubagentProfile({ name, cwd: this._cwd, parentAgentDir: this._subagentAgentDir }));
 			} catch (error) {
 				if (!this._extensionRunner.hasUI()) throw error;
 				notify(error instanceof Error ? error.message : String(error), "warning");
@@ -2452,6 +2499,11 @@ export class AgentSession {
 				const enable = action === "on" || (action === "toggle" && !enabled);
 				if (enable) this._disabledSubagents.delete(name);
 				else this._disabledSubagents.add(name);
+				if (name === "implementationsubagent") {
+					const id = this.sessionManager.appendCustomEntry(IMPLEMENTATION_MODE_ENTRY, { enabled: enable });
+					const entry = this.sessionManager.getEntry(id);
+					if (entry) this._emit({ type: "entry_appended", entry });
+				}
 				this.setActiveToolsByName(enable ? [...active, name] : active.filter((tool) => tool !== name));
 				break;
 			}
@@ -3643,6 +3695,7 @@ export class AgentSession {
 		}
 
 		this._applyExtensionBindings(this._extensionRunner);
+		this._updateImplementationStatus();
 		await this._extensionRunner.emit(this._sessionStartEvent);
 		this._extensionRunner.reportUnhandledMcpServers();
 		await this.extendResourcesFromExtensions(this._sessionStartEvent.reason === "reload" ? "reload" : "startup");
@@ -4000,11 +4053,13 @@ export class AgentSession {
 		this._unloadedSubagents.clear();
 		if (!this.settingsManager.getUseReadSubagent()) this._unloadedSubagents.add("readsubagent");
 		if (!this.settingsManager.getUseVettingAgents()) this._unloadedSubagents.add("vettingagents");
+		if (!this.settingsManager.getUseImplementationSubagent()) this._unloadedSubagents.add("implementationsubagent");
 		for (const name of this._unloadedSubagents) this._pendingToolNames.delete(name);
 		if (!this._baseToolsOverride) {
 			for (const tool of createSubagentTools(() => ({
 				agentDir: this._subagentAgentDir,
 				allowReadSubagent: !this._unloadedSubagents.has("readsubagent"),
+				excludedTools: this._excludedToolNames,
 				rustSymbols: this.rustSymbols,
 				cwd: this._cwd,
 				model: this.model,
@@ -4075,7 +4130,7 @@ export class AgentSession {
 		// Tools the new extensions register later, such as MCP tools, are pending until then.
 		for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
 		this._buildRuntime({
-			activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
+			activeToolNames: this._applySavedImplementationMode([...this.getActiveToolNames(), ...addedDefaultTools]),
 			flagValues: previousFlagValues,
 			includeAllExtensionTools: true,
 		});
@@ -4087,6 +4142,7 @@ export class AgentSession {
 			this._extensionErrorListener;
 		if (hasBindings) {
 			await options?.beforeSessionStart?.();
+			this._updateImplementationStatus();
 			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
 			this._extensionRunner.reportUnhandledMcpServers();
 			await this.extendResourcesFromExtensions("reload");

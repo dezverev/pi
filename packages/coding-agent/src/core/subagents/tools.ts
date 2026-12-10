@@ -9,6 +9,7 @@ import {
 import { defineTool } from "../extensions/types.ts";
 import type { ToolDef } from "../tools/index.ts";
 import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
+import { createImplementationTool } from "./implementation.ts";
 import { formatVettingReport, limitReport } from "./report.ts";
 import { collectLens, lensInstructions, renderLens, vettingOutput } from "./vetting-result.ts";
 import { prepareVisualReview, visualCriticPrompt, visualReviewSchema } from "./visual-critic.ts";
@@ -169,6 +170,7 @@ export function createSubagentTools(environment: () => ChildEnvironment): ToolDe
 			renderResult: (result, options, theme, context) =>
 				renderSubagentResult("vettingagents", result, options, theme, context),
 		}),
+		createImplementationTool(environment),
 		defineTool({
 			name: "visual-critic",
 			label: "Visual Critic",

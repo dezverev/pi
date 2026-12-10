@@ -1382,6 +1382,16 @@ export class SettingsManager {
 		this.save();
 	}
 
+	getUseImplementationSubagent(): boolean {
+		return this.globalSettings.useImplementationSubagent ?? SETTINGS_DEFAULTS.useImplementationSubagent;
+	}
+
+	setUseImplementationSubagent(enabled: boolean): void {
+		this.globalSettings.useImplementationSubagent = enabled;
+		this.markModified("useImplementationSubagent");
+		this.save();
+	}
+
 	/** The resolved `defaultTools` selection, or undefined when no settings layer sets it. */
 	getDefaultTools(defaults: readonly string[] = DEFAULT_TOOL_NAMES): string[] | undefined {
 		const tools = this.settings.defaultTools;

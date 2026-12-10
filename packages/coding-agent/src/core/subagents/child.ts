@@ -16,6 +16,7 @@ import type { RustSymbols } from "./rust-symbols.ts";
 
 export interface ChildEnvironment {
 	allowReadSubagent: boolean;
+	excludedTools?: readonly string[];
 	rustSymbols: RustSymbols;
 	agentDir: string;
 	cwd: string;
@@ -46,6 +47,7 @@ interface ChildTask {
 const ROLE_TOOLS: Record<SubagentName, readonly string[]> = {
 	readsubagent: ["read", "grep", "find", "ls", "codemode"],
 	vettingagents: ["read", "bash", "grep", "find", "ls", "readsubagent"],
+	implementationsubagent: ["read", "bash", "edit", "write", "grep", "find", "ls", "readsubagent"],
 	"visual-critic": [],
 };
 
@@ -55,7 +57,8 @@ export async function runChildAgent(
 	parentSignal?: AbortSignal,
 	onProgress?: (activity: ChildActivity) => void,
 ): Promise<ChildResult> {
-	const timeout = AbortSignal.timeout((task.name === "visual-critic" ? 5 : 30) * 60_000);
+	const timeoutMinutes = task.name === "visual-critic" ? 5 : task.name === "implementationsubagent" ? 45 : 30;
+	const timeout = AbortSignal.timeout(timeoutMinutes * 60_000);
 	const signal = parentSignal ? AbortSignal.any([timeout, parentSignal]) : timeout;
 	const activity = createChildActivity();
 	const startedAt = performance.now();
@@ -86,14 +89,16 @@ export async function runChildAgent(
 		const rustTool = task.name === "readsubagent" ? environment.rustSymbols.toolFor(cwd) : undefined;
 		const defaults = rustTool ? [...ROLE_TOOLS[task.name], rustTool.name] : ROLE_TOOLS[task.name];
 		const tools = settingsManager.getDefaultTools(defaults) ?? [...defaults];
-		const excludeTools: string[] = SUBAGENT_NAMES.filter(
-			(name) => !(task.name === "vettingagents" && name === "readsubagent" && environment.allowReadSubagent),
-		);
-		// Ordinary Pi allowlists implicitly retain deferred MCP tools. Enabling batching by default must not expose them.
-		// An explicit mcp__ selection already makes the SDK allowlist strict; keep an existing tool_search loadout intact.
+		const canScout =
+			(task.name === "vettingagents" || task.name === "implementationsubagent") && environment.allowReadSubagent;
+		const excludeTools: string[] = SUBAGENT_NAMES.filter((name) => !(name === "readsubagent" && canScout));
+		if (task.name === "implementationsubagent") {
+			excludeTools.push("debuggersubagent", "promptenrichsubagent", ...(environment.excludedTools ?? []));
+		}
+		// Ordinary Pi allowlists implicitly retain deferred MCP tools. Default scout batching and implementation
+		// profiles must not expose them without explicit selection. Keep explicit tool_search loadouts intact.
 		if (
-			services.scoutBatching &&
-			tools.includes("codemode") &&
+			((services.scoutBatching && tools.includes("codemode")) || task.name === "implementationsubagent") &&
 			!tools.includes("tool_search") &&
 			!tools.some((name) => name.startsWith("mcp__"))
 		) {

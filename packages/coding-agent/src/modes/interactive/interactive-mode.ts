@@ -3219,6 +3219,11 @@ export class InteractiveMode {
 		this.ui.onDebug = () => this.handleDebugCommand();
 		this.defaultEditor.onAction("app.model.select", () => this.showModelSelector());
 		this.defaultEditor.onAction("app.tools.expand", () => this.toggleToolOutputExpansion());
+		this.defaultEditor.onAction("app.implementation.toggle", () => {
+			void this.session.prompt("/implementation-mode toggle").catch((error) => {
+				this.showError(error instanceof Error ? error.message : String(error));
+			});
+		});
 		this.defaultEditor.onAction("app.thinking.toggle", () => this.toggleThinkingBlockVisibility());
 		this.defaultEditor.onAction("app.editor.external", () => void this.handleOpenExternalEditor());
 		this.defaultEditor.onAction(
@@ -5113,6 +5118,7 @@ export class InteractiveMode {
 					enableSkillCommands: this.settingsManager.getEnableSkillCommands(),
 					useReadSubagent: this.settingsManager.getUseReadSubagent(),
 					useVettingAgents: this.settingsManager.getUseVettingAgents(),
+					useImplementationSubagent: this.settingsManager.getUseImplementationSubagent(),
 					steeringMode: this.session.steeringMode,
 					followUpMode: this.session.followUpMode,
 					transport: this.settingsManager.getTransport(),
@@ -5180,6 +5186,8 @@ export class InteractiveMode {
 					},
 					onUseReadSubagentChange: (enabled) => this.settingsManager.setUseReadSubagent(enabled),
 					onUseVettingAgentsChange: (enabled) => this.settingsManager.setUseVettingAgents(enabled),
+					onUseImplementationSubagentChange: (enabled) =>
+						this.settingsManager.setUseImplementationSubagent(enabled),
 					onSteeringModeChange: (mode) => {
 						this.session.setSteeringMode(mode);
 					},
@@ -7035,6 +7043,7 @@ export class InteractiveMode {
 		const cycleModelForward = this.getAppKeyDisplay("app.model.cycleForward");
 		const selectModel = this.getAppKeyDisplay("app.model.select");
 		const expandTools = this.getAppKeyDisplay("app.tools.expand");
+		const toggleImplementation = this.getAppKeyDisplay("app.implementation.toggle");
 		const toggleThinking = this.getAppKeyDisplay("app.thinking.toggle");
 		const externalEditor = this.getAppKeyDisplay("app.editor.external");
 		const cycleModelBackward = this.getAppKeyDisplay("app.model.cycleBackward");
@@ -7080,6 +7089,7 @@ export class InteractiveMode {
 | \`${cycleModelForward}\` / \`${cycleModelBackward}\` | Cycle models |
 | \`${selectModel}\` | Open model selector |
 | \`${expandTools}\` | Toggle tool output expansion |
+| \`${toggleImplementation}\` | Toggle implementation mode |
 | \`${toggleThinking}\` | Toggle thinking block visibility |
 | \`${externalEditor}\` | Edit message in external editor |
 | \`${copyMessage}\` | Copy selection or last assistant message |

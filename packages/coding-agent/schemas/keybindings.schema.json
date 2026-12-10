@@ -235,6 +235,10 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Toggle tool output"
     },
+    "app.implementation.toggle": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Toggle implementation mode"
+    },
     "app.thinking.toggle": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Toggle thinking blocks"

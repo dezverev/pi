@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Adaptive goal review](docs/subagents.md#goal-mode):** `/goal` finishes when the result is verified and ready to hand over. It changes tactics on stalled retries and stops when progress does not resume.
+- **[Implementation subagent](docs/subagents.md#delegate-an-implementation-piece):** Delegate one bounded implementation task at a time, with a persistent ledger, independent model controls, and a `/settings` switch.
+
+### Added
+
+- Added the built-in [implementation subagent](docs/subagents.md#delegate-an-implementation-piece) for bounded coding tasks, with persistent ledgers, verified confidence handoffs, independent model controls, and a `/settings` switch.
+
+### Fixed
+
+- Goal reviews now compare recent attempts, distinguish a deliverable ready for handoff from owner acceptance, and stop automatic retries when there is no material progress.
+- Updated the transitive `ws` dependency to fix a [high-severity memory exhaustion vulnerability](https://github.com/advisories/GHSA-37g9-w4hg-h9qr).
+
 ## [1.7.3] - 2026-12-10
 
 ### New Features

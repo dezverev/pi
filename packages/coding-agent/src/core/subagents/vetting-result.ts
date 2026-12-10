@@ -13,9 +13,16 @@ const lensReview = Type.Object({
 		}),
 	),
 	verificationGaps: Type.Array(reviewText),
+	goal: Type.Optional(
+		Type.Object({
+			progress: Type.Union([Type.Literal("answer"), Type.Literal("toolEvidence"), Type.Literal("unchanged")]),
+			evidence: reviewText,
+			nextAction: Type.Optional(Type.Object({ step: reviewText, repeatsEarlierAttempt: Type.Boolean() })),
+		}),
+	),
 });
 
-export const lensInstructions = `${reviewInstructions(lensReview)} Cite file:line and concrete evidence for every finding. Use empty arrays when there are no findings or gaps.`;
+export const lensInstructions = `${reviewInstructions(lensReview)} Cite file:line and concrete evidence for every finding. Use empty arrays when there are no findings or gaps. Omit the optional goal field unless reviewing an automatic goal.`;
 
 const lensResult = Type.Union([
 	Type.Object({ label: reviewText, status: Type.Literal("completed"), review: lensReview }),

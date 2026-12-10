@@ -510,6 +510,11 @@
       "description": "Load vettingagents at startup and on /reload. Agent-directory setting only.",
       "default": true
     },
+    "useImplementationSubagent": {
+      "type": "boolean",
+      "description": "Load implementationsubagent at startup and on /reload. Agent-directory setting only.",
+      "default": true
+    },
     "defaultTools": {
       "type": "array",
       "items": {

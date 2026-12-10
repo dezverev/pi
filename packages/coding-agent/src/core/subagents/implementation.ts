@@ -1,0 +1,205 @@
+import { randomUUID } from "node:crypto";
+import { Type } from "typebox";
+import {
+	formatChildProgress,
+	renderSubagentCall,
+	renderSubagentResult,
+	type SubagentDisplayDetails,
+} from "../../modes/interactive/components/subagent-tool-renderer.ts";
+import { defineTool } from "../extensions/types.ts";
+import { type ChildEnvironment, runChildAgent } from "./child.ts";
+import { IMPLEMENTATION_DOC_ROOT, resolveImplementationArtifacts } from "./implementation-docs.ts";
+import {
+	diagnoseImplementationPieceReport,
+	evaluateImplementationConfidence,
+	IMPLEMENTATION_CONFIDENCE_THRESHOLD,
+	isImplementationHandoffAccepted,
+	normalizeImplementationPiece,
+	parseImplementationConfidenceCheckpoints,
+} from "./implementation-piece.ts";
+import { implementationGuidelines, implementationInstructions } from "./implementation-prompt.ts";
+import { limitReport } from "./report.ts";
+
+const NAME = "implementationsubagent";
+let active = false;
+
+const handoffSchema = Type.Object({
+	executionStatus: Type.Union([
+		Type.Literal("completed"),
+		Type.Literal("failed"),
+		Type.Literal("aborted"),
+		Type.Literal("timeout"),
+		Type.Literal("loop_detected"),
+	]),
+	pieceStatus: Type.Optional(
+		Type.Union([Type.Literal("completed"), Type.Literal("needs-decomposition"), Type.Literal("blocked")]),
+	),
+	confidence: Type.Optional(Type.Integer()),
+	lowConfidenceReason: Type.Optional(Type.String()),
+	clarificationsNeeded: Type.Optional(Type.String()),
+	confidenceCheckpointCount: Type.Integer(),
+	confidenceEvidenceValid: Type.Boolean(),
+	confidenceGatePassed: Type.Boolean(),
+	confidenceRunId: Type.String(),
+	confidenceThreshold: Type.Integer(),
+	minimumObservedConfidence: Type.Optional(Type.Integer()),
+	documentPath: Type.String(),
+	documentUnchanged: Type.Boolean(),
+	documentError: Type.Optional(Type.String()),
+	ledgerPath: Type.String(),
+	ledgerUpdated: Type.Boolean(),
+	ledgerError: Type.Optional(Type.String()),
+	handoffAccepted: Type.Boolean(),
+	parseError: Type.Optional(Type.String()),
+	parseErrorCode: Type.Optional(Type.String()),
+	parseErrorKind: Type.Optional(Type.Union([Type.Literal("format"), Type.Literal("semantic")])),
+});
+
+const implementationParams = Type.Object(
+	{
+		implementationDoc: Type.String({
+			description: `Repo-relative Markdown design document under ${IMPLEMENTATION_DOC_ROOT}, outside ledgers/.`,
+		}),
+		task: Type.String({
+			minLength: 12,
+			description: "One coherent outcome; never an entire feature or multiple stages.",
+		}),
+		context: Type.Optional(Type.String({ description: "Current-state context not already in the design document." })),
+		relevantPaths: Type.Optional(
+			Type.Array(Type.String(), { description: "Repo-relative paths likely needed for this piece." }),
+		),
+		acceptanceCriteria: Type.Array(Type.String({ minLength: 12 }), {
+			minItems: 1,
+			description: "Observable criteria specific to this piece.",
+		}),
+		focusedValidation: Type.Array(Type.String({ minLength: 8 }), {
+			minItems: 1,
+			description: "Focused checks or commands that verify this piece independently.",
+		}),
+	},
+	{ additionalProperties: false },
+);
+
+export function createImplementationTool(environment: () => ChildEnvironment) {
+	return defineTool<typeof implementationParams, SubagentDisplayDetails>({
+		name: NAME,
+		label: "Implementation Subagent",
+		description:
+			"Delegate one medium-to-small, already-designed implementation piece with focused validation. The child can edit code and tests within scope and returns a report backed by a persistent progress ledger and confidence checkpoints.",
+		promptSnippet:
+			"Delegate one already-designed, independently vettable coding piece to a ledger-maintaining implementation worker",
+		promptGuidelines: implementationGuidelines,
+		outputSchema: handoffSchema,
+		parameters: implementationParams,
+		async execute(_id, params, signal, onUpdate) {
+			if (active)
+				throw new Error(`${NAME} already has an active piece; review its handoff before starting another.`);
+			const piece = normalizeImplementationPiece(params.task, params.acceptanceCriteria, params.focusedValidation);
+			active = true;
+			try {
+				signal?.throwIfAborted();
+				const env = environment();
+				const { document, ledger } = await resolveImplementationArtifacts(env.cwd, params.implementationDoc);
+				const documentBefore = await document.read();
+				const ledgerBefore = await ledger.read();
+				const confidenceRunId = randomUUID();
+				const prompt = [
+					`Read the complete implementation document (read-only): ${document.absolute}`,
+					`Progress ledger: ${ledger.absolute}\n${ledgerBefore === undefined ? "Create it before editing implementation files." : "Read it completely and append this run's progress without discarding prior history."}`,
+					"If a read is truncated, continue reading until the full file has been read. Use the on-disk files, not an embedded copy.",
+					`In the ledger include these exact marker shapes with your actual scores. Do not repeat the run ID elsewhere in the ledger:\n<!-- ${NAME}-confidence:${confidenceRunId}:initial:85% -->\n<!-- ${NAME}-confidence:${confidenceRunId}:milestone-1:85% --> (continue sequentially for each milestone)\n<!-- ${NAME}-confidence:${confidenceRunId}:final:85% -->\nReport the minimum marked score. Invalid or mismatched markers reject the handoff.`,
+					`Assigned piece:\n${piece.task}`,
+					params.context ? `Parent context:\n${params.context}` : "",
+					params.relevantPaths?.length ? `Relevant paths:\n- ${params.relevantPaths.join("\n- ")}` : "",
+					`Acceptance criteria:\n- ${piece.acceptanceCriteria.join("\n- ")}`,
+					`Focused validation:\n- ${piece.focusedValidation.join("\n- ")}`,
+				]
+					.filter(Boolean)
+					.join("\n\n");
+				const { text, ...details } = await runChildAgent(
+					{ name: NAME, prompt, instructions: implementationInstructions },
+					env,
+					signal,
+					(activity) =>
+						onUpdate?.({
+							content: [{ type: "text", text: formatChildProgress(activity) }],
+							details: { ...activity, status: "running" },
+						}),
+				);
+				const decision = details.status === "completed" ? diagnoseImplementationPieceReport(text) : undefined;
+				const report = decision?.ok ? decision.report : undefined;
+				const [documentAfter, ledgerAfter] = await Promise.all([
+					readSnapshot(document.read),
+					readSnapshot(ledger.read),
+				]);
+				const documentUnchanged =
+					documentBefore !== undefined && (documentAfter.content?.equals(documentBefore) ?? false);
+				const ledgerUpdated =
+					ledgerAfter.content !== undefined && (!ledgerBefore || !ledgerAfter.content.equals(ledgerBefore));
+				const confidence = evaluateImplementationConfidence(
+					report?.confidence,
+					ledgerAfter.content &&
+						parseImplementationConfidenceCheckpoints(ledgerAfter.content.toString("utf8"), confidenceRunId),
+					report?.status,
+				);
+				const state = {
+					...confidence,
+					executionStatus: details.status,
+					...(report && { pieceStatus: report.status }),
+					documentUnchanged,
+					ledgerUpdated,
+				};
+				const handoffAccepted = isImplementationHandoffAccepted(state);
+				const parseError =
+					decision && !decision.ok ? `[${decision.kind}:${decision.code}] ${decision.message}` : undefined;
+				const handoff = {
+					...state,
+					handoffAccepted,
+					confidenceRunId,
+					confidenceThreshold: IMPLEMENTATION_CONFIDENCE_THRESHOLD,
+					documentPath: document.path,
+					...(documentAfter.error && { documentError: documentAfter.error }),
+					ledgerPath: ledger.path,
+					...(ledgerAfter.error && { ledgerError: ledgerAfter.error }),
+					...(report && { confidence: report.confidence }),
+					...(report?.lowConfidenceReason && { lowConfidenceReason: report.lowConfidenceReason }),
+					...(report?.clarificationsNeeded && { clarificationsNeeded: report.clarificationsNeeded }),
+					...(parseError &&
+						decision &&
+						!decision.ok && { parseError, parseErrorCode: decision.code, parseErrorKind: decision.kind }),
+				};
+				const verification = [
+					"## Handoff verification",
+					`- handoffAccepted=${handoffAccepted}; executionStatus=${state.executionStatus}; pieceStatus=${report?.status ?? "missing or invalid"}`,
+					`- confidenceEvidenceValid=${state.confidenceEvidenceValid}; confidenceGatePassed=${state.confidenceGatePassed}; threshold ${IMPLEMENTATION_CONFIDENCE_THRESHOLD}%; report ${report ? `${report.confidence}%` : "invalid or missing"}; ledger minimum ${state.minimumObservedConfidence ?? "missing or invalid"}; ${state.confidenceCheckpointCount} valid checkpoint(s)`,
+					`- documentUnchanged=${documentUnchanged}: ${document.path}${documentAfter.error ? ` (${documentAfter.error})` : ""}`,
+					`- ledgerUpdated=${ledgerUpdated}: ${ledger.path}${ledgerAfter.error ? ` (${ledgerAfter.error})` : ""}`,
+					...(parseError ? [`- Report rejected: ${parseError}`] : []),
+				].join("\n");
+				return {
+					content: [{ type: "text", text: `${limitReport(text, 40_000)}\n\n${verification}` }],
+					isError: details.status !== "completed" || !report,
+					structuredContent: handoff,
+					details: {
+						...details,
+						...handoff,
+						status: details.status === "completed" && !handoffAccepted ? ("blocked" as const) : details.status,
+					},
+				};
+			} finally {
+				active = false;
+			}
+		},
+		renderCall: (args, theme) =>
+			renderSubagentCall(NAME, args?.implementationDoc ?? "implementation document", args?.task, theme),
+		renderResult: (result, options, theme, context) => renderSubagentResult(NAME, result, options, theme, context),
+	});
+}
+
+async function readSnapshot(read: () => Promise<Buffer | undefined>): Promise<{ content?: Buffer; error?: string }> {
+	try {
+		return { content: await read() };
+	} catch (error) {
+		return { error: error instanceof Error ? error.message : String(error) };
+	}
+}

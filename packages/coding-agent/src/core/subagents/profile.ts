@@ -30,6 +30,14 @@ export interface SubagentModelChoice {
 
 const AUTOMATIC_MODEL = "Use automatic model selection";
 
+export function describeSubagentProfile({ name, cwd, parentAgentDir }: SubagentProfileOptions): string {
+	const agentDir = join(parentAgentDir, "subagents", name);
+	const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+	checkProfileErrors(settings);
+	const model = [settings.getDefaultProvider(), settings.getDefaultModel()].filter(Boolean).join("/") || "automatic";
+	return `${name} config: ${join(agentDir, "settings.json")} · model: ${model} · thinking: ${settings.getDefaultThinkingLevel() ?? `default (${DEFAULT_THINKING_LEVEL})`}`;
+}
+
 /** Pick and save a child profile's default model without changing the parent session. */
 export async function configureSubagentModel(
 	options: SubagentProfileOptions,
@@ -139,7 +147,11 @@ export async function loadSubagentProfile(
 			}),
 			noContextFiles: true,
 			agentsFilesOverride: () => ({ agentsFiles: loadProfileContext(agentDir) }),
-			systemPromptOverride: (configured) => configured ?? instructions,
+			// The implementation contract remains in force even with a custom SYSTEM.md.
+			systemPromptOverride: (configured) =>
+				configured ?? (name === "implementationsubagent" ? undefined : instructions),
+			appendSystemPromptOverride: (configured) =>
+				name === "implementationsubagent" && instructions ? [...configured, instructions] : configured,
 		},
 	});
 	signal?.throwIfAborted();
