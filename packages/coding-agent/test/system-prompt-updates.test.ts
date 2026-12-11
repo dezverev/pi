@@ -7,6 +7,7 @@ import {
 	fauxToolCall,
 	getCurrentSystemMessage,
 	getCurrentSystemPrompt,
+	getCurrentTools,
 	getSystemMessageText,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -23,6 +24,7 @@ import {
 } from "../src/core/system-prompt.ts";
 import type { ExtensionFactory } from "../src/index.ts";
 import { createHarness } from "./suite/harness.ts";
+import { createTestResourceLoader } from "./utilities.ts";
 
 describe("system prompt updates", () => {
 	test("declares the prompt and tools once and reuses them across resume", async () => {
@@ -48,6 +50,67 @@ describe("system prompt updates", () => {
 			expect(Object.keys(head.sections ?? {})).toEqual(["preamble", "tools", "rules", "docs", "cwd"]);
 			expect(head.toolsAdded?.map((tool) => tool.name)).toEqual(["read", "bash", "edit", "write"]);
 			expect(getSystemMessageText(head)).toBe(harness.session.systemPrompt);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	test("directs the model to delegate without a user request while implementation mode is active", async () => {
+		const harness = await createHarness();
+		const cwd = harness.tempDir;
+		const sessionDir = join(cwd, "sessions");
+		const options = {
+			cwd,
+			agentDir: join(cwd, "agent"),
+			model: harness.getModel(),
+			modelRuntime: harness.session.modelRuntime,
+			settingsManager: SettingsManager.inMemory(),
+			resourceLoader: createTestResourceLoader(),
+		};
+		const requests: TranscriptContext[] = [];
+		const respond = (request: TranscriptContext) => {
+			requests.push(request);
+			return fauxAssistantMessage("Acknowledged");
+		};
+		harness.setResponses([respond, respond, respond]);
+		try {
+			const { session } = await createAgentSession({
+				...options,
+				sessionManager: SessionManager.create(cwd, sessionDir),
+			});
+			let file: string | undefined;
+			try {
+				await session.prompt("Implement the approved CSV export design.");
+				file = session.sessionFile;
+			} finally {
+				session.dispose();
+			}
+			if (!file) throw new Error("Expected a saved session");
+			const { session: resumed } = await createAgentSession({
+				...options,
+				sessionManager: SessionManager.open(file),
+			});
+			try {
+				await resumed.prompt("Continue.");
+				await resumed.prompt("/implementation-mode off");
+				await resumed.prompt("Continue.");
+			} finally {
+				resumed.dispose();
+			}
+
+			const rule = "Delegate approved implementation work to implementationsubagent before making direct code edits";
+			expect(requests).toHaveLength(3);
+			const prompts = requests.map(({ messages }) => getCurrentSystemPrompt(messages));
+			expect(prompts.map((prompt) => prompt.includes(rule))).toEqual([true, true, false]);
+			expect(prompts[1]).toContain("without waiting for the user to name the tool, including in /goal");
+			expect(prompts[2]).toContain(
+				"A handoff is incomplete while any required decision, clarification, work, or verification is unresolved",
+			);
+			expect(
+				requests.map(({ messages }) =>
+					getCurrentTools(messages).some(({ name }) => name === "implementationsubagent"),
+				),
+			).toEqual([true, true, false]);
 		} finally {
 			harness.cleanup();
 		}

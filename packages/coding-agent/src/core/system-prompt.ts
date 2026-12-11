@@ -119,6 +119,9 @@ function buildRules(
 		for (const rule of toolGuidelines[name] ?? []) addRule(rule);
 	}
 	for (const rule of promptGuidelines) addRule(rule);
+	addRule(
+		"A handoff is incomplete while any required decision, clarification, work, or verification is unresolved. Resolve what you can. If user input is necessary, label the handoff blocked or draft, name what it prevents, and ask the specific question. Do not mark it ready or leave the receiving agent to guess. Approval needed to proceed is not the same as accepting a finished deliverable.",
+	);
 	addRule("Be concise in your responses");
 	addRule("Show file paths clearly when working with files");
 	return rules.map((rule) => `- ${rule}`).join("\n");

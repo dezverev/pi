@@ -85,7 +85,7 @@ export function createImplementationTool(environment: () => ChildEnvironment) {
 		name: NAME,
 		label: "Implementation Subagent",
 		description:
-			"Delegate one medium-to-small, already-designed implementation piece with focused validation. The child can edit code and tests within scope and returns a report backed by a persistent progress ledger and confidence checkpoints.",
+			"Delegate each eligible, already-designed implementation piece before editing it yourself. The child edits code and tests within scope and returns a report backed by focused validation, a persistent ledger, and confidence checkpoints.",
 		promptSnippet:
 			"Delegate one already-designed, independently vettable coding piece to a ledger-maintaining implementation worker",
 		promptGuidelines: implementationGuidelines,

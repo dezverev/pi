@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Implementation mode now directs the parent to delegate eligible approved coding work without a separate request, including in goal mode and resumed sessions.
+- Handoffs with unresolved required decisions, approvals, or checks are treated as incomplete by the default prompt and goal review.
+
 ## [1.7.4] - 2026-12-10
 
 ### New Features
