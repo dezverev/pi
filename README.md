@@ -1,12 +1,30 @@
 # zzpi
 
-zzpi is a fork of [Pi](https://github.com/earendil-works/pi), a minimal, extensible agent harness. It installs as `@dezverev/zzpi` and runs as `zzpi`, leaving any existing `pi` command in place.
+zzpi is an opinionated fork of [Pi](https://github.com/earendil-works/pi). It keeps Pi's extensible terminal agent harness, shared `.pi/` configuration, and SDK compatibility, while adding built-in engineering subagents, `/goal` review loops, local MCP export for the read scout, stricter skill/context isolation, and standalone GitHub Release installers.
 
-Adapt Pi to your workflows, not the other way around. Customize Pi with [extensions](packages/coding-agent/docs/extensions.md), [skills](packages/coding-agent/docs/skills.md), [prompt templates](packages/coding-agent/docs/prompt-templates.md), and [themes](packages/coding-agent/docs/themes.md). Bundle them as [Pi packages](packages/coding-agent/docs/packages.md) and share via npm or git.
+It installs as `@dezverev/zzpi` and runs as `zzpi`, leaving any existing `pi` command in place.
 
-Pi ships with powerful defaults but skips features like sub-agents and plan mode. Ask Pi to build what you want, or install a package that does it your way.
+Customize zzpi with [extensions](packages/coding-agent/docs/extensions.md), [skills](packages/coding-agent/docs/skills.md), [prompt templates](packages/coding-agent/docs/prompt-templates.md), and [themes](packages/coding-agent/docs/themes.md), or bundle them as [Pi packages](packages/coding-agent/docs/packages.md). Use it [interactively](packages/coding-agent/docs/usage.md), automate it in [print or JSON mode](packages/coding-agent/docs/cli.md), control it over [RPC](packages/coding-agent/docs/rpc.md), or embed it with the [Pi TypeScript SDK](packages/coding-agent/docs/sdk.md).
 
-Use Pi [interactively](packages/coding-agent/docs/usage.md), automate it in [print or JSON mode](packages/coding-agent/docs/cli.md), control it over [RPC](packages/coding-agent/docs/rpc.md), or build apps with the [Pi TypeScript SDK](packages/coding-agent/docs/sdk.md). See [OpenClaw](https://github.com/OpenClaw/OpenClaw) for a real-world integration.
+## What differs from upstream Pi
+
+Upstream Pi deliberately leaves subagents and review loops to external packages. zzpi builds those workflows into the CLI and trims parts of the repo unrelated to it:
+
+- **Five built-in engineering subagents** ([docs](packages/coding-agent/docs/subagents.md)):
+  - `readsubagent` — read-only scout for source orientation, focused read plans, and cited factual lookups. Uses restricted [codemode](packages/coding-agent/docs/codemode.md) batching by default and supports opt-in per-checkout Rust symbol lookup via `rust-analyzer` (`/readsubagent rust on`).
+  - `vettingagents` — runs three independent review sessions in parallel (grounding, live-tree feasibility, and consistency/severity) and returns structured verdicts and findings.
+  - `implementationsubagent` — implements one bounded design piece at a time under `docs/artifacts/implementationdocs/`, maintains a persistent progress ledger, and verifies confidence checkpoints before handoff (`/implementation-mode` or `Ctrl+Alt+I`).
+  - `debuggersubagent` — investigates one scoped unexplained failure with read-only shell/code checks and proposes the smallest fix without editing files.
+  - `visual-critic` — blind review of rendered screenshots against positive references with structured scoring (`general` and `mech` rubrics).
+- **Per-role configuration and cost tracking**: Each subagent has its own profile directory (`~/.pi/agent/subagents/<tool>/`), independent `/<tool> model` and `/<tool> thinking` controls, session/startup toggles (`/<tool> on|off|toggle|status` and `/settings`), and reported token/cost usage folded into parent session totals.
+- **Goal mode (`/goal`)** ([docs](packages/coding-agent/docs/subagents.md#goal-mode)): Run `/goal <prompt>` or `/goal @file` to keep working until three independent `vettingagents` confirm the goal is verified and ready to hand over, with adaptive retry guidance and stall detection.
+- **Expose `readsubagent` over local MCP** ([docs](packages/coding-agent/docs/subagents.md#use-the-scout-from-another-mcp-client)): Run `zzpi subagents-mcp --cwd <dir>` so other MCP clients (such as Claude Code) can call zzpi's `readsubagent` profile and receive its report and usage totals.
+- **Isolated skill and context discovery**: Automatically discovers skills only in Pi's own configuration directories (not `.agents/skills/`), removes the `CLAUDE.md` fallback context file (`AGENTS.md` and `AGENTS.override.md` still load), and adds a global `disableSkills` setting.
+- **Windows Terminal inline images**: Renders inline image previews via Sixel in Sixel-capable Windows Terminal sessions without extra setup.
+- **Standalone GitHub Release installers and side-by-side updates**: Ships checksum-verified `zzpi` binaries for macOS, Linux, and Windows from `dezverev/pi` with `zzpi update --self` (ignoring upstream `selfUpdateCommand` / `PI_SELF_UPDATE_COMMAND` in favor of `ZZPI_SELF_UPDATE_COMMAND`).
+- **Leaner fork surface**: Stops sending install/update pings to `pi.dev`, drops unused non-CLI workspaces (`p2`, `chord`, `durable`, `env`), and removes novelty commands and game/gimmick examples (`/arminsayshi`, `/dementedelves`, Snake, tic-tac-toe, DOOM, rainbow editor, pirate prompt).
+
+Note: Capabilities such as MCP client support, codemode, deferred tool search, `llama.cpp` management, extensions, and the SDK come from upstream Pi and continue to work as documented in the [Pi documentation](packages/coding-agent/docs/index.md).
 
 ## Getting started
 

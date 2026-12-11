@@ -1,12 +1,10 @@
 # zzpi
 
-zzpi is a fork of [Pi](https://github.com/earendil-works/pi). It installs as `@dezverev/zzpi` and runs as `zzpi` so it can live alongside upstream `pi`.
+zzpi is an opinionated fork of [Pi](https://github.com/earendil-works/pi). It installs as `@dezverev/zzpi` and runs as `zzpi` so it can live alongside upstream `pi`, while keeping Pi's `.pi/` configuration, extensions, and SDK compatibility.
 
-Adapt Pi to your workflows, not the other way around. Customize Pi with [extensions](docs/extensions.md), [skills](docs/skills.md), [prompt templates](docs/prompt-templates.md), and [themes](docs/themes.md). Bundle them as [Pi packages](docs/packages.md) and share via npm or git.
+Unlike upstream Pi, zzpi ships with five built-in engineering subagents (`readsubagent`, `vettingagents`, `implementationsubagent`, `debuggersubagent`, `visual-critic`), `/goal` multi-reviewer completion loops, local MCP export for `readsubagent` (`zzpi subagents-mcp`), Pi-only skill/context discovery with a global `disableSkills` switch, Sixel inline images in Windows Terminal, and checksum-verified GitHub Release installers (`zzpi update --self`). It also drops `pi.dev` install pings and removes novelty commands and examples. See [Built-in subagents](docs/subagents.md) and the [root README](https://github.com/dezverev/pi#what-differs-from-upstream-pi) for the full list of differences.
 
-Pi ships with powerful defaults but skips features like sub-agents and plan mode. Ask Pi to build what you want, or install a package that does it your way.
-
-Use Pi [interactively](docs/usage.md), automate it in [print or JSON mode](docs/cli.md), control it over [RPC](docs/rpc.md), or build apps with the [Pi TypeScript SDK](docs/sdk.md). See [OpenClaw](https://github.com/OpenClaw/OpenClaw) for a real-world integration.
+Customize zzpi with [extensions](docs/extensions.md), [skills](docs/skills.md), [prompt templates](docs/prompt-templates.md), and [themes](docs/themes.md), or bundle them as [Pi packages](docs/packages.md). Use it [interactively](docs/usage.md), automate it in [print or JSON mode](docs/cli.md), control it over [RPC](docs/rpc.md), or build apps with the [Pi TypeScript SDK](docs/sdk.md).
 
 ## Getting started
 
