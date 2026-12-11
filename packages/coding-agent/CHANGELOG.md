@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Debugging subagent](docs/subagents.md#diagnose-a-failure):** Pi can delegate an unexplained failure, get an evidence-backed diagnosis, and decide on a fix in the parent session.
+
+### Added
+
+- Added the built-in [debugging subagent](docs/subagents.md#diagnose-a-failure) for investigating scoped failures and recommending fixes without applying them.
+
 ## [1.7.5] - 2026-12-11
 
 ### Fixed

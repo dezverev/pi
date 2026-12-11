@@ -1,4 +1,10 @@
-export const SUBAGENT_NAMES = ["readsubagent", "vettingagents", "implementationsubagent", "visual-critic"] as const;
+export const SUBAGENT_NAMES = [
+	"readsubagent",
+	"vettingagents",
+	"implementationsubagent",
+	"debuggersubagent",
+	"visual-critic",
+] as const;
 export type SubagentName = (typeof SUBAGENT_NAMES)[number];
 
 export function subagentArgumentHint(name: SubagentName): string {

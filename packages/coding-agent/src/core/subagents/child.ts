@@ -48,6 +48,7 @@ const ROLE_TOOLS: Record<SubagentName, readonly string[]> = {
 	readsubagent: ["read", "grep", "find", "ls", "codemode"],
 	vettingagents: ["read", "bash", "grep", "find", "ls", "readsubagent"],
 	implementationsubagent: ["read", "bash", "edit", "write", "grep", "find", "ls", "readsubagent"],
+	debuggersubagent: ["read", "bash", "grep", "find", "ls", "readsubagent"],
 	"visual-critic": [],
 };
 
@@ -89,16 +90,20 @@ export async function runChildAgent(
 		const rustTool = task.name === "readsubagent" ? environment.rustSymbols.toolFor(cwd) : undefined;
 		const defaults = rustTool ? [...ROLE_TOOLS[task.name], rustTool.name] : ROLE_TOOLS[task.name];
 		const tools = settingsManager.getDefaultTools(defaults) ?? [...defaults];
+		const isDebugger = task.name === "debuggersubagent";
+		const isImplementation = task.name === "implementationsubagent";
 		const canScout =
-			(task.name === "vettingagents" || task.name === "implementationsubagent") && environment.allowReadSubagent;
+			(task.name === "vettingagents" || isImplementation || isDebugger) && environment.allowReadSubagent;
 		const excludeTools: string[] = SUBAGENT_NAMES.filter((name) => !(name === "readsubagent" && canScout));
-		if (task.name === "implementationsubagent") {
-			excludeTools.push("debuggersubagent", "promptenrichsubagent", ...(environment.excludedTools ?? []));
+		if (isImplementation || isDebugger || task.name === "readsubagent") {
+			excludeTools.push(...(environment.excludedTools ?? []));
 		}
-		// Ordinary Pi allowlists implicitly retain deferred MCP tools. Default scout batching and implementation
-		// profiles must not expose them without explicit selection. Keep explicit tool_search loadouts intact.
+		if (isImplementation || isDebugger) excludeTools.push("promptenrichsubagent");
+		if (isDebugger) excludeTools.push("edit", "write");
+		// Ordinary Pi allowlists implicitly retain deferred MCP tools. These role defaults must not
+		// expose them without explicit selection. Keep explicit tool_search loadouts intact.
 		if (
-			((services.scoutBatching && tools.includes("codemode")) || task.name === "implementationsubagent") &&
+			((services.scoutBatching && tools.includes("codemode")) || isImplementation || isDebugger) &&
 			!tools.includes("tool_search") &&
 			!tools.some((name) => name.startsWith("mcp__"))
 		) {

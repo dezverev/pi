@@ -1,27 +1,34 @@
 # Built-in subagents
 
-This fork includes four delegation tools. Ask Pi to use a tool or let it pick the right one for the task. Each call starts a fresh Pi session; the child receives the tool request, not the parent conversation.
+Pi has five built-in delegation tools. Ask Pi to use one or let it pick the right tool for the task. Each call starts a fresh Pi session; the child receives the tool request, not the parent conversation.
 
 | Tool | Use it for | Default child tools |
 |---|---|---|
-| `readsubagent` | Initial source orientation before broad reads, a focused read plan, or a cited factual answer about code, config, or docs. This includes finding relevant files at the start of a bug fix. Keep diagnosis and judgment in the parent. | `read`, `grep`, `find`, `ls`, `codemode` |
+| `readsubagent` | Initial source orientation before broad reads, a focused read plan, or a cited factual answer about code, config, or docs. This includes finding relevant files at the start of a bug fix. Do not use the scout for diagnosis or judgment. | `read`, `grep`, `find`, `ls`, `codemode` |
 | `vettingagents` | Independent grounding, live-tree feasibility, and consistency/severity reviews of a plan, document, or completed change. Each lens verifies its own evidence. | `read`, `grep`, `find`, `ls`, `bash`, `readsubagent` |
 | `implementationsubagent` | Implement one already-designed, independently vettable piece. It can edit code and tests and must maintain a progress ledger. | `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `readsubagent` |
+| `debuggersubagent` | Investigate one substantial unexplained failure, cite the evidence, and recommend a fix without applying it. | `read`, `bash`, `grep`, `find`, `ls`, `readsubagent` |
 | `visual-critic` | A cold review of rendered captures against positive references. | No tools; images are attached directly |
 
-The parent is instructed to call these tools when the task calls for them; the user does not have to name them. For unfamiliar code, start by asking the scout where the subsystem lives and which exact slices to read. Do not ask it what caused the bug or send it diagnostic evidence. Use independent vetting for consequential work, and visual review when the project requires a blind review of rendered changes. These rules do not force every request through every tool.
+The default parent prompt tells Pi to call these tools when the task calls for them; the user does not have to name them. For unfamiliar code, start by asking the scout where the subsystem lives and which exact slices to read. Do not ask it what caused the bug or send it diagnostic evidence. Use independent vetting for consequential work, and visual review when the project requires a blind review of rendered changes. These rules do not force every request through every tool.
 
 Vetting runs three sessions in parallel. Use one full pass and at most one narrow follow-up for blockers after substantial fixes. Leave `maxReportChars` unset unless you need a smaller report: the default is 100,000 characters combined, up to 32,767 per lens. On truncation, verdicts, blockers, and major findings take priority. If a lens fails, the other reports are still returned and the aggregate is marked incomplete. The reviewer's read-only shell policy is an instruction, not a sandbox.
 
 ## Delegate an implementation piece
 
-When implementation mode is on, the parent is instructed to delegate each eligible piece of approved implementation work before editing it directly, including in `/goal` and resumed sessions. You do not need to request delegation. The parent still handles tiny edits, design, debugging, integration, reviews, Git, and subtle fixes missed by a worker. Resolve any required approval before delegating affected work.
+When implementation mode is on, the parent is instructed to delegate each eligible piece of approved implementation work before editing it directly, including in `/goal` and resumed sessions. You do not need to request delegation. The parent still handles tiny edits, design, integration, reviews, Git, and subtle fixes missed by a worker. If an implementation worker stops on an unexplained failure, the parent can investigate or use the debugger. Resolve any required approval before delegating affected work.
 
 Use an existing approved design or write it in a non-empty Markdown file under `docs/artifacts/implementationdocs/`, outside `ledgers/`. Cover the problem, constraints, touchpoints, stages, acceptance criteria, risks, and verification. Call `implementationsubagent` with the repo-relative `implementationDoc`, one bounded `task`, `acceptanceCriteria`, and `focusedValidation`. Include `context` or `relevantPaths` only when useful. The child reads the document from disk and maintains its matching ledger; for example, `exports/csv.md` maps to `ledgers/exports/csv.ledger.md` under the document directory.
 
 The child checks its confidence before edits, after significant milestones or unexpected results, and before returning. It records machine-readable checkpoints in the ledger, stops below 80%, and reports the lowest score. Pi accepts a handoff only when the child and piece completed, the ledger changed, the design stayed unchanged, and the report matches a valid checkpoint sequence at or above 80%. The parent must still inspect the report, diff, checks, and cumulative ledger before moving on: Pi checks that the ledger changed, not that earlier progress was preserved. Split a `needs-decomposition` result; resolve blockers or clarify the design before redispatching a `blocked` piece. Use vetting when the stakes warrant it.
 
 Only one implementation child runs at a time per Pi process. Do not target the same document or ledger from another session concurrently. The worker inherits the parent's `--exclude-tools` and cannot delegate implementation, diagnosis, or vetting. Its restrictions on file edits, shell commands, Git, and installs are workflow rules, not an OS sandbox. An implementation run has a 45-minute deadline.
+
+## Diagnose a failure
+
+When active, `debuggersubagent` is intended for substantial unexplained failures, such as a test that passes alone but fails in the suite. Send one diagnostic `task` and focused `evidence`: a sanitized excerpt or the exact diagnostic paths. Add a known local reproduction `command` and repository-relative source `paths` when available. The debugger investigates and reports whether the cause was confirmed, narrowed, or remains unresolved, with evidence, a proposed fix, a verifying check, and blockers. The parent decides what to change and verifies the original failing path.
+
+The child can run bounded local checks, which may produce disposable test or build outputs. It cannot use the built-in `edit` or `write` tools, even if its role profile requests them. The rules against edits through shell commands, dependency installs, configuration changes, and Git or remote mutations are instructions, not an OS sandbox. The debugger and its nested scout inherit the parent's `--exclude-tools`. The debugger can ask the scout for factual source anchors but must not share diagnostic evidence or delegate diagnosis. A debugger run has a 30-minute deadline.
 
 ## Goal mode
 
@@ -39,11 +46,11 @@ Each round incurs three reviewer runs. `/goal` shows whether goal mode is on. `/
 
 ## Enable and disable
 
-In the terminal, use `/<tool> on`, `/<tool> off`, `/<tool> toggle`, or `/<tool> status`, for example `/readsubagent off`. With no argument, the command shows status. These commands change the current session's tool loadout without making a model call. They cannot bypass `--exclude-tools` or an explicit `--tools` allowlist. Set `"defaultTools": ["-readsubagent", "-vettingagents", "-implementationsubagent", "-visual-critic"]` in your ordinary [settings](settings.md#tools) to start new sessions with them off.
+In the terminal, use `/<tool> on`, `/<tool> off`, `/<tool> toggle`, or `/<tool> status`, for example `/readsubagent off`. With no argument, the command shows status. These commands change the current session's tool loadout without making a model call. They cannot bypass `--exclude-tools` or an explicit `--tools` allowlist. Set `"defaultTools": ["-readsubagent", "-vettingagents", "-implementationsubagent", "-debuggersubagent", "-visual-critic"]` in your ordinary [settings](settings.md#tools) to start new sessions with them off.
 
 Use `/implementation-mode on|off|toggle|status` or `Ctrl+Alt+I` (configurable as `app.implementation.toggle`) to control the implementation worker without a model call. Pi saves the implementation mode on the current session branch.
 
-For a persistent change across sessions, set **Use readsubagent**, **Use vettingsubagents**, or **Use implementationsubagent** to `false` in `/settings`, then run `/reload`. Pi no longer registers the chosen tool, so its slash command cannot turn it back on. Disabling `readsubagent` also removes it from vetting lenses and implementation workers. To load a tool again, set its option to `true` and run `/reload`. These options are saved in the agent directory, apply on startup, and do not affect `visual-critic`.
+For a persistent change across sessions, set **Use readsubagent**, **Use vettingsubagents**, or **Use implementationsubagent** to `false` in `/settings`, then run `/reload`. Pi no longer registers the chosen tool, so its slash command cannot turn it back on. Setting **Use readsubagent** to `false` also removes it from vetting, implementation, and debugging workers. Turning off only the parent's active scout (`/readsubagent off` or `"defaultTools": ["-readsubagent"]`) does not change those workers' tools. To load a tool again, set its option to `true` and run `/reload`. These options are saved in the agent directory and apply on startup. To start new sessions without the debugger, set `"defaultTools": ["-debuggersubagent"]`. If an older session restores a tool selection without the debugger, use `/debuggersubagent on` to enable it there.
 
 The tools work without zz-plugs or extension discovery in the parent. When migrating, disable the old `readsubagent`, `vettingagents`, and `implementationsubagent` zz-plugs and the `visual-critic` custom plug so their lifecycle hooks and guidance do not also run. The native visual tool takes structured arguments, not a JSON string in `task`. The built-in scout does not intercept direct reads.
 
@@ -71,7 +78,7 @@ Only the scout gets `rust_symbol` (include it if the scout profile uses an expli
 
 ## Configure each role
 
-Run `/readsubagent model`, `/vettingagents model`, `/implementationsubagent model`, or `/visual-critic model` to open a picker for that role. Type to filter by provider, model ID, or model name, just like `/model`. The picker shows models available to the child profile, with image-capable models only for the critic. Use `/<tool> model <provider/model>` to select directly or `/<tool> model default` to clear the choice. The selection does not change the parent model.
+Run `/readsubagent model`, `/vettingagents model`, `/implementationsubagent model`, `/debuggersubagent model`, or `/visual-critic model` to open a picker for that role. Type to filter by provider, model ID, or model name, just like `/model`. The picker shows models available to the child profile, with image-capable models only for the critic. Use `/<tool> model <provider/model>` to select directly or `/<tool> model default` to clear the choice. The selection does not change the parent model.
 
 Use `/<tool> thinking` to pick a role's default thinking level, `/<tool> thinking high` to set it directly, or `/<tool> thinking default` to clear it. This changes only `defaultThinkingLevel` in that role's profile and takes effect on the next call. A per-model override in that profile still takes precedence, and Pi clamps the requested level to what the selected model supports.
 
@@ -79,9 +86,9 @@ Each role has its own agent directory: `~/.pi/agent/subagents/<tool>/` (under `P
 
 Use normal Pi configuration files in the role directory:
 
-- `settings.json` for model selection, thinking, tool selection, compaction, retries, and resource paths. `defaultTools` adds to or replaces the role's defaults using the same `+name` and `-name` syntax as the parent. Name the extension or MCP tools you want the role to use. Recursive delegation is disabled except for vetting → scout and implementation → scout.
+- `settings.json` for model selection, thinking, tool selection, compaction, retries, and resource paths. `defaultTools` adds to or replaces the role's defaults using the same `+name` and `-name` syntax as the parent. Name the extension or MCP tools you want the role to use. Only vetting, implementation, and debugging workers can call the scout; all other native nesting is disabled.
 - `models.json` and `auth.json` for [local models and provider credentials](models-configuration.md). If omitted, each file falls back to the parent agent directory. Provider or auth state registered only in the running parent is not copied. If a role has no model configured, it tries the original zz-plugs default (`openai/gpt-6.2-sol`) if available, then the parent's selected model if available. Otherwise set a model explicitly. The critic requires image input.
-- `SYSTEM.md` to replace the role's default prompt, `APPEND_SYSTEM.md` to add to it, and `AGENTS.md` for role-specific context. The implementation contract is appended even with a custom prompt. The role does not silently inherit the parent's prompt, context files, settings, or discovered resources. Explicitly reference shared resources from the role profile if needed.
+- `SYSTEM.md` to replace the role's default prompt, `APPEND_SYSTEM.md` to add to it, and `AGENTS.md` for role-specific context. The scout, implementation, and debugger contracts are appended even with a custom prompt. The role does not silently inherit the parent's prompt, context files, settings, or discovered resources. Explicitly reference shared resources from the role profile if needed.
 - `skills/`, `extensions/`, `mcp.json`, and [packages](packages.md) as in a normal Pi profile. Use `mcp-auth.json` in the role directory for its MCP credentials. Children run headlessly in the parent process: terminal UI features and process-wide environment settings are not separate per role.
 
 Example `~/.pi/agent/subagents/readsubagent/settings.json`:
@@ -95,7 +102,7 @@ Example `~/.pi/agent/subagents/readsubagent/settings.json`:
 }
 ```
 
-Scout, vetting, and implementation runs save separate JSONL transcripts under each role's `sessions/` by default (or its `sessionDir`). Parent `--no-session` also keeps children in memory. The visual critic always runs in memory. Results distinguish child execution failure from the report's verdict and include the child model and any saved transcript path. Repeated identical tool turns or two-turn cycles stop instead of retrying indefinitely.
+Scout, vetting, implementation, and debugging runs save separate JSONL transcripts under each role's `sessions/` by default (or its `sessionDir`). Parent `--no-session` also keeps children in memory. The visual critic always runs in memory. Results distinguish child execution failure from the report's verdict and include the child model and any saved transcript path. Repeated identical tool turns or two-turn cycles stop instead of retrying indefinitely.
 
 ## Submit a visual review
 

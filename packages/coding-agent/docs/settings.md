@@ -39,14 +39,14 @@ See [Choose a Model](models.md) for model selection and thinking controls.
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `defaultTools` | `string[]` | `read`, `bash`, `edit`, `write`, `readsubagent`, `vettingagents`, `implementationsubagent`, `visual-critic` | Tools enabled at startup. Plain names replace the defaults; `+name` adds a tool and `-name` removes one. An empty array disables all built-in tools but not extension or SDK tools. |
-| `useReadSubagent` | boolean | `true` | Load `readsubagent` at startup and on `/reload`, including for vetting lenses and implementation workers. **Agent-directory setting only.** |
+| `defaultTools` | `string[]` | `read`, `bash`, `edit`, `write`, `readsubagent`, `vettingagents`, `implementationsubagent`, `debuggersubagent`, `visual-critic` | Tools enabled at startup. Plain names replace the defaults; `+name` adds a tool and `-name` removes one. An empty array disables all built-in tools but not extension or SDK tools. |
+| `useReadSubagent` | boolean | `true` | Load `readsubagent` at startup and on `/reload`, including for vetting, implementation, and debugging workers. **Agent-directory setting only.** |
 | `useVettingAgents` | boolean | `true` | Load `vettingagents` at startup and on `/reload`. **Agent-directory setting only.** |
 | `useImplementationSubagent` | boolean | `true` | Load `implementationsubagent` at startup and on `/reload`. **Agent-directory setting only.** |
 | `codemode.mode` | `"on"` \| `"only"` | `"on"` | How the `codemode` tool presents tools while it is active. `on`: declared tools get a note on calling them from scripts appended to their description, and `codemode` lists only tools that are not declared. `only`: `codemode` lists every tool scripts can call, and active built-in and extension tools are hidden from the model, so it reaches them through `codemode`. |
 | `codemode.inlineBudget` | number | `3000` | Estimated tokens (characters / 4) the `codemode` tool's description may spend on tool declarations. Tools that do not fit are left out and found with `searchTools()`. `0` lists only namespaces. |
 
-In addition to the default tools, `grep`, `find`, `ls`, and `powershell` are built in. See [Built-in Subagents](subagents.md) for configuring the three delegation tools. `defaultTools` can also name `codemode` and `tool_search`, which built-in extensions register inactive, and other extension tools registered inactive.
+In addition to the default tools, `grep`, `find`, `ls`, and `powershell` are built in. See [Built-in Subagents](subagents.md) for configuring the native delegation tools. `defaultTools` can also name `codemode` and `tool_search`, which built-in extensions register inactive, and other extension tools registered inactive.
 
 A list of only `+name` and `-name` entries changes the inherited selection instead of replacing it. For example, this enables `codemode` next to the default tools:
 

@@ -121,6 +121,13 @@ export async function loadSubagentProfile(
 	// An explicitly selected codemode keeps its normal capabilities. The scout default is only for batching tools.
 	const scoutBatching =
 		name === "readsubagent" && !createToolNameMatcher(settingsManager.getDefaultTools([]) ?? [])("codemode");
+	const rolePreamble =
+		name === "debuggersubagent"
+			? "You investigate scoped software failures and recommend fixes without applying them."
+			: name === "readsubagent"
+				? "You locate source code and describe normal behavior without making changes or diagnosing failures."
+				: undefined;
+	const appendRoleContract = name === "implementationsubagent" || rolePreamble !== undefined;
 	const services = await createAgentSessionServices({
 		cwd,
 		agentDir,
@@ -147,11 +154,10 @@ export async function loadSubagentProfile(
 			}),
 			noContextFiles: true,
 			agentsFilesOverride: () => ({ agentsFiles: loadProfileContext(agentDir) }),
-			// The implementation contract remains in force even with a custom SYSTEM.md.
-			systemPromptOverride: (configured) =>
-				configured ?? (name === "implementationsubagent" ? undefined : instructions),
+			// Required role contracts remain in force even with a custom SYSTEM.md.
+			systemPromptOverride: (configured) => configured || (appendRoleContract ? rolePreamble : instructions),
 			appendSystemPromptOverride: (configured) =>
-				name === "implementationsubagent" && instructions ? [...configured, instructions] : configured,
+				appendRoleContract && instructions ? [...configured, instructions] : configured,
 		},
 	});
 	signal?.throwIfAborted();
