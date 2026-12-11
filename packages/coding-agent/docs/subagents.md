@@ -62,6 +62,27 @@ Tool cards show the request scope and the child model once it is resolved. While
 
 The critic returns `blind`, the labeled image paths, and `review`. Pi checks for one assessment per candidate and one receipt per reference or rejected floor image. A title after a spaced dash (such as `Candidate 1 — Blue AI`) does not change the attachment label. Pi matches by label, not reply order. Missing evidence, a duplicate label or an invalid reply produces `incomplete` without scores; there is no correction turn. The parent sees the reason. Expand the tool card to inspect the original rejected reply, which is kept in tool details rather than appended to the model-visible report. For a complete review Pi applies the fatal-defect caps, computes the mean, and returns `pass` only if the primary and mean are both at least 7.5 and there are no fatal defects. The primary does not have to be the highest-scoring view. The mech rubric also requires a `polish to ship` gut check to pass. A `fail` verdict is a valid review, not a tool execution error. For a blind gate require both `blind: true` and `review.verdict: "pass"`.
 
+## Use the scout from another MCP client
+
+Add a local stdio server entry in the MCP client. For example, a Claude Code `.mcp.json` entry can look like this:
+
+```json
+{
+  "mcpServers": {
+    "zzpi-scout": {
+      "command": "zzpi",
+      "args": ["subagents-mcp", "--cwd", "F:/work/my-repo"]
+    }
+  }
+}
+```
+
+Use the absolute path to the executable if the client cannot find `zzpi` on its `PATH`, and replace the example workspace. Adding or removing the client entry enables or disables this connection; there is no separate server setting or per-call approval in zzpi. The server advertises only `readsubagent` and honors zzpi's saved **Use readsubagent** setting at launch. The client may apply its own tool approval rules.
+
+Call `readsubagent` with a `question` and optional source scope such as `paths` or `symbols`. The workspace cannot be changed by a tool call. The scout uses its normal zzpi role profile and stores sessions locally. If the built-in preferred model is unavailable, set the role's model explicitly; there is no interactive parent model to fall back to. The reply includes the capped report as text and in `structuredContent`, alongside status, model, timing, and token and estimated cost totals by provider and model when available.
+
+Only enable this server for clients you trust to run that scout profile and spend its provider budget. `--cwd` sets the default directory, not a filesystem sandbox. The scout's tools can access files outside it, and trusted local profile customizations can grant additional capabilities. Rust-analyzer lookup is not enabled in this headless mode. No implementation or other subagent tool is exported.
+
 ## Batched scout lookups
 
 The scout can use [codemode](codemode.md) by default, including when called by a vetting lens. For overlapping searches it can run `tools.grep` calls in parallel, deduplicate `path:line` hits, and return only the relevant anchors and snippets. Direct `read` and `grep` are still available for focused lookups. Batching can reduce the tool output sent back to the scout; it does not necessarily save a turn compared with parallel direct calls.

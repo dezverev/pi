@@ -31,6 +31,8 @@ import {
 	signInMcpServer,
 } from "./runtime.ts";
 
+export { runSubagentsMcpCommand } from "../../core/subagents/readsubagent-mcp-command.ts";
+
 const HELP = `${chalk.bold("Usage:")}
   ${APP_NAME} mcp add <server> [options] -- <command> [args...]
   ${APP_NAME} mcp add <server> [options] --url <url>

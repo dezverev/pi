@@ -343,6 +343,8 @@ export interface PromptOptions {
 	expandPromptTemplates?: boolean;
 	/** Image attachments */
 	images?: ImageContent[];
+	/** Prevent dispatch if the caller cancels before asynchronous prompt preparation completes. */
+	preflightSignal?: AbortSignal;
 	/** When streaming, how to queue the message: "steer" (interrupt) or "followUp" (wait). Required if streaming. */
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
@@ -2285,6 +2287,7 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		options?.preflightSignal?.throwIfAborted();
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
 			return;
@@ -2349,6 +2352,7 @@ export class AgentSession {
 		} finally {
 			this._promptPreflightCount--;
 		}
+		options?.preflightSignal?.throwIfAborted();
 		if (!trigger) return;
 		if (goalSignal?.aborted) {
 			options?.preflightResult?.("handled");
@@ -2379,6 +2383,7 @@ export class AgentSession {
 			options?.source ?? "interactive",
 			this.isStreaming ? options?.streamingBehavior : undefined,
 		);
+		options?.preflightSignal?.throwIfAborted();
 		if (!processedInput) {
 			preflightResult?.("handled");
 			return undefined;

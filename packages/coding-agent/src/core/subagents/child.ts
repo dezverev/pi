@@ -23,6 +23,7 @@ export interface ChildEnvironment {
 	model?: Model<Api>;
 	persist: boolean;
 	blockImages: boolean;
+	blockToolImages?: boolean;
 	appendUsage: AppendUsageHandler;
 }
 
@@ -75,6 +76,7 @@ export async function runChildAgent(
 			signal,
 		});
 		const { agentDir, modelRuntime, settingsManager } = services;
+		if (environment.blockToolImages) settingsManager.applyOverrides({ images: { blockImages: true } });
 		const model = selectModel(
 			task.name,
 			getSubagentModels(task.name, modelRuntime),
@@ -170,7 +172,11 @@ export async function runChildAgent(
 				session.getCallableToolNames().length === 0 &&
 				loader.getAgentsFiles().agentsFiles.length === 0 &&
 				loader.getExtensions().extensions.every((extension) => extension.path.startsWith("builtin:"));
-			await session.prompt(task.prompt, { expandPromptTemplates: false, images: task.images });
+			await session.prompt(task.prompt, {
+				expandPromptTemplates: false,
+				images: task.images,
+				preflightSignal: signal,
+			});
 			const details = {
 				...activity.snapshot(),
 				sessionFile: session.sessionFile,

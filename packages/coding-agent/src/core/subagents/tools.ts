@@ -6,7 +6,7 @@ import {
 	renderSubagentResult,
 	type SubagentDisplayDetails,
 } from "../../modes/interactive/components/subagent-tool-renderer.ts";
-import { defineTool } from "../extensions/types.ts";
+import { defineTool, type ToolDefinition } from "../extensions/types.ts";
 import type { ToolDef } from "../tools/index.ts";
 import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
 import { createImplementationTool } from "./implementation.ts";
@@ -59,51 +59,64 @@ const SCOPE = {
 	),
 };
 
+const readSubagentParameters = Type.Object({
+	question: Type.String({
+		minLength: 1,
+		description: "A bounded source orientation or factual question, not a diagnosis request.",
+	}),
+	...SCOPE,
+	lineRanges: Type.Optional(Type.Array(Type.String({ description: "File and lines, e.g. src/main.ts:10-50." }))),
+	maxReportChars: Type.Optional(
+		Type.Integer({ minimum: 1, description: "Parent-visible report cap (at most 16,000)." }),
+	),
+});
+
+type ReadSubagentDetails = Partial<Omit<ChildResult, "text" | "status">> & {
+	status: ChildResult["status"] | "running";
+};
+
+export function createReadSubagentTool(environment: () => ChildEnvironment) {
+	return {
+		name: "readsubagent",
+		label: "Read Subagent",
+		description:
+			"Use first to map unfamiliar code or plan focused reads, including source orientation before debugging. Ask for factual file, symbol, and line anchors, not diagnosis, review, correctness judgments, or implementation plans.",
+		promptSnippet: "Get a factual read plan and cited anchors before exploring unfamiliar code",
+		promptGuidelines: [
+			"Use readsubagent first for initial context in unfamiliar repo areas, including at the start of a debugging task. Before broad parent reads or searches, ask a narrow source question such as 'Which files and symbols own this state and where are the normal update paths?' Request the smallest exact ranges to read next and what can be skipped.",
+			"Give readsubagent a bounded question with known paths, symbols, search terms, and the desired output. Ask a narrower follow-up if the answer is vague. Do not read large files in chunks just to learn their layout. Read directly for exact text, quotes, edit ranges, images, correctness checks, or final verification. A one-shot listing or search is fine when it has a clear next action.",
+			"Keep diagnosis and diagnostic evidence with the parent or debugger. Leave code changes and Git mutations to the parent. Never give readsubagent logs, stack traces, test failure output, or runtime captures. Finding where ordinary code lives is not diagnosing why it failed.",
+		],
+		parameters: readSubagentParameters,
+		async execute(
+			_id,
+			{ question, cwd, maxReportChars, ...scope },
+			signal,
+			onUpdate,
+		): Promise<AgentToolResult<ReadSubagentDetails>> {
+			const run = await runChildAgent(
+				{
+					name: "readsubagent",
+					cwd,
+					instructions: SCOUT_PROMPT,
+					prompt: `Question:\n${question}\n\nScope and output preferences: ${JSON.stringify(scope)}\n\nGive the shortest useful answer with repository-relative paths and lines; omit raw tool dumps.`,
+				},
+				environment(),
+				signal,
+				(activity) => onUpdate?.(textResult(formatChildProgress(activity), { ...activity, status: "running" })),
+			);
+			return reportResult(run, Math.min(16_000, maxReportChars ?? 16_000));
+		},
+		renderCall: (args, theme) =>
+			renderSubagentCall("readsubagent", pathScope(args, "no path"), args?.question, theme),
+		renderResult: (result, options, theme, context) =>
+			renderSubagentResult("readsubagent", result, options, theme, context),
+	} satisfies ToolDefinition<typeof readSubagentParameters, ReadSubagentDetails>;
+}
+
 export function createSubagentTools(environment: () => ChildEnvironment): ToolDef[] {
 	return [
-		defineTool({
-			name: "readsubagent",
-			label: "Read Subagent",
-			description:
-				"Use first to map unfamiliar code or plan focused reads, including source orientation before debugging. Ask for factual file, symbol, and line anchors, not diagnosis, review, correctness judgments, or implementation plans.",
-			promptSnippet: "Get a factual read plan and cited anchors before exploring unfamiliar code",
-			promptGuidelines: [
-				"Use readsubagent first for initial context in unfamiliar repo areas, including at the start of a debugging task. Before broad parent reads or searches, ask a narrow source question such as 'Which files and symbols own this state and where are the normal update paths?' Request the smallest exact ranges to read next and what can be skipped.",
-				"Give readsubagent a bounded question with known paths, symbols, search terms, and the desired output. Ask a narrower follow-up if the answer is vague. Do not read large files in chunks just to learn their layout. Read directly for exact text, quotes, edit ranges, images, correctness checks, or final verification. A one-shot listing or search is fine when it has a clear next action.",
-				"Keep diagnosis and diagnostic evidence with the parent or debugger. Leave code changes and Git mutations to the parent. Never give readsubagent logs, stack traces, test failure output, or runtime captures. Finding where ordinary code lives is not diagnosing why it failed.",
-			],
-			parameters: Type.Object({
-				question: Type.String({
-					minLength: 1,
-					description: "A bounded source orientation or factual question, not a diagnosis request.",
-				}),
-				...SCOPE,
-				lineRanges: Type.Optional(
-					Type.Array(Type.String({ description: "File and lines, e.g. src/main.ts:10-50." })),
-				),
-				maxReportChars: Type.Optional(
-					Type.Integer({ minimum: 1, description: "Parent-visible report cap (at most 16,000)." }),
-				),
-			}),
-			async execute(_id, { question, cwd, maxReportChars, ...scope }, signal, onUpdate) {
-				const run = await runChildAgent(
-					{
-						name: "readsubagent",
-						cwd,
-						instructions: SCOUT_PROMPT,
-						prompt: `Question:\n${question}\n\nScope and output preferences: ${JSON.stringify(scope)}\n\nGive the shortest useful answer with repository-relative paths and lines; omit raw tool dumps.`,
-					},
-					environment(),
-					signal,
-					(activity) => onUpdate?.(textResult(formatChildProgress(activity), { ...activity, status: "running" })),
-				);
-				return reportResult(run, Math.min(16_000, maxReportChars ?? 16_000));
-			},
-			renderCall: (args, theme) =>
-				renderSubagentCall("readsubagent", pathScope(args, "no path"), args?.question, theme),
-			renderResult: (result, options, theme, context) =>
-				renderSubagentResult("readsubagent", result, options, theme, context),
-		}),
+		defineTool(createReadSubagentTool(environment)),
 		defineTool({
 			name: "vettingagents",
 			label: "Vetting Agents",
@@ -308,7 +321,9 @@ function pathScope(args: { path?: string; paths?: string[] } | undefined, fallba
 	return args?.path || (args?.paths?.length ? `${args.paths.length} paths` : fallback);
 }
 
-function textResult<T = undefined>(text: string, details?: T) {
+function textResult<T>(text: string, details: T): { content: [{ type: "text"; text: string }]; details: T };
+function textResult(text: string): { content: [{ type: "text"; text: string }]; details: undefined };
+function textResult<T>(text: string, details?: T) {
 	return { content: [{ type: "text" as const, text }], details };
 }
 

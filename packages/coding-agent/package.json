@@ -47,6 +47,7 @@
 		"@earendil-works/pi-codemode": "1.7.7",
 		"@earendil-works/pi-mcp": "1.7.7",
 		"@earendil-works/pi-tui": "1.7.7",
+		"@modelcontextprotocol/sdk": "1.32.2",
 		"@silvia-odwyer/photon-node": "0.3.4",
 		"brace-expansion": "5.0.12",
 		"chalk": "6.0.0",

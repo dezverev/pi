@@ -662,9 +662,10 @@ export async function main(args: string[], options?: MainOptions) {
 		return;
 	}
 
-	if (args[0] === "mcp") {
-		const { runMcpCommand } = await loadMcpCommand();
-		process.exitCode = await runMcpCommand(args.slice(1), { cwd, agentDir });
+	if (args[0] === "mcp" || args[0] === "subagents-mcp") {
+		const { runMcpCommand, runSubagentsMcpCommand } = await loadMcpCommand();
+		const runCommand = args[0] === "mcp" ? runMcpCommand : runSubagentsMcpCommand;
+		process.exitCode = await runCommand(args.slice(1), { cwd, agentDir });
 		return;
 	}
 

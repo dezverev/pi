@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Use the read subagent from other MCP clients](docs/subagents.md#use-the-scout-from-another-mcp-client):** A single local server entry lets clients such as Claude Code use zzpi's existing `readsubagent` profile and receive its report and usage totals.
+
+### Added
+
+- Added opt-in `zzpi subagents-mcp --cwd <directory>` to expose `readsubagent` and its usage receipt to local MCP clients.
+
 ## [1.7.7] - 2026-12-11
 
 ### Fixed
