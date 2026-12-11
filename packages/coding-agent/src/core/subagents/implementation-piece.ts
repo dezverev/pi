@@ -24,7 +24,6 @@ export type ImplementationPieceReportParseFailureCode =
 	| "confidence-not-after-status"
 	| "confidence-heading-format"
 	| "confidence-value-format"
-	| "confidence-extra-content"
 	| "completed-below-threshold"
 	| "completed-has-low-confidence-sections"
 	| "low-confidence-reason-missing"
@@ -36,7 +35,7 @@ export type ImplementationPieceReportParseFailureCode =
 	| "clarifications-duplicate"
 	| "clarifications-heading-format"
 	| "clarifications-empty"
-	| "clarifications-not-actionable";
+	| "clarifications-not-substantive";
 
 export interface ImplementationPieceReportParseFailure {
 	readonly code: ImplementationPieceReportParseFailureCode;
@@ -201,40 +200,41 @@ function parseConfidenceStage(markdown: string): StageResult<ParsedConfidenceSta
 	if (lines[confidenceHeading]?.trim() !== "## Confidence") {
 		return parseFailure("format", "confidence-heading-format", "Confidence heading must be exactly `## Confidence`.");
 	}
-	const match = /^(0|[1-9]\d?|100)%$/.exec(lines[confidenceHeading + 1]?.trim() ?? "");
+	const match = /^(0|[1-9]\d?|100)%?$/.exec(lines[confidenceHeading + 1]?.trim() ?? "");
 	if (!match) {
 		return parseFailure(
 			"format",
 			"confidence-value-format",
-			"Confidence must be one integer percentage from `0%` through `100%`.",
-		);
-	}
-	let nextContent = confidenceHeading + 2;
-	while (nextContent < lines.length && !lines[nextContent]?.trim()) nextContent += 1;
-	if (nextContent < lines.length && normalizeLevelTwoHeading(lines[nextContent] ?? "") === undefined) {
-		return parseFailure(
-			"format",
-			"confidence-extra-content",
-			"Confidence value must be followed by a level-two section heading.",
+			"Confidence must be one integer percentage from `0` through `100`, optionally followed by `%`.",
 		);
 	}
 	return { ok: true, value: { confidence: Number(match[1]), lines, status } };
 }
 
-function isSubstantiveReportText(value: string | undefined, kind: "reason" | "clarification"): value is string {
-	if (!value || value.length < 12) return false;
+function isSubstantiveClarification(value: string): boolean {
+	const placeholder =
+		/^(?:(?:n a|na|none|no clarifications? (?:is |are )?(?:needed|required))(?: at this time| for now)?|not applicable|nothing(?: to clarify)?|placeholder|tbd|to be determined|unknown)$/;
+	return value
+		.normalize("NFKC")
+		.toLowerCase()
+		.replace(/^[ \t]*(?:[-+*]|\d+[.)])[ \t]+(?:\[[ x]\][ \t]+)?/gm, "")
+		.split(/\n|[.!?;][ \t]+/)
+		.some((part) => {
+			const normalized = part.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+			return normalized !== "" && !placeholder.test(normalized);
+		});
+}
+
+function isSubstantiveLowConfidenceReason(value: string): boolean {
+	if (value.length < 12) return false;
 	const normalized = value
 		.toLowerCase()
 		.replace(/[^a-z0-9]+/g, " ")
 		.trim();
 	if (normalized.split(/\s+/).filter(Boolean).length < 3) return false;
 	if (/^(?:n a|none|not applicable|nothing|placeholder|tbd)(?:\b|$)/.test(normalized)) return false;
-	if (kind === "reason") {
-		if (/^(?:no reason|reason (?:is )?unknown|unknown reason)(?:\b|$)/.test(normalized)) return false;
-		return true;
-	}
-	if (/^(?:no|none|unknown)(?:\b|$)/.test(normalized)) return false;
-	return value.includes("?") || /\b(?:choose|clarify|confirm|decide|determine|provide|specify)\b/i.test(value);
+	if (/^(?:no reason|reason (?:is )?unknown|unknown reason)(?:\b|$)/.test(normalized)) return false;
+	return true;
 }
 
 function parseRequiredReportSection(options: {
@@ -306,7 +306,7 @@ export function diagnoseImplementationPieceReport(markdown: string): Implementat
 		missingCode: "low-confidence-reason-missing",
 	});
 	if (!reasonResult.ok) return reasonResult;
-	if (!isSubstantiveReportText(reasonResult.value, "reason")) {
+	if (!isSubstantiveLowConfidenceReason(reasonResult.value)) {
 		return parseFailure(
 			"semantic",
 			"low-confidence-reason-not-substantive",
@@ -323,11 +323,11 @@ export function diagnoseImplementationPieceReport(markdown: string): Implementat
 		missingCode: "clarifications-missing",
 	});
 	if (!clarificationResult.ok) return clarificationResult;
-	if (!isSubstantiveReportText(clarificationResult.value, "clarification")) {
+	if (!isSubstantiveClarification(clarificationResult.value)) {
 		return parseFailure(
 			"semantic",
-			"clarifications-not-actionable",
-			"Clarifications needed must ask a concrete question or request a specific parent decision.",
+			"clarifications-not-substantive",
+			"Clarifications needed must contain substantive text rather than only placeholders or punctuation.",
 		);
 	}
 	return {

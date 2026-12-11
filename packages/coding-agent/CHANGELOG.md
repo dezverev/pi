@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed implementation subagent handoff reports being rejected for a missing `%`, summary prose without a heading, or a concrete clarification request phrased without specific keywords.
+
 ## [1.7.6] - 2026-12-11
 
 ### New Features
