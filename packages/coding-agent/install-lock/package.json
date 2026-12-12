@@ -1,10 +1,10 @@
 {
 	"name": "@dezverev/zzpi-install",
-	"version": "1.7.8",
+	"version": "1.8.0",
 	"private": true,
 	"description": "Lockfile root for pinned zzpi installs.",
 	"dependencies": {
-		"@dezverev/zzpi": "1.7.8"
+		"@dezverev/zzpi": "1.8.0"
 	},
 	"overrides": {
 		"protobufjs": "7.6.6"
