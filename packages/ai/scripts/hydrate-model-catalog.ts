@@ -3,7 +3,10 @@
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { OPENAI_MID_CONVO_EFFORT_MODEL_IDS } from "../catalog/families/openai.ts";
+import {
+	OPENAI_LONG_CONTEXT_INPUT_THRESHOLD,
+	OPENAI_MID_CONVO_EFFORT_MODEL_IDS,
+} from "../catalog/families/openai.ts";
 import {
 	createModelDataManifest,
 	groupProviderModelData,
@@ -50,6 +53,17 @@ function mergeOpenAiResponses(catalog: Record<string, unknown>, input: unknown):
 			if (!OPENAI_MID_CONVO_EFFORT_MODEL_IDS.has(model.id)) continue;
 			if (responses.has(model.id)) throw new Error(`Duplicate OpenAI Responses model: ${provider}/${model.id}`);
 			responses.set(model.id, model);
+		}
+		// The current pin predates 6.3 Astra. The source catalog matches the pinned 6.2 Astra
+		// records except for ID, name and Azure's context cap. Prefer a published 6.3 record.
+		const astra62 = responses.get("gpt-6.2-astra");
+		if (astra62 && !responses.has("gpt-6.3-astra")) {
+			responses.set("gpt-6.3-astra", {
+				...astra62,
+				id: "gpt-6.3-astra",
+				name: "GPT-6.3 Astra",
+				contextWindow: OPENAI_LONG_CONTEXT_INPUT_THRESHOLD,
+			});
 		}
 		for (const id of OPENAI_MID_CONVO_EFFORT_MODEL_IDS) {
 			if (!responses.has(id)) throw new Error(`Missing OpenAI Responses model: ${provider}/${id}`);

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- GPT-6.3 Astra (`gpt-6.3-astra`) is selectable on OpenAI and OpenAI Codex. Provider defaults are unchanged.
+
 ## [1.8.0] - 2026-12-12
 
 ### New Features

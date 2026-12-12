@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Backported GPT-6.3 Astra (`gpt-6.3-astra`) for OpenAI and OpenAI Codex from [upstream Pi](https://github.com/earendil-works/pi/commit/03808d77c7).
+
 ## [1.8.0] - 2026-12-12
 
 ## [1.7.8] - 2026-12-11

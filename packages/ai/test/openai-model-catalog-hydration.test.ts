@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { OPENAI_MID_CONVO_EFFORT_MODEL_IDS } from "../catalog/families/openai.ts";
+import { OPENAI_LONG_CONTEXT_INPUT_THRESHOLD, OPENAI_MID_CONVO_EFFORT_MODEL_IDS } from "../catalog/families/openai.ts";
 import { hydrateModelCatalog } from "../scripts/hydrate-model-catalog.ts";
 
 const providers = {
@@ -75,9 +75,40 @@ describe("fork Responses catalog hydration", () => {
 			JSON.parse(readFileSync(join(root, `src/providers/data/${provider}.json`), "utf8"));
 		expect(hydrated("openai")["openai-responses"]["chat:gpt-6-sol"].contextWindow).toBe(4096);
 		expect(hydrated("openai")["openai-responses"]["chat:gpt-6.2-astra"].contextWindow).toBe(4096);
+		expect(hydrated("openai")["openai-responses"]["chat:gpt-6.3-astra"]).toEqual(
+			overlay.openai.find((model) => model.id === "gpt-6.3-astra"),
+		);
 		expect(hydrated("openai")["openai-responses"]["chat:unlisted"]).toBeUndefined();
 		expect(hydrated("azure")["openai-completions"]["chat:deepseek"].contextWindow).toBe(2048);
 		expect(hydrated("qwen")["openai-completions"]["chat:qwen"].contextWindow).toBe(2048);
+	});
+
+	it("synthesizes only a missing GPT-6.3 Astra from the pinned GPT-6.2 record", () => {
+		for (const provider of Object.keys(providers)) {
+			overlay[provider] = overlay[provider].filter((model) => model.id !== "gpt-6.3-astra");
+		}
+		writeFileSync(overlayPath, JSON.stringify(overlay));
+		hydrateModelCatalog(root, basePath, { openAiCatalogPath: overlayPath });
+
+		for (const [provider, api] of Object.entries(providers)) {
+			const hydrated = JSON.parse(readFileSync(join(root, `src/providers/data/${provider}.json`), "utf8"));
+			const previous = overlay[provider].find((model) => model.id === "gpt-6.2-astra");
+			expect(previous).toBeDefined();
+			expect(hydrated[api]["chat:gpt-6.3-astra"]).toEqual({
+				...previous!,
+				id: "gpt-6.3-astra",
+				name: "GPT-6.3 Astra",
+				contextWindow: OPENAI_LONG_CONTEXT_INPUT_THRESHOLD,
+			});
+		}
+	});
+
+	it("rejects a required GPT-6.2 Astra even when GPT-6.3 Astra is present", () => {
+		overlay.openai = overlay.openai.filter((model) => model.id !== "gpt-6.2-astra");
+		writeFileSync(overlayPath, JSON.stringify(overlay));
+		expect(() => hydrateModelCatalog(root, basePath, { openAiCatalogPath: overlayPath })).toThrow(
+			"Missing OpenAI Responses model: openai/gpt-6.2-astra",
+		);
 	});
 
 	it("rejects a required Codex model listed on the wrong API", () => {
