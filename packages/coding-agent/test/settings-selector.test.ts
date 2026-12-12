@@ -89,6 +89,21 @@ describe("SettingsSelectorComponent", () => {
 		expect(onUseImplementationSubagentChange.mock.calls).toEqual([[false]]);
 	});
 
+	it("cycles through all implementation guidance levels", () => {
+		const onImplementationGuidanceChange = vi.fn();
+		const config = {
+			implementationGuidance: "low",
+			availableDefaultModels: [],
+		} as unknown as SettingsConfig;
+		const callbacks = { onImplementationGuidanceChange } as unknown as SettingsCallbacks;
+		const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+		list.selectItem("implementation-guidance");
+
+		for (let i = 0; i < 3; i++) list.handleInput("\r");
+
+		expect(onImplementationGuidanceChange.mock.calls.flat()).toEqual(["medium", "high", "low"]);
+	});
+
 	it("cycles through share destinations", () => {
 		const onSessionShareDestinationChange = vi.fn();
 		const config = {

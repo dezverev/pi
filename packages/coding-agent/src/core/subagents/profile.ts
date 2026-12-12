@@ -14,6 +14,7 @@ import { findExactModelReferenceMatch } from "../model-resolver.ts";
 import { ModelRuntime } from "../model-runtime.ts";
 import { SettingsManager } from "../settings-manager.ts";
 import type { SubagentName } from "./names.ts";
+import { readProjectSubagentModel, writeProjectSubagentModel } from "./project-model.ts";
 
 interface SubagentProfileOptions {
 	name: SubagentName;
@@ -28,50 +29,59 @@ export interface SubagentModelChoice {
 	model?: Model<Api>;
 }
 
-const AUTOMATIC_MODEL = "Use automatic model selection";
+export type SubagentModelScope = "project" | "global";
 
 export function describeSubagentProfile({ name, cwd, parentAgentDir }: SubagentProfileOptions): string {
 	const agentDir = join(parentAgentDir, "subagents", name);
 	const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
 	checkProfileErrors(settings);
-	const model = [settings.getDefaultProvider(), settings.getDefaultModel()].filter(Boolean).join("/") || "automatic";
-	return `${name} config: ${join(agentDir, "settings.json")} · model: ${model} · thinking: ${settings.getDefaultThinkingLevel() ?? `default (${DEFAULT_THINKING_LEVEL})`}`;
+	const project = readProjectSubagentModel(cwd, name);
+	const global = [settings.getDefaultProvider(), settings.getDefaultModel()].filter(Boolean).join("/");
+	const model = project ? `${project.provider}/${project.model}` : global || "automatic";
+	const scope = project ? "project" : global ? "global" : "automatic";
+	return `${name} config: ${join(agentDir, "settings.json")} · model: ${model} · scope: ${scope} · thinking: ${settings.getDefaultThinkingLevel() ?? `default (${DEFAULT_THINKING_LEVEL})`}`;
 }
 
-/** Pick and save a child profile's default model without changing the parent session. */
+/** Pick and save a child model in project or global scope without changing the parent session. */
 export async function configureSubagentModel(
 	options: SubagentProfileOptions,
 	reference: string,
+	scope: SubagentModelScope = "project",
 	pick?: (title: string, choices: SubagentModelChoice[]) => Promise<string | undefined>,
 ): Promise<string | undefined> {
 	const { name, cwd, parentAgentDir } = options;
-	if (!reference && !pick) throw new Error(`Use /${name} model <provider/model> or /${name} model default.`);
+	const command = scope === "project" ? "model" : "globalmodel";
+	if (!reference && !pick) throw new Error(`Use /${name} ${command} <provider/model> or /${name} ${command} default.`);
 
 	const agentDir = join(parentAgentDir, "subagents", name);
 	const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
 	checkProfileErrors(settings);
-	if (reference === "default") return persistModel(name, settings);
+	if (reference === "default") return persistModel(name, cwd, settings, scope);
 
 	const { modelRuntime } = await loadSubagentProfile(options, settings);
 	const models = getSubagentModels(name, modelRuntime);
 	if (reference) {
 		const model = findExactModelReferenceMatch(reference, models);
 		if (!model) throw new Error(`${name}: model "${reference}" is not available in the child profile.`);
-		return persistModel(name, settings, model);
+		return persistModel(name, cwd, settings, scope, model);
 	}
 
 	const choices = new Map(models.map((model) => [`${model.provider}/${model.id}`, model]));
-	const current = `${settings.getDefaultProvider()}/${settings.getDefaultModel()}`;
+	const project = scope === "project" ? readProjectSubagentModel(cwd, name) : undefined;
+	const current = project
+		? `${project.provider}/${project.model}`
+		: `${settings.getDefaultProvider()}/${settings.getDefaultModel()}`;
 	const labels = [...choices.keys()].sort((a, b) => a.localeCompare(b));
 	if (choices.has(current)) labels.unshift(...labels.splice(labels.indexOf(current), 1));
 	if (labels.length === 0) throw new Error(`${name}: no available models in the child profile.`);
-	const selected = await pick?.(`Select model for ${name}`, [
+	const reset = scope === "project" ? "Use global default" : "Use automatic model selection";
+	const selected = await pick?.(`Select ${scope} model for ${name}`, [
 		...labels.map((reference) => ({ reference, model: choices.get(reference) })),
-		{ reference: AUTOMATIC_MODEL },
+		{ reference: reset },
 	]);
-	if (selected === AUTOMATIC_MODEL) return persistModel(name, settings);
+	if (selected === reset) return persistModel(name, cwd, settings, scope);
 	const model = selected ? choices.get(selected) : undefined;
-	return model ? persistModel(name, settings, model) : undefined;
+	return model ? persistModel(name, cwd, settings, scope, model) : undefined;
 }
 
 /** Set the role default, independent of model availability and of the parent session's thinking level. */
@@ -97,13 +107,25 @@ export async function configureSubagentThinking(
 	return `${name} thinking: ${level ?? `default (${DEFAULT_THINKING_LEVEL})`} (role default saved for future runs)`;
 }
 
-async function persistModel(name: SubagentName, settings: SettingsManager, model?: Model<Api>): Promise<string> {
+async function persistModel(
+	name: SubagentName,
+	cwd: string,
+	settings: SettingsManager,
+	scope: SubagentModelScope,
+	model?: Model<Api>,
+): Promise<string> {
+	if (scope === "project") {
+		writeProjectSubagentModel(cwd, name, model ? { provider: model.provider, model: model.id } : undefined);
+		return model
+			? `${name} project model: ${model.provider}/${model.id} (saved for this project)`
+			: `${name} project model: default (override removed; uses global or automatic selection)`;
+	}
 	settings.setDefaultModelAndProvider(model?.provider, model?.id);
 	await settings.flush();
 	checkProfileErrors(settings);
 	return model
-		? `${name} model: ${model.provider}/${model.id} (saved for future runs)`
-		: `${name} model: automatic selection (saved for future runs)`;
+		? `${name} global model: ${model.provider}/${model.id} (saved in the role profile)`
+		: `${name} global model: default (automatic selection saved in the role profile)`;
 }
 
 /** Load the same trusted role resources and credentials for model selection and child execution. */

@@ -15,7 +15,7 @@ import { Value } from "typebox/value";
 import { VERSION } from "../../config.ts";
 import type { UsageRecord } from "../extensions/index.ts";
 import { combineUsage } from "../usage-totals.ts";
-import type { ChildEnvironment } from "./child.ts";
+import type { ChildEnvironment, ChildModelResolutionFailure } from "./child.ts";
 import {
 	createImplementationTool,
 	type ImplementationHandoff,
@@ -325,7 +325,7 @@ async function handleReadCall(
 						.map((part) => (part.type === "text" ? part.text : ""))
 						.join("\n")
 						.slice(0, MAX_TEXT_CHARS)
-				: `readsubagent ${status} while using Pi's local scout profile and sessions.`;
+				: executionFailureReport("readsubagent", "scout", status, details.modelResolutionFailure);
 		return scoutResponse(report, status, details.durationMs ?? performance.now() - startedAt, records, details.model);
 	} catch {
 		return scoutResponse(
@@ -411,7 +411,12 @@ async function handleImplementationCall(
 		}
 		const { documentError: _documentError, ledgerError: _ledgerError, ...safeHandoff } = handoff;
 		return implementationResponse(
-			`implementationsubagent ${executionStatus} while using Pi's local implementation profile and sessions.`,
+			executionFailureReport(
+				"implementationsubagent",
+				"implementation",
+				executionStatus,
+				result.details.modelResolutionFailure,
+			),
 			executionStatus,
 			durationMs,
 			records,
@@ -429,6 +434,28 @@ async function handleImplementationCall(
 			performance.now() - startedAt,
 			records,
 		);
+	}
+}
+
+function executionFailureReport(
+	role: "readsubagent" | "implementationsubagent",
+	profile: "scout" | "implementation",
+	status: string,
+	failure?: ChildModelResolutionFailure,
+): string {
+	const neutral = `${role} ${status} while using Pi's local ${profile} profile and sessions.`;
+	if (status !== "failed") return neutral;
+	switch (failure) {
+		case "invalid-project-model":
+			return `${role} failed because its project model configuration is invalid. Repair .zzpi/subagents/${role}.json or run /${role} model default.`;
+		case "unavailable-project-model":
+			return `${role} failed because its configured project model is unavailable. Update the project choice with /${role} model or run /${role} model default.`;
+		case "unavailable-global-model":
+			return `${role} failed because its configured global model is unavailable. Update or reset /${role} globalmodel.`;
+		case "no-available-model":
+			return `${role} failed because no model is available. Configure an available model with /${role} globalmodel.`;
+		default:
+			return neutral;
 	}
 }
 

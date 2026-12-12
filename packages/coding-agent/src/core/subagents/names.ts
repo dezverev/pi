@@ -8,7 +8,7 @@ export const SUBAGENT_NAMES = [
 export type SubagentName = (typeof SUBAGENT_NAMES)[number];
 
 export function subagentArgumentHint(name: SubagentName): string {
-	return `[on|off|toggle|status|model [<provider/model>|default]|thinking [<level>|default]${name === "readsubagent" ? "|rust [on|off|status]" : name === "implementationsubagent" ? "|config" : ""}]`;
+	return `[on|off|toggle|status|model [<provider/model>|default]|globalmodel [<provider/model>|default]|thinking [<level>|default]${name === "readsubagent" ? "|rust [on|off|status]" : name === "implementationsubagent" ? "|config" : ""}]`;
 }
 
 export function subagentName(name: string): SubagentName | undefined {

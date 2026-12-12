@@ -515,6 +515,24 @@
       "description": "Load implementationsubagent at startup and on /reload. Agent-directory setting only.",
       "default": true
     },
+    "implementationGuidance": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "low"
+        },
+        {
+          "type": "string",
+          "const": "medium"
+        },
+        {
+          "type": "string",
+          "const": "high"
+        }
+      ],
+      "description": "Implementation detail guidance for the parent. Agent-directory setting only.",
+      "default": "medium"
+    },
     "defaultTools": {
       "type": "array",
       "items": {

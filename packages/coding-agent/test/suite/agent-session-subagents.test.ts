@@ -99,6 +99,7 @@ describe("built-in subagents", () => {
 	}
 
 	async function start(options?: {
+		cwd?: string;
 		persist?: boolean;
 		sessionManager?: SessionManager;
 		settingsManager?: SettingsManager;
@@ -107,9 +108,10 @@ describe("built-in subagents", () => {
 		excludeTools?: string[];
 		extensions?: InlineExtension[];
 	}) {
+		const cwd = options?.cwd ?? root;
 		const settingsManager = options?.settingsManager ?? SettingsManager.inMemory();
 		const resourceLoader = new DefaultResourceLoader({
-			cwd: root,
+			cwd,
 			agentDir,
 			settingsManager,
 			noExtensions: true,
@@ -119,11 +121,9 @@ describe("built-in subagents", () => {
 		await resourceLoader.reload();
 		const sessionManager =
 			options?.sessionManager ??
-			(options?.persist
-				? SessionManager.create(root, join(root, "parent-sessions"))
-				: SessionManager.inMemory(root));
+			(options?.persist ? SessionManager.create(cwd, join(cwd, "parent-sessions")) : SessionManager.inMemory(cwd));
 		const { session } = await createAgentSession({
-			cwd: root,
+			cwd,
 			agentDir,
 			settingsManager,
 			resourceLoader,
@@ -478,7 +478,7 @@ describe("built-in subagents", () => {
 		expect(session.getCallableToolNames()).not.toContain(name);
 		await session.prompt("/implementationsubagent model vetter");
 		await session.prompt("/implementationsubagent config");
-		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("model: faux/vetter"), "info");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("model: faux/vetter · scope: project"), "info");
 		await session.prompt("/implementation-mode toggle");
 		expect(session.getCallableToolNames()).toContain(name);
 		expect(session.messages).toEqual([]);
@@ -594,7 +594,7 @@ describe("built-in subagents", () => {
 					{ stopReason: "toolUse" },
 				),
 			fauxAssistantMessage(
-				"## Status\ncompleted\n\n## Confidence\n85%\n\n## Summary\nWrote and checked export.csv.",
+				"## Status\n\ncompleted\n\n## Confidence\n\n85%\n\n## Summary\nWrote and checked export.csv.",
 			),
 			fauxAssistantMessage("Ready for parent review"),
 		]);
@@ -732,6 +732,7 @@ describe("built-in subagents", () => {
 
 	test("filters the scout picker by provider and display name, then uses its selection only for the scout", async () => {
 		const path = join(profile("readsubagent", "scout", { defaultThinkingLevel: "low" }), "settings.json");
+		const originalGlobal = readFileSync(path, "utf8");
 		const run = await start();
 		const provider = harness.getModel().provider;
 		initTheme("dark");
@@ -743,7 +744,7 @@ describe("built-in subagents", () => {
 				void Promise.resolve(factory(tui, theme, keys, resolve))
 					.then((component) => {
 						const render = () => stripAnsi(component.render(100).join("\n"));
-						expect(render()).toContain("Select model for readsubagent");
+						expect(render()).toContain("Select project model for readsubagent");
 						expect(render()).toContain("Type to filter");
 						expect(render()).toContain(`${provider}/scout`);
 						component.handleInput?.("~");
@@ -760,13 +761,16 @@ describe("built-in subagents", () => {
 		await run.session.bindExtensions({ mode: "tui", uiContext: createTestUiContext({ custom, notify }) });
 
 		await run.session.prompt("/readsubagent model");
-		expect(notify).toHaveBeenCalledWith(`readsubagent model: ${provider}/vetter (saved for future runs)`, "info");
+		expect(notify).toHaveBeenCalledWith(
+			`readsubagent project model: ${provider}/vetter (saved for this project)`,
+			"info",
+		);
 		expect(run.session.model?.id).toBe("parent");
 		expect(run.session.messages).toEqual([]);
-		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
-			defaultProvider: provider,
-			defaultModel: "vetter",
-			defaultThinkingLevel: "low",
+		expect(readFileSync(path, "utf8")).toBe(originalGlobal);
+		expect(JSON.parse(readFileSync(join(root, ".zzpi", "subagents", "readsubagent.json"), "utf8"))).toEqual({
+			provider,
+			model: "vetter",
 		});
 		expect(JSON.parse(readFileSync(join(agentDir, "subagents", "vettingagents", "settings.json"), "utf8"))).toEqual({
 			defaultProvider: provider,
@@ -785,6 +789,85 @@ describe("built-in subagents", () => {
 			details: { status: "completed", model: `${provider}/vetter` },
 		});
 		expect(run.session.model?.id).toBe("parent");
+	});
+
+	test("keeps project models isolated across local, global, redirected-cwd, and reset changes", async () => {
+		const projectA = join(root, "project-a");
+		const projectB = join(root, "project-b");
+		mkdirSync(join(projectA, ".git"), { recursive: true });
+		mkdirSync(join(projectB, ".git"), { recursive: true });
+		const provider = harness.getModel().provider;
+		const globalPath = join(agentDir, "subagents", "readsubagent", "settings.json");
+		const expectScoutModel = async (run: Awaited<ReturnType<typeof start>>, expected: string, cwd?: string) => {
+			run.setResponses([
+				fauxAssistantMessage(
+					[fauxToolCall("readsubagent", { question: "Where is the entry point?", ...(cwd && { cwd }) })],
+					{ stopReason: "toolUse" },
+				),
+				fauxAssistantMessage("See src/index.ts"),
+				fauxAssistantMessage("Scout done"),
+			]);
+			await run.session.prompt("use the scout");
+			expect(getToolResult(run, "readsubagent")).toMatchObject({
+				details: { status: "completed", model: `${provider}/${expected}` },
+			});
+		};
+
+		const firstA = await start({ cwd: projectA });
+		await firstA.session.prompt(`/readsubagent model ${provider}/vetter`);
+		expect(JSON.parse(readFileSync(globalPath, "utf8"))).toMatchObject({
+			defaultProvider: provider,
+			defaultModel: "scout",
+		});
+		await expectScoutModel(firstA, "vetter");
+		firstA.session.dispose();
+
+		const b = await start({ cwd: projectB });
+		await expectScoutModel(b, "scout");
+		await b.session.prompt(`/readsubagent globalmodel ${provider}/parent`);
+		await expectScoutModel(b, "parent");
+		b.session.dispose();
+
+		const secondA = await start({ cwd: projectA });
+		await expectScoutModel(secondA, "vetter", "../project-b");
+		await secondA.session.prompt("/readsubagent model default");
+		expect(existsSync(join(projectA, ".zzpi", "subagents", "readsubagent.json"))).toBe(false);
+		expect(existsSync(join(projectB, ".zzpi", "subagents", "readsubagent.json"))).toBe(false);
+		await expectScoutModel(secondA, "parent");
+	});
+
+	test("does not fall back when a configured project or global model is unavailable", async () => {
+		const provider = harness.getModel().provider;
+		const projectModel = join(root, ".zzpi", "subagents", "readsubagent.json");
+		mkdirSync(join(root, ".zzpi", "subagents"), { recursive: true });
+		writeFileSync(projectModel, JSON.stringify({ provider, model: "missing-project-model" }));
+		const run = await start();
+		const expectUnavailable = async (message: string) => {
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Where is the entry point?" })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("Handled unavailable model"),
+			]);
+			await run.session.prompt("use the scout");
+			const result = getToolResult(run, "readsubagent");
+			expect(result).toMatchObject({ isError: true, details: { status: "failed" } });
+			expect(contentText(result.content)).toContain(message);
+		};
+
+		await expectUnavailable("configured project model faux/missing-project-model");
+		writeFileSync(projectModel, "{ malformed project model");
+		await run.session.prompt(`/readsubagent globalmodel ${provider}/parent`);
+		expect(
+			JSON.parse(readFileSync(join(agentDir, "subagents", "readsubagent", "settings.json"), "utf8")),
+		).toMatchObject({
+			defaultProvider: provider,
+			defaultModel: "parent",
+		});
+		await run.session.prompt("/readsubagent model default");
+		expect(existsSync(projectModel)).toBe(false);
+		profile("readsubagent", "missing-global-model");
+		await expectUnavailable("matching faux/missing-global-model");
 	});
 
 	test.each(SUBAGENT_NAMES)(
@@ -815,7 +898,7 @@ describe("built-in subagents", () => {
 		},
 	);
 
-	test("limits the critic picker to image models, preserves the choice on cancel, and supports reset", async () => {
+	test("limits the critic picker to image models, preserves the choice on cancel, and supports scoped reset", async () => {
 		const path = join(agentDir, "subagents", "visual-critic", "settings.json");
 		const { session } = await start();
 		const original = readFileSync(path, "utf8");
@@ -824,8 +907,16 @@ describe("built-in subagents", () => {
 		await session.bindExtensions({ uiContext: createTestUiContext({ select, notify }) });
 
 		await session.prompt("/visual-critic model");
-		expect(select).toHaveBeenCalledExactlyOnceWith(
-			"Select model for visual-critic",
+		expect(select).toHaveBeenNthCalledWith(
+			1,
+			"Select project model for visual-critic",
+			[`${harness.getModel().provider}/critic`, "Use global default"],
+			undefined,
+		);
+		await session.prompt("/visual-critic globalmodel");
+		expect(select).toHaveBeenNthCalledWith(
+			2,
+			"Select global model for visual-critic",
 			[`${harness.getModel().provider}/critic`, "Use automatic model selection"],
 			undefined,
 		);
@@ -836,6 +927,8 @@ describe("built-in subagents", () => {
 		);
 		expect(readFileSync(path, "utf8")).toBe(original);
 		await session.prompt("/visual-critic model default");
+		expect(readFileSync(path, "utf8")).toBe(original);
+		await session.prompt("/visual-critic globalmodel default");
 		expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({});
 	});
 

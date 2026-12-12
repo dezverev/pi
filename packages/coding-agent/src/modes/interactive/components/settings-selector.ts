@@ -19,6 +19,7 @@ import {
 	type CacheWarmingMode,
 	type DefaultProjectTrust,
 	type FullscreenExitOutput,
+	type ImplementationGuidance,
 	type MermaidRenderingMode,
 	type QuietStartup,
 	type SessionShareDestination,
@@ -71,6 +72,7 @@ export interface SettingsConfig {
 	useReadSubagent: boolean;
 	useVettingAgents: boolean;
 	useImplementationSubagent: boolean;
+	implementationGuidance: ImplementationGuidance;
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	transport: Transport;
@@ -116,6 +118,7 @@ export interface SettingsCallbacks {
 	onUseReadSubagentChange: (enabled: boolean) => void;
 	onUseVettingAgentsChange: (enabled: boolean) => void;
 	onUseImplementationSubagentChange: (enabled: boolean) => void;
+	onImplementationGuidanceChange: (guidance: ImplementationGuidance) => void;
 	onSteeringModeChange: (mode: "all" | "one-at-a-time") => void;
 	onFollowUpModeChange: (mode: "all" | "one-at-a-time") => void;
 	onTransportChange: (transport: Transport) => void;
@@ -516,6 +519,13 @@ export class SettingsSelectorComponent extends Container {
 				description: "Load the implementationsubagent tool (takes effect after /reload)",
 				currentValue: config.useImplementationSubagent ? "true" : "false",
 				values: ["true", "false"],
+			},
+			{
+				id: "implementation-guidance",
+				label: "Implementation guidance",
+				description: "Detail level for implementation handoffs (run /reload to apply)",
+				currentValue: config.implementationGuidance,
+				values: ["low", "medium", "high"],
 			},
 			{
 				id: "steering-mode",
@@ -937,6 +947,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "use-implementation-subagent":
 						callbacks.onUseImplementationSubagentChange(newValue === "true");
+						break;
+					case "implementation-guidance":
+						callbacks.onImplementationGuidanceChange(newValue as ImplementationGuidance);
 						break;
 					case "steering-mode":
 						callbacks.onSteeringModeChange(newValue as "all" | "one-at-a-time");

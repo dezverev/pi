@@ -411,6 +411,36 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("implementationGuidance", () => {
+		it("defaults to medium and ignores project settings", () => {
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ implementationGuidance: "high" }));
+			expect(SettingsManager.create(projectDir, agentDir).getImplementationGuidance()).toBe("medium");
+
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ implementationGuidance: "low" }));
+			expect(SettingsManager.create(projectDir, agentDir).getImplementationGuidance()).toBe("low");
+		});
+
+		it("falls back to medium for invalid raw global values", () => {
+			for (const invalid of ["maximum", 1, true, null, {}]) {
+				writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ implementationGuidance: invalid }));
+				expect(SettingsManager.create(projectDir, agentDir).getImplementationGuidance()).toBe("medium");
+			}
+		});
+
+		it("persists every valid level globally for a fresh manager", async () => {
+			for (const guidance of ["low", "medium", "high"] as const) {
+				const manager = SettingsManager.create(projectDir, agentDir);
+				manager.setImplementationGuidance(guidance);
+				await manager.flush();
+
+				expect(SettingsManager.create(projectDir, agentDir).getImplementationGuidance()).toBe(guidance);
+				expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"))).toEqual({
+					implementationGuidance: guidance,
+				});
+			}
+		});
+	});
+
 	describe("cacheWarming", () => {
 		it("defaults to idle and ignores project settings", () => {
 			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("idle");

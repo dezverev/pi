@@ -2473,7 +2473,7 @@ export class AgentSession {
 			}
 			return true;
 		}
-		const setting = /^(model|thinking)(?:\s|$)/u.exec(action)?.[1];
+		const setting = /^(model|globalmodel|thinking)(?:\s|$)/u.exec(action)?.[1];
 		if (setting) {
 			const runner = this._extensionRunner;
 			const profile = { name, cwd: this._cwd, parentAgentDir: this._subagentAgentDir };
@@ -2490,6 +2490,7 @@ export class AgentSession {
 						: await configureSubagentModel(
 								profile,
 								argument,
+								setting === "globalmodel" ? "global" : "project",
 								ui && ((title, choices) => showSubagentModelPicker(title, choices, ui, this._extensionMode)),
 							);
 				if (message) notify(message);
@@ -4065,18 +4066,21 @@ export class AgentSession {
 		if (!this.settingsManager.getUseImplementationSubagent()) this._unloadedSubagents.add("implementationsubagent");
 		for (const name of this._unloadedSubagents) this._pendingToolNames.delete(name);
 		if (!this._baseToolsOverride) {
-			for (const tool of createSubagentTools(() => ({
-				agentDir: this._subagentAgentDir,
-				allowReadSubagent: !this._unloadedSubagents.has("readsubagent"),
-				excludedTools: this._excludedToolNames,
-				rustSymbols: this.rustSymbols,
-				cwd: this._cwd,
-				model: this.model,
-				persist: this.sessionFile !== undefined,
-				blockImages: this.settingsManager.getBlockImages(),
-				...(this._blockSubagentToolImages ? { blockToolImages: true } : {}),
-				appendUsage: (record) => this._appendUsage(record),
-			}))) {
+			for (const tool of createSubagentTools(
+				() => ({
+					agentDir: this._subagentAgentDir,
+					allowReadSubagent: !this._unloadedSubagents.has("readsubagent"),
+					excludedTools: this._excludedToolNames,
+					rustSymbols: this.rustSymbols,
+					cwd: this._cwd,
+					model: this.model,
+					persist: this.sessionFile !== undefined,
+					blockImages: this.settingsManager.getBlockImages(),
+					...(this._blockSubagentToolImages ? { blockToolImages: true } : {}),
+					appendUsage: (record) => this._appendUsage(record),
+				}),
+				this.settingsManager.getImplementationGuidance(),
+			)) {
 				if (!this._unloadedSubagents.has(tool.name)) this._baseToolDefinitions.set(tool.name, tool);
 			}
 		}

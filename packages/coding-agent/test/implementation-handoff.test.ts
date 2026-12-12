@@ -108,6 +108,22 @@ describe("implementation confidence evidence", () => {
 		});
 	});
 
+	test("accepts blank lines between required headings and values", () => {
+		expect(
+			diagnoseImplementationPieceReport("## Status\n\ncompleted\n\n## Confidence\n \t\n\n85%\n\n## Summary\nDone."),
+		).toEqual({ ok: true, report: { confidence: 85, status: "completed" } });
+	});
+
+	test.each([
+		["## Status\n\n## Confidence\n85%", "status-value-invalid"],
+		["## Status\n\nDone\ncompleted\n## Confidence\n85%", "status-value-invalid"],
+		["## Status\n\ncompleted\nextra\n## Confidence\n85%", "status-extra-content"],
+		["## Status\n\ncompleted\n## Summary\nDone.\n## Confidence\n85%", "confidence-not-after-status"],
+		["## Status\n\ncompleted\n## Confidence\n\n## Summary\n85%", "confidence-value-format"],
+	])("rejects malformed required blocks despite blank lines: %j", (report, code) => {
+		expect(diagnoseImplementationPieceReport(report)).toMatchObject({ ok: false, kind: "format", code });
+	});
+
 	test.each(["85", "85%"])("accepts the bounded confidence value %s followed by plain summary prose", (value) => {
 		expect(
 			diagnoseImplementationPieceReport(

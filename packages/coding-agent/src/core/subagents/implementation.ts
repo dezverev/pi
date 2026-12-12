@@ -7,7 +7,9 @@ import {
 	type SubagentDisplayDetails,
 } from "../../modes/interactive/components/subagent-tool-renderer.ts";
 import { defineTool } from "../extensions/types.ts";
-import { type ChildEnvironment, runChildAgent } from "./child.ts";
+import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
+import type { ImplementationGuidance } from "../settings-schema.ts";
+import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
 import { IMPLEMENTATION_DOC_ROOT, resolveImplementationArtifacts } from "./implementation-docs.ts";
 import {
 	diagnoseImplementationPieceReport,
@@ -17,7 +19,7 @@ import {
 	normalizeImplementationPiece,
 	parseImplementationConfidenceCheckpoints,
 } from "./implementation-piece.ts";
-import { implementationGuidelines, implementationInstructions } from "./implementation-prompt.ts";
+import { getImplementationGuidelines, implementationInstructions } from "./implementation-prompt.ts";
 import { limitReport } from "./report.ts";
 
 const NAME = "implementationsubagent";
@@ -57,6 +59,8 @@ const handoffSchema = Type.Object({
 
 export type ImplementationHandoff = Static<typeof handoffSchema>;
 
+type ImplementationToolDetails = SubagentDisplayDetails & Pick<ChildResult, "modelResolutionFailure">;
+
 export class ImplementationPreflightError extends Error {
 	readonly reason: "busy" | "invalid";
 
@@ -91,15 +95,18 @@ const implementationParams = Type.Object(
 	{ additionalProperties: false },
 );
 
-export function createImplementationTool(environment: () => ChildEnvironment) {
-	return defineTool<typeof implementationParams, SubagentDisplayDetails>({
+export function createImplementationTool(
+	environment: () => ChildEnvironment,
+	guidance: ImplementationGuidance = SETTINGS_DEFAULTS.implementationGuidance,
+) {
+	return defineTool<typeof implementationParams, ImplementationToolDetails>({
 		name: NAME,
 		label: "Implementation Subagent",
 		description:
 			"Delegate each eligible, already-designed implementation piece before editing it yourself. The child edits code and tests within scope and returns a report backed by focused validation, a persistent ledger, and confidence checkpoints.",
 		promptSnippet:
 			"Delegate one already-designed, independently vettable coding piece to a ledger-maintaining implementation worker",
-		promptGuidelines: implementationGuidelines,
+		promptGuidelines: getImplementationGuidelines(guidance),
 		outputSchema: handoffSchema,
 		parameters: implementationParams,
 		async execute(_id, params, signal, onUpdate) {

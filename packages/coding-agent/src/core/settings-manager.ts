@@ -15,6 +15,7 @@ import type {
 	CompactionModelOverride,
 	DefaultProjectTrust,
 	FullscreenExitOutput,
+	ImplementationGuidance,
 	MermaidRenderingMode,
 	PackageSource,
 	QuietStartup,
@@ -37,6 +38,7 @@ export type {
 	DefaultProjectTrust,
 	FullscreenExitOutput,
 	ImageSettings,
+	ImplementationGuidance,
 	MarkdownSettings,
 	MermaidRenderingMode,
 	PackageSource,
@@ -1389,6 +1391,19 @@ export class SettingsManager {
 	setUseImplementationSubagent(enabled: boolean): void {
 		this.globalSettings.useImplementationSubagent = enabled;
 		this.markModified("useImplementationSubagent");
+		this.save();
+	}
+
+	getImplementationGuidance(): ImplementationGuidance {
+		const value: unknown = this.globalSettings.implementationGuidance;
+		return value === "low" || value === "medium" || value === "high"
+			? value
+			: SETTINGS_DEFAULTS.implementationGuidance;
+	}
+
+	setImplementationGuidance(guidance: ImplementationGuidance): void {
+		this.globalSettings.implementationGuidance = guidance;
+		this.markModified("implementationGuidance");
 		this.save();
 	}
 

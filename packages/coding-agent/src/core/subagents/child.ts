@@ -11,6 +11,7 @@ import type { SettingsManager } from "../settings-manager.ts";
 import { type ChildActivity, createChildActivity, recordChildUsage } from "./activity.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
 import { getSubagentModels, loadSubagentProfile } from "./profile.ts";
+import { readProjectSubagentModel } from "./project-model.ts";
 
 import type { RustSymbols } from "./rust-symbols.ts";
 
@@ -27,15 +28,32 @@ export interface ChildEnvironment {
 	appendUsage: AppendUsageHandler;
 }
 
+export type ChildModelResolutionFailure =
+	| "invalid-project-model"
+	| "unavailable-project-model"
+	| "unavailable-global-model"
+	| "no-available-model";
+
 export type ChildResult = ChildActivity & {
 	sessionFile?: string;
 	isolated: boolean;
 	durationMs: number;
 	stopReason?: AssistantMessage["stopReason"];
+	modelResolutionFailure?: ChildModelResolutionFailure;
 } & (
 		| { status: "completed"; text: string }
 		| { status: "failed" | "aborted" | "timeout" | "loop_detected"; text: string }
 	);
+
+class ChildModelResolutionError extends Error {
+	readonly modelResolutionFailure: ChildModelResolutionFailure;
+
+	constructor(modelResolutionFailure: ChildModelResolutionFailure, message: string) {
+		super(message);
+		this.name = "ChildModelResolutionError";
+		this.modelResolutionFailure = modelResolutionFailure;
+	}
+}
 
 interface ChildTask {
 	name: SubagentName;
@@ -81,6 +99,7 @@ export async function runChildAgent(
 			task.name,
 			getSubagentModels(task.name, modelRuntime),
 			settingsManager,
+			readProjectModel(environment.cwd, task.name),
 			environment.model,
 		);
 		activity.selectModel(`${model.provider}/${model.id}`);
@@ -213,14 +232,28 @@ export async function runChildAgent(
 			}
 		}
 	} catch (error) {
-		return {
+		const details = {
 			...activity.snapshot(),
 			isolated: false,
 			durationMs: performance.now() - startedAt,
-			...(signal.aborted
-				? abortResult(timeout)
-				: { status: "failed", text: error instanceof Error ? error.message : String(error) }),
 		};
+		if (signal.aborted) return { ...details, ...abortResult(timeout) };
+		return {
+			...details,
+			status: "failed",
+			text: errorMessage(error),
+			...(error instanceof ChildModelResolutionError
+				? { modelResolutionFailure: error.modelResolutionFailure }
+				: {}),
+		};
+	}
+}
+
+function readProjectModel(cwd: string, name: SubagentName): ReturnType<typeof readProjectSubagentModel> {
+	try {
+		return readProjectSubagentModel(cwd, name);
+	} catch (error) {
+		throw new ChildModelResolutionError("invalid-project-model", errorMessage(error));
 	}
 }
 
@@ -228,21 +261,36 @@ function selectModel(
 	name: SubagentName,
 	available: readonly Model<Api>[],
 	settings: SettingsManager,
+	project: ReturnType<typeof readProjectSubagentModel>,
 	parent?: Model<Api>,
 ): Model<Api> {
-	const provider = settings.getDefaultProvider();
-	const id = settings.getDefaultModel();
 	const find = (provider: string, id: string) =>
 		available.find((model) => model.provider === provider && model.id === id);
+	if (project) {
+		const model = find(project.provider, project.model);
+		if (!model)
+			throw new ChildModelResolutionError(
+				"unavailable-project-model",
+				`${name}: no available ${name === "visual-critic" ? "vision-capable " : ""}model matching the configured project model ${project.provider}/${project.model}. Update or reset /${name} model default.`,
+			);
+		return model;
+	}
+	const provider = settings.getDefaultProvider();
+	const id = settings.getDefaultModel();
 	const model =
 		id || provider
 			? available.find((model) => (!provider || model.provider === provider) && (!id || model.id === id))
 			: (find("openai", "gpt-6.2-sol") ?? (parent && find(parent.provider, parent.id)));
 	if (!model)
-		throw new Error(
-			`${name}: no available ${name === "visual-critic" ? "vision-capable " : ""}model${id || provider ? ` matching ${[provider, id].filter(Boolean).join("/")}` : ""}. Set defaultProvider and defaultModel in the role's settings.json.`,
+		throw new ChildModelResolutionError(
+			id || provider ? "unavailable-global-model" : "no-available-model",
+			`${name}: no available ${name === "visual-critic" ? "vision-capable " : ""}model${id || provider ? ` matching ${[provider, id].filter(Boolean).join("/")}` : ""}. Update or reset /${name} globalmodel, or set defaultProvider and defaultModel in the role's settings.json.`,
 		);
 	return model;
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 function abortResult(timeout: AbortSignal): { status: "timeout" | "aborted"; text: string } {

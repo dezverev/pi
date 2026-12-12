@@ -43,6 +43,7 @@ See [Choose a Model](models.md) for model selection and thinking controls.
 | `useReadSubagent` | boolean | `true` | Load `readsubagent` at startup and on `/reload`, including for vetting, implementation, and debugging workers. **Agent-directory setting only.** |
 | `useVettingAgents` | boolean | `true` | Load `vettingagents` at startup and on `/reload`. **Agent-directory setting only.** |
 | `useImplementationSubagent` | boolean | `true` | Load `implementationsubagent` at startup and on `/reload`. **Agent-directory setting only.** |
+| `implementationGuidance` | `"low" \| "medium" \| "high"` | `"medium"` | How much implementation detail the parent provides when preparing [implementation documents and handoffs](subagents.md#delegate-an-implementation-piece). Change **Implementation guidance** in `/settings`, then run `/reload`. **Agent-directory setting only.** |
 | `codemode.mode` | `"on"` \| `"only"` | `"on"` | How the `codemode` tool presents tools while it is active. `on`: declared tools get a note on calling them from scripts appended to their description, and `codemode` lists only tools that are not declared. `only`: `codemode` lists every tool scripts can call, and active built-in and extension tools are hidden from the model, so it reaches them through `codemode`. |
 | `codemode.inlineBudget` | number | `3000` | Estimated tokens (characters / 4) the `codemode` tool's description may spend on tool declarations. Tools that do not fit are left out and found with `searchTools()`. `0` lists only namespaces. |
 

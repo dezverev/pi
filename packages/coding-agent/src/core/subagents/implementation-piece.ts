@@ -121,9 +121,15 @@ function headingIndices(lines: readonly string[], headingName: string): number[]
 	return indices;
 }
 
+function skipBlankLines(lines: readonly string[], index: number): number {
+	while (index < lines.length && !lines[index]?.trim()) index += 1;
+	return index;
+}
+
 interface ParsedStatusStage {
 	readonly lines: readonly string[];
 	readonly status: ImplementationPieceStatus;
+	readonly nextContent: number;
 }
 
 interface ParsedConfidenceStage extends ParsedStatusStage {
@@ -148,16 +154,16 @@ function parseStatusStage(markdown: string): StageResult<ParsedStatusStage> {
 	if (lines[statusHeading]?.trim() !== "## Status") {
 		return parseFailure("format", "status-heading-format", "Status heading must be exactly `## Status`.");
 	}
-	const status = lines[statusHeading + 1]?.trim();
+	const statusIndex = skipBlankLines(lines, statusHeading + 1);
+	const status = lines[statusIndex]?.trim();
 	if (status !== "completed" && status !== "needs-decomposition" && status !== "blocked") {
 		return parseFailure(
 			"format",
 			"status-value-invalid",
-			"Status must be exactly `completed`, `needs-decomposition`, or `blocked` on the next line.",
+			"Status must be exactly `completed`, `needs-decomposition`, or `blocked` on the first nonblank line after its heading.",
 		);
 	}
-	let nextContent = statusHeading + 2;
-	while (nextContent < lines.length && !lines[nextContent]?.trim()) nextContent += 1;
+	const nextContent = skipBlankLines(lines, statusIndex + 1);
 	if (nextContent < lines.length && normalizeLevelTwoHeading(lines[nextContent] ?? "") === undefined) {
 		return parseFailure(
 			"format",
@@ -165,13 +171,13 @@ function parseStatusStage(markdown: string): StageResult<ParsedStatusStage> {
 			"Status value must be followed by a level-two section heading.",
 		);
 	}
-	return { ok: true, value: { lines, status } };
+	return { ok: true, value: { lines, status, nextContent } };
 }
 
 function parseConfidenceStage(markdown: string): StageResult<ParsedConfidenceStage> {
 	const statusResult = parseStatusStage(markdown);
 	if (!statusResult.ok) return statusResult;
-	const { lines, status } = statusResult.value;
+	const { lines, nextContent } = statusResult.value;
 	const indices = headingIndices(lines, "Confidence");
 	if (indices.length === 0) {
 		return parseFailure(
@@ -187,10 +193,8 @@ function parseConfidenceStage(markdown: string): StageResult<ParsedConfidenceSta
 			"Report contains more than one Confidence heading.",
 		);
 	}
-	let expectedHeading = 2;
-	while (expectedHeading < lines.length && !lines[expectedHeading]?.trim()) expectedHeading += 1;
 	const confidenceHeading = indices[0]!;
-	if (confidenceHeading !== expectedHeading) {
+	if (confidenceHeading !== nextContent) {
 		return parseFailure(
 			"format",
 			"confidence-not-after-status",
@@ -200,7 +204,8 @@ function parseConfidenceStage(markdown: string): StageResult<ParsedConfidenceSta
 	if (lines[confidenceHeading]?.trim() !== "## Confidence") {
 		return parseFailure("format", "confidence-heading-format", "Confidence heading must be exactly `## Confidence`.");
 	}
-	const match = /^(0|[1-9]\d?|100)%?$/.exec(lines[confidenceHeading + 1]?.trim() ?? "");
+	const confidenceIndex = skipBlankLines(lines, confidenceHeading + 1);
+	const match = /^(0|[1-9]\d?|100)%?$/.exec(lines[confidenceIndex]?.trim() ?? "");
 	if (!match) {
 		return parseFailure(
 			"format",
@@ -208,7 +213,7 @@ function parseConfidenceStage(markdown: string): StageResult<ParsedConfidenceSta
 			"Confidence must be one integer percentage from `0` through `100`, optionally followed by `%`.",
 		);
 	}
-	return { ok: true, value: { confidence: Number(match[1]), lines, status } };
+	return { ok: true, value: { ...statusResult.value, confidence: Number(match[1]) } };
 }
 
 function isSubstantiveClarification(value: string): boolean {

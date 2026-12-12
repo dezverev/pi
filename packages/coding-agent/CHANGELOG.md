@@ -5,6 +5,15 @@
 ### Added
 
 - GPT-6.3 Astra (`gpt-6.3-astra`) is selectable on OpenAI and OpenAI Codex. Provider defaults are unchanged.
+- Added **Implementation guidance** (`low`, `medium`, `high`) to control how much detail the parent provides in implementation documents and handoffs, independently of the worker model.
+
+### Changed
+
+- `/<subagent> model` now saves a project override under `.zzpi/subagents/`. Use `/<subagent> globalmodel` to set the existing shared default. Native and MCP calls use the project override first and the global default when no override exists.
+
+### Fixed
+
+- Implementation handoff reports now accept blank lines after the `Status` and `Confidence` headings without relaxing validation of either value.
 
 ## [1.8.0] - 2026-12-12
 

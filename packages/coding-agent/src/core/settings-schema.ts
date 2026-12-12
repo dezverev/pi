@@ -373,6 +373,12 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.useImplementationSubagent,
 			}),
 		),
+		implementationGuidance: Type.Optional(
+			Type.Union([Type.Literal("low"), Type.Literal("medium"), Type.Literal("high")], {
+				description: "Implementation detail guidance for the parent. Agent-directory setting only.",
+				default: SETTINGS_DEFAULTS.implementationGuidance,
+			}),
+		),
 		defaultTools: Type.Optional(
 			Type.Array(Type.String(), {
 				description:
@@ -519,6 +525,7 @@ export type PackageSource = Static<typeof PackageSourceSchema>;
 export type FullscreenExitOutput = NonNullable<SettingsInput["fullscreenExitOutput"]>;
 export type TuiMode = NonNullable<SettingsInput["tuiMode"]>;
 export type CacheWarmingMode = NonNullable<SettingsInput["cacheWarming"]>;
+export type ImplementationGuidance = NonNullable<SettingsInput["implementationGuidance"]>;
 export interface Settings extends Omit<SettingsInput, "queueMode" | "retry" | "skills" | "websockets"> {
 	retry?: RetrySettings;
 	skills?: string[];

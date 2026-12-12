@@ -7,6 +7,7 @@ import {
 	type SubagentDisplayDetails,
 } from "../../modes/interactive/components/subagent-tool-renderer.ts";
 import { defineTool, type ToolDefinition } from "../extensions/types.ts";
+import type { ImplementationGuidance } from "../settings-schema.ts";
 import type { ToolDef } from "../tools/index.ts";
 import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
 import { createImplementationTool } from "./implementation.ts";
@@ -114,7 +115,10 @@ export function createReadSubagentTool(environment: () => ChildEnvironment) {
 	} satisfies ToolDefinition<typeof readSubagentParameters, ReadSubagentDetails>;
 }
 
-export function createSubagentTools(environment: () => ChildEnvironment): ToolDef[] {
+export function createSubagentTools(
+	environment: () => ChildEnvironment,
+	implementationGuidance?: ImplementationGuidance,
+): ToolDef[] {
 	return [
 		defineTool(createReadSubagentTool(environment)),
 		defineTool({
@@ -189,7 +193,7 @@ export function createSubagentTools(environment: () => ChildEnvironment): ToolDe
 			renderResult: (result, options, theme, context) =>
 				renderSubagentResult("vettingagents", result, options, theme, context),
 		}),
-		createImplementationTool(environment),
+		createImplementationTool(environment, implementationGuidance),
 		defineTool({
 			name: "debuggersubagent",
 			label: "Debugger Subagent",

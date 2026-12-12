@@ -1,3 +1,4 @@
+import type { ImplementationGuidance } from "../settings-schema.ts";
 import { IMPLEMENTATION_DOC_ROOT } from "./implementation-docs.ts";
 import { IMPLEMENTATION_CONFIDENCE_THRESHOLD } from "./implementation-piece.ts";
 
@@ -10,6 +11,17 @@ export const implementationGuidelines = [
 	"After every return, inspect the report, ledger, diff, and focused validation. Vet consequential results yourself before choosing the next piece. Advance only when handoffAccepted=true: child execution and piece completed, valid and passing confidence evidence, unchanged implementation document, and updated ledger.",
 	"Split needs-decomposition work instead of redispatching it unchanged. For blocked or invalid handoffs, inspect partial changes and resolve or escalate the blocker before continuing. Fix exact format errors; for semantic or low-confidence failures, resolve the evidence, scope, or clarification issue and redispatch a fresh child on the same bounded piece when appropriate.",
 ];
+
+const implementationGuidanceInstructions = {
+	low: "For new implementation documents and bounded handoff context, give the outcome, constraints, relevant code areas, and verification; leave local implementation decisions to the worker within the approved design.",
+	medium:
+		"For new implementation documents and bounded handoff context, specify the recommended approach, key files or symbols, and decisions about behavior-affecting edge cases; leave routine implementation details to the worker.",
+	high: "For new implementation documents and bounded handoff context, specify a file-by-file plan, interface contracts and behavior, tricky or failure cases, and focused checks; make most implementation decisions without prescribing every line.",
+} satisfies Record<ImplementationGuidance, string>;
+
+export function getImplementationGuidelines(guidance: ImplementationGuidance): string[] {
+	return [...implementationGuidelines, implementationGuidanceInstructions[guidance]];
+}
 
 export const implementationInstructions = `You are implementationsubagent, a main-agent-controlled implementation worker. Implement exactly one medium-to-small, independently vettable piece of the supplied read-only Markdown design. Do not redesign, integrate later pieces, or do adjacent cleanup. If the task bundles outcomes or lacks independent focused validation, update the ledger and return needs-decomposition without implementing it.
 

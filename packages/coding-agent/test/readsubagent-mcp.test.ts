@@ -15,6 +15,7 @@ import {
 	ImplementationPreflightError,
 } from "../src/core/subagents/implementation.ts";
 import { IMPLEMENTATION_DOC_ROOT } from "../src/core/subagents/implementation-docs.ts";
+import { writeProjectSubagentModel } from "../src/core/subagents/project-model.ts";
 import * as mcpServerModule from "../src/core/subagents/readsubagent-mcp.ts";
 import {
 	type ReadSubagentMcpImplementationFactory,
@@ -706,6 +707,286 @@ describe("implementationsubagent MCP adapter", () => {
 			});
 		} finally {
 			release.resolve();
+			faux.unregister();
+		}
+	});
+
+	test("re-reads role model overrides for each live workspace dispatch and falls back after removal", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-subagents-mcp-models-"));
+		temporaryDirectories.push(root);
+		const workspaceA = join(root, "workspace-a");
+		const workspaceB = join(root, "workspace-b");
+		const agentDir = join(root, "agent");
+		for (const workspace of [workspaceA, workspaceB]) {
+			mkdirSync(join(workspace, ".git"), { recursive: true });
+			mkdirSync(join(workspace, IMPLEMENTATION_DOC_ROOT, "ledgers"), { recursive: true });
+			writeFileSync(join(workspace, implementationArgs.implementationDoc), "Approved design");
+		}
+		mkdirSync(join(agentDir, "subagents", "readsubagent"), { recursive: true });
+		mkdirSync(join(agentDir, "subagents", "implementationsubagent"), { recursive: true });
+
+		const faux = registerFauxProvider({
+			models: [
+				{ id: "global-scout", input: ["text"] },
+				{ id: "workspace-a-scout", input: ["text"] },
+				{ id: "workspace-b-scout", input: ["text"] },
+				{ id: "global-implementation", input: ["text"] },
+				{ id: "workspace-a-implementation", input: ["text"] },
+				{ id: "workspace-b-implementation", input: ["text"] },
+			],
+		});
+		const model = (id: string) => {
+			const found = faux.getModel(id);
+			if (!found) throw new Error(`Missing faux model ${id}`);
+			return found;
+		};
+		const globalScout = model("global-scout");
+		const workspaceAScout = model("workspace-a-scout");
+		const workspaceBScout = model("workspace-b-scout");
+		const globalImplementation = model("global-implementation");
+		const workspaceAImplementation = model("workspace-a-implementation");
+		const workspaceBImplementation = model("workspace-b-implementation");
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					[globalScout.provider]: {
+						baseUrl: globalScout.baseUrl,
+						api: faux.api,
+						apiKey: "faux-key",
+						models: faux.models,
+					},
+				},
+			}),
+		);
+		writeFileSync(
+			join(agentDir, "subagents", "readsubagent", "settings.json"),
+			JSON.stringify({ defaultProvider: globalScout.provider, defaultModel: globalScout.id }),
+		);
+		writeFileSync(
+			join(agentDir, "subagents", "implementationsubagent", "settings.json"),
+			JSON.stringify({
+				defaultProvider: globalImplementation.provider,
+				defaultModel: globalImplementation.id,
+			}),
+		);
+		writeProjectSubagentModel(workspaceA, "readsubagent", {
+			provider: workspaceAScout.provider,
+			model: workspaceAScout.id,
+		});
+		writeProjectSubagentModel(workspaceB, "readsubagent", {
+			provider: workspaceBScout.provider,
+			model: workspaceBScout.id,
+		});
+		writeProjectSubagentModel(workspaceA, "implementationsubagent", {
+			provider: workspaceAImplementation.provider,
+			model: workspaceAImplementation.id,
+		});
+		writeProjectSubagentModel(workspaceB, "implementationsubagent", {
+			provider: workspaceBImplementation.provider,
+			model: workspaceBImplementation.id,
+		});
+		faux.setResponses([
+			fauxAssistantMessage("workspace A scout report"),
+			fauxAssistantMessage("malformed workspace A implementation report"),
+			fauxAssistantMessage("workspace B scout report"),
+			fauxAssistantMessage("malformed workspace B implementation report"),
+			fauxAssistantMessage("workspace A scout fallback report"),
+			fauxAssistantMessage("malformed workspace A fallback implementation report"),
+		]);
+
+		try {
+			const launchWorkspace = (cwd: string) =>
+				launch({
+					...enabledImplementation,
+					environment: {
+						...environment,
+						agentDir,
+						cwd,
+						rustSymbols: new RustSymbols(cwd, agentDir, () => false),
+					},
+				});
+			const harnessA = await launchWorkspace(workspaceA);
+			const harnessB = await launchWorkspace(workspaceB);
+
+			const scoutA = await harnessA.client.callTool("readsubagent", { question: "Inspect workspace A" });
+			expect(scoutA.isError).not.toBe(true);
+			expect(receipt(scoutA)).toMatchObject({
+				status: "completed",
+				model: `${workspaceAScout.provider}/${workspaceAScout.id}`,
+			});
+			const implementationA = await harnessA.client.callTool("implementationsubagent", implementationArgs);
+			expect(implementationA.isError).toBe(true);
+			expect(receipt(implementationA)).toMatchObject({
+				status: "blocked",
+				model: `${workspaceAImplementation.provider}/${workspaceAImplementation.id}`,
+				handoff: { executionStatus: "completed", handoffAccepted: false },
+			});
+
+			const scoutB = await harnessB.client.callTool("readsubagent", { question: "Inspect workspace B" });
+			expect(scoutB.isError).not.toBe(true);
+			expect(receipt(scoutB)).toMatchObject({
+				status: "completed",
+				model: `${workspaceBScout.provider}/${workspaceBScout.id}`,
+			});
+			const implementationB = await harnessB.client.callTool("implementationsubagent", implementationArgs);
+			expect(implementationB.isError).toBe(true);
+			expect(receipt(implementationB)).toMatchObject({
+				status: "blocked",
+				model: `${workspaceBImplementation.provider}/${workspaceBImplementation.id}`,
+				handoff: { executionStatus: "completed", handoffAccepted: false },
+			});
+
+			writeProjectSubagentModel(workspaceA, "readsubagent");
+			writeProjectSubagentModel(workspaceA, "implementationsubagent");
+			const fallbackScoutA = await harnessA.client.callTool("readsubagent", {
+				question: "Inspect workspace A after reset",
+			});
+			expect(fallbackScoutA.isError).not.toBe(true);
+			expect(receipt(fallbackScoutA)).toMatchObject({
+				status: "completed",
+				model: `${globalScout.provider}/${globalScout.id}`,
+			});
+			const fallbackImplementationA = await harnessA.client.callTool("implementationsubagent", implementationArgs);
+			expect(fallbackImplementationA.isError).toBe(true);
+			expect(receipt(fallbackImplementationA)).toMatchObject({
+				status: "blocked",
+				model: `${globalImplementation.provider}/${globalImplementation.id}`,
+				handoff: { executionStatus: "completed", handoffAccepted: false },
+			});
+		} finally {
+			faux.unregister();
+		}
+	});
+
+	test("sanitizes real model configuration failures for both exported roles", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-subagents-mcp-model-failures-"));
+		temporaryDirectories.push(root);
+		const cwd = join(root, "workspace");
+		const agentDir = join(root, "agent");
+		mkdirSync(join(cwd, ".git"), { recursive: true });
+		mkdirSync(join(cwd, IMPLEMENTATION_DOC_ROOT, "ledgers"), { recursive: true });
+		writeFileSync(join(cwd, implementationArgs.implementationDoc), "Approved design");
+		for (const role of ["readsubagent", "implementationsubagent"] as const)
+			mkdirSync(join(agentDir, "subagents", role), { recursive: true });
+
+		const faux = registerFauxProvider({
+			models: [
+				{ id: "global-scout", input: ["text"] },
+				{ id: "global-implementation", input: ["text"] },
+			],
+		});
+		const scout = faux.getModel("global-scout");
+		const implementation = faux.getModel("global-implementation");
+		if (!scout || !implementation) throw new Error("Missing faux models");
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					[scout.provider]: {
+						baseUrl: scout.baseUrl,
+						api: faux.api,
+						apiKey: "faux-key",
+						models: faux.models,
+					},
+				},
+			}),
+		);
+		const globalSelections = {
+			readsubagent: { defaultProvider: scout.provider, defaultModel: scout.id },
+			implementationsubagent: { defaultProvider: implementation.provider, defaultModel: implementation.id },
+		};
+		for (const role of ["readsubagent", "implementationsubagent"] as const)
+			writeFileSync(join(agentDir, "subagents", role, "settings.json"), JSON.stringify(globalSelections[role]));
+
+		try {
+			const { client } = await launch({
+				...enabledImplementation,
+				environment: {
+					...environment,
+					agentDir,
+					cwd,
+					rustSymbols: new RustSymbols(cwd, agentDir, () => false),
+				},
+			});
+			const expectFailure = async (
+				role: "readsubagent" | "implementationsubagent",
+				expected: string,
+				forbidden: readonly string[],
+			) => {
+				const call = await client.callTool(
+					role,
+					role === "readsubagent" ? { question: "Inspect this workspace" } : implementationArgs,
+				);
+				expect(call.isError).toBe(true);
+				expect(text(call)).toBe(expected);
+				expect(receipt(call)).toMatchObject({ report: expected, status: "failed" });
+				expect(receipt(call)).not.toHaveProperty("modelResolutionFailure");
+				expect(receipt(call)).not.toHaveProperty("handoff.modelResolutionFailure");
+				for (const value of forbidden) expect(text(call)).not.toContain(value);
+				expect(text(call)).not.toContain(cwd);
+			};
+			const roles = ["readsubagent", "implementationsubagent"] as const;
+			const reportFor = (role: (typeof roles)[number], reason: string) => {
+				switch (reason) {
+					case "invalid-project-model":
+						return `${role} failed because its project model configuration is invalid. Repair .zzpi/subagents/${role}.json or run /${role} model default.`;
+					case "unavailable-project-model":
+						return `${role} failed because its configured project model is unavailable. Update the project choice with /${role} model or run /${role} model default.`;
+					case "unavailable-global-model":
+						return `${role} failed because its configured global model is unavailable. Update or reset /${role} globalmodel.`;
+					case "no-available-model":
+						return `${role} failed because no model is available. Configure an available model with /${role} globalmodel.`;
+					default:
+						throw new Error(`Unknown model failure fixture ${reason}`);
+				}
+			};
+
+			mkdirSync(join(cwd, ".zzpi", "subagents"), { recursive: true });
+			for (const role of roles)
+				writeFileSync(
+					join(cwd, ".zzpi", "subagents", `${role}.json`),
+					`{ "provider": "invalid-provider-secret-${role}", `,
+				);
+			for (const role of roles)
+				await expectFailure(role, reportFor(role, "invalid-project-model"), [
+					"invalid-provider-secret",
+					"Unexpected",
+					"Invalid project subagent model",
+				]);
+
+			for (const role of roles)
+				writeProjectSubagentModel(cwd, role, {
+					provider: `private-project-provider-${role}`,
+					model: `private-project-model-${role}`,
+				});
+			for (const role of roles)
+				await expectFailure(role, reportFor(role, "unavailable-project-model"), [
+					"private-project-provider",
+					"private-project-model",
+					"matching the configured project model",
+				]);
+
+			for (const role of roles) writeProjectSubagentModel(cwd, role);
+			for (const role of roles)
+				writeFileSync(
+					join(agentDir, "subagents", role, "settings.json"),
+					JSON.stringify({
+						defaultProvider: `private-global-provider-${role}`,
+						defaultModel: `private-global-model-${role}`,
+					}),
+				);
+			for (const role of roles)
+				await expectFailure(role, reportFor(role, "unavailable-global-model"), [
+					"private-global-provider",
+					"private-global-model",
+					"matching private-global",
+				]);
+
+			for (const role of roles) writeFileSync(join(agentDir, "subagents", role, "settings.json"), "{}\n");
+			for (const role of roles)
+				await expectFailure(role, reportFor(role, "no-available-model"), ["globalmodel, or set"]);
+		} finally {
 			faux.unregister();
 		}
 	});

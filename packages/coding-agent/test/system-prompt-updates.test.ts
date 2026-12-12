@@ -11,7 +11,7 @@ import {
 	getSystemMessageText,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { getModel } from "@earendil-works/pi-ai/compat";
+import { getApiProvider, getModel, registerApiProvider, unregisterApiProviders } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import { describe, expect, test } from "vitest";
 import { createAgentSession } from "../src/core/sdk.ts";
@@ -55,16 +55,18 @@ describe("system prompt updates", () => {
 		}
 	});
 
-	test("directs the model to delegate without a user request while implementation mode is active", async () => {
+	test("directs the model to delegate with the selected guidance while implementation mode is active", async () => {
 		const harness = await createHarness();
 		const cwd = harness.tempDir;
 		const sessionDir = join(cwd, "sessions");
+		const agentDir = join(cwd, "agent");
+		const settingsManager = SettingsManager.create(cwd, agentDir);
 		const options = {
 			cwd,
-			agentDir: join(cwd, "agent"),
+			agentDir,
 			model: harness.getModel(),
 			modelRuntime: harness.session.modelRuntime,
-			settingsManager: SettingsManager.inMemory(),
+			settingsManager,
 			resourceLoader: createTestResourceLoader(),
 		};
 		const requests: TranscriptContext[] = [];
@@ -72,8 +74,11 @@ describe("system prompt updates", () => {
 			requests.push(request);
 			return fauxAssistantMessage("Acknowledged");
 		};
-		harness.setResponses([respond, respond, respond]);
+		harness.setResponses([respond, respond, respond, respond, respond, respond]);
+		const providerSource = "implementation-guidance-test";
 		try {
+			const provider = getApiProvider(harness.faux.api);
+			if (!provider) throw new Error("Expected a registered faux provider");
 			const { session } = await createAgentSession({
 				...options,
 				sessionManager: SessionManager.create(cwd, sessionDir),
@@ -81,37 +86,63 @@ describe("system prompt updates", () => {
 			let file: string | undefined;
 			try {
 				await session.prompt("Implement the approved CSV export design.");
+				settingsManager.setImplementationGuidance("low");
+				await session.prompt("Continue before reloading.");
+				await session.reload();
+				// Reload clears custom providers; restore the harness's scripted provider.
+				registerApiProvider(provider, providerSource);
+				await session.prompt("Continue with the low-guidance handoff.");
 				file = session.sessionFile;
 			} finally {
 				session.dispose();
 			}
 			if (!file) throw new Error("Expected a saved session");
+			const persistedSettings = SettingsManager.create(cwd, agentDir);
 			const { session: resumed } = await createAgentSession({
 				...options,
+				settingsManager: persistedSettings,
 				sessionManager: SessionManager.open(file),
 			});
 			try {
-				await resumed.prompt("Continue.");
+				await resumed.prompt("Continue after loading the saved setting.");
+				persistedSettings.setImplementationGuidance("high");
+				await resumed.reload();
+				registerApiProvider(provider, providerSource);
+				await resumed.prompt("Continue with the high-guidance handoff.");
 				await resumed.prompt("/implementation-mode off");
-				await resumed.prompt("Continue.");
+				await resumed.prompt("Continue without implementation mode.");
 			} finally {
 				resumed.dispose();
 			}
 
 			const rule = "Delegate approved implementation work to implementationsubagent before making direct code edits";
-			expect(requests).toHaveLength(3);
+			const guidanceRules = {
+				low: "For new implementation documents and bounded handoff context, give the outcome, constraints, relevant code areas, and verification; leave local implementation decisions to the worker within the approved design.",
+				medium:
+					"For new implementation documents and bounded handoff context, specify the recommended approach, key files or symbols, and decisions about behavior-affecting edge cases; leave routine implementation details to the worker.",
+				high: "For new implementation documents and bounded handoff context, specify a file-by-file plan, interface contracts and behavior, tricky or failure cases, and focused checks; make most implementation decisions without prescribing every line.",
+			};
+			expect(requests).toHaveLength(6);
 			const prompts = requests.map(({ messages }) => getCurrentSystemPrompt(messages));
-			expect(prompts.map((prompt) => prompt.includes(rule))).toEqual([true, true, false]);
-			expect(prompts[1]).toContain("without waiting for the user to name the tool, including in /goal");
-			expect(prompts[2]).toContain(
+			expect(prompts.map((prompt) => prompt.includes(rule))).toEqual([true, true, true, true, true, false]);
+			expect(
+				prompts.map((prompt) =>
+					Object.entries(guidanceRules)
+						.filter(([, instruction]) => prompt.includes(instruction))
+						.map(([level]) => level),
+				),
+			).toEqual([["medium"], ["medium"], ["low"], ["low"], ["high"], []]);
+			expect(prompts[2]).toContain("without waiting for the user to name the tool, including in /goal");
+			expect(prompts[5]).toContain(
 				"A handoff is incomplete while any required decision, clarification, work, or verification is unresolved",
 			);
 			expect(
 				requests.map(({ messages }) =>
 					getCurrentTools(messages).some(({ name }) => name === "implementationsubagent"),
 				),
-			).toEqual([true, true, false]);
+			).toEqual([true, true, true, true, true, false]);
 		} finally {
+			unregisterApiProviders(providerSource);
 			harness.cleanup();
 		}
 	});
