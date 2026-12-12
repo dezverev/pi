@@ -60,7 +60,7 @@ Tool cards show the request scope and the child model once it is resolved. While
 
 `vettingagents`, `implementationsubagent`, and `visual-critic` also declare an `outputSchema`. Implementation returns `handoffAccepted`, separate execution and piece statuses, and document, ledger, and confidence evidence. Codemode receives the full `structuredContent`; the parent model sees a bounded Markdown report. Vetting returns `complete` and one result per lens. Completed lenses include a verdict, findings (`severity`, `citation`, `evidence`), and `verificationGaps`. A failed lens or malformed report makes `complete` false without dropping the other lenses. `complete` does not mean the change passed review.
 
-The critic returns `blind`, the labeled image paths, and `review`. Pi checks for one assessment per candidate and one receipt per reference or rejected floor image. A title after a spaced dash (such as `Candidate 1 — Blue AI`) does not change the attachment label. Pi matches by label, not reply order. Missing evidence, a duplicate label or an invalid reply produces `incomplete` without scores; there is no correction turn. The parent sees the reason. Expand the tool card to inspect the original rejected reply, which is kept in tool details rather than appended to the model-visible report. For a complete review Pi applies the fatal-defect caps, computes the mean, and returns `pass` only if the primary and mean are both at least 7.5 and there are no fatal defects. The primary does not have to be the highest-scoring view. The mech rubric also requires a `polish to ship` gut check to pass. A `fail` verdict is a valid review, not a tool execution error. For a blind gate require both `blind: true` and `review.verdict: "pass"`.
+The critic returns `blind`, the labeled image paths, and `review`. Pi checks for one assessment per candidate and one receipt per attached positive or rejected reference image. A title after a spaced dash (such as `Candidate 1 — Blue AI`) does not change the attachment label. Pi matches by label, not reply order. Missing evidence, a duplicate label or an invalid reply produces `incomplete` without scores; there is no correction turn. The parent sees the reason. Expand the tool card to inspect the original rejected reply, which is kept in tool details rather than appended to the model-visible report. For a complete review Pi applies the rubric's fatal-defect caps, computes the mean, and returns `pass` only if the mean meets `passScore` (default `7.5`), the primary meets `primaryPassScore` (default `passScore`), and there are no fatal defects. The primary does not have to be the highest-scoring view. A `fail` verdict is a valid review, not a tool execution error. For a blind gate require both `blind: true` and `review.verdict: "pass"`.
 
 ## Use the scout from another MCP client
 
@@ -127,17 +127,48 @@ Scout, vetting, implementation, and debugging runs save separate JSONL transcrip
 
 ## Submit a visual review
 
-Give Pi the owner's brief and distinct absolute PNG/JPEG paths (1–12 captures and 1–12 positive references, up to 25 MiB each). List the primary deliverable first and include a motion strip for temporal effects. Do not include source, prior scores, author notes, or debug evidence. A tool call looks like:
+Give Pi the owner's brief and distinct absolute PNG/JPEG paths (1–12 captures and 1–12 positive references, up to 25 MiB each). List the primary deliverable first and include a motion strip for temporal effects. Do not include source, prior scores, author notes, or debug evidence. Omit `rubric` to use the general default (`passScore: 7.5`, `primaryPassScore: 7.5`, `fatalCap: 6.5`):
 
 ```json
 {
   "brief": "A cockpit settings menu that matches the main menu and is readable at a glance.",
   "captures": ["/absolute/settings.png", "/absolute/settings-paused.png"],
-  "references": ["/absolute/main-menu.jpg"],
-  "rubric": "general"
+  "references": ["/absolute/main-menu.jpg"]
 }
 ```
 
-Use `mech` for hero 3D assets. It requires the Strider and Valkyrie rejected floors from `docs/guidelines/rejected-examples/` in the workspace and fails if they are absent. It applies the stricter ceilings for broken form, pose, and silhouette. The critic scores only the subject in the brief. Its report lists a score, status and visual read per candidate, the overall gate, localized fatal defects, ranked improvements, strengths, and reference observations. The result maps neutral model-visible image labels back to the supplied paths. A completed run is not a visual PASS: check the evidence, mean, primary score, and fatal count.
+When a repository defines its own visual rubric, pass it directly in the optional `rubric` object. Every field is optional:
+
+- `name` — short domain label included in the review header and structured output.
+- `instructions` — reusable domain evaluation standards appended to the general critic role (never source code, paths, prior scores, or author notes).
+- `passScore` — minimum passing mean score (`0`–`10`, default `7.5`).
+- `primaryPassScore` — minimum passing score for `Candidate 1` (`0`–`10`, defaults to `passScore`).
+- `fatalCap` — default score ceiling when a candidate has a fatal defect (`0`–`10`, default `6.5`).
+- `fatalCaps` — up to 12 `{ kind, cap }` entries mapping custom fatal-defect kinds (`^[a-z0-9][a-z0-9_-]{0,47}$`, excluding `"other"`) to custom score ceilings (`0`–`10`).
+- `rejectedReferences` — 1–12 absolute PNG/JPEG paths for negative/rejected examples, attached neutrally as `Rejected reference 1`, `Rejected reference 2`, … and verified by mandatory receipts.
+
+Example call with a repository-defined rubric:
+
+```json
+{
+  "brief": "HUD status layout matching the target visual hierarchy and readability.",
+  "captures": ["/absolute/hud-main.png", "/absolute/hud-compact.png"],
+  "references": ["/absolute/style-target.jpg"],
+  "rubric": {
+    "name": "hud",
+    "instructions": "Prioritize legible telemetry at a glance, clean spacing, and zero overlapping controls.",
+    "passScore": 8,
+    "primaryPassScore": 8.2,
+    "fatalCap": 6,
+    "fatalCaps": [
+      { "kind": "overlapping_ui", "cap": 3.5 },
+      { "kind": "unreadable_text", "cap": 4 }
+    ],
+    "rejectedReferences": ["/absolute/repo/docs/rejected/example-1.jpg"]
+  }
+}
+```
+
+The critic scores only the subject in the brief. Its report lists a score, status and visual read per candidate, the overall gate and thresholds, localized fatal defects, ranked improvements, strengths, and reference observations. The result maps neutral model-visible image labels back to the supplied paths. A completed run is not a visual PASS: check the evidence, mean, primary score, and fatal count.
 
 For a blind review, keep the critic's profile free of extra tools, extensions, and context files; any customized instructions should contain only the reusable rubric, not case-specific evidence. Pi marks results with additional tools, extensions, or context as not blind. Both parent and critic `images.blockImages` are respected.

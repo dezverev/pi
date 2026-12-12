@@ -1596,10 +1596,9 @@ describe("built-in subagents", () => {
 			fauxAssistantMessage([fauxToolCall("bash", { command: "echo uncited-private-output && echo check-passed" })], {
 				stopReason: "toolUse",
 			}),
-			fauxAssistantMessage(
-				[fauxToolCall("visual-critic", { brief: "Review the capture", captures, references, rubric: "general" })],
-				{ stopReason: "toolUse" },
-			),
+			fauxAssistantMessage([fauxToolCall("visual-critic", { brief: "Review the capture", captures, references })], {
+				stopReason: "toolUse",
+			}),
 			fauxAssistantMessage(
 				JSON.stringify({
 					views: [{ label: "Candidate 1", score: 7.78, observation: "Readable", fatalDefects: [] }],
@@ -1843,7 +1842,7 @@ describe("built-in subagents", () => {
 		writeFileSync(capture, PNG);
 		const reference = join(root, "ref.png");
 		writeFileSync(reference, PNG);
-		const params = { brief: "Test", captures: [capture], references: [reference], rubric: "general" };
+		const params = { brief: "Test", captures: [capture], references: [reference] };
 		const code = `const v = await tools.vettingagents({task: 'verify'}); const c = await tools.visual_critic(${JSON.stringify(params)}); return {complete: v.complete, lens: v.lenses[0].status, note: v.lenses[0].reason, blind: c.blind, verdict: c.review.verdict};`;
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("codemode", { code })], { stopReason: "toolUse" }),
@@ -1861,12 +1860,13 @@ describe("built-in subagents", () => {
 		expect(text).toContain('"verdict":"incomplete"');
 	});
 
-	test("sends the critic only neutral labels and attached pixels and rejects invalid reviews", async () => {
+	test("keeps a structured rubric and rejected references blind, complete, and receipt-checked", async () => {
 		writeFileSync(join(root, "AGENTS.md"), "Do not send this project note");
 		const capture = join(root, "do-not-leak-candidate.png");
 		const reference = join(root, "do-not-leak-reference.png");
-		writeFileSync(capture, PNG);
-		writeFileSync(reference, PNG);
+		const rejected = join(root, "do-not-leak-rejected.png");
+		const missingRejected = join(root, "missing-rejected.png");
+		for (const path of [capture, reference, rejected]) writeFileSync(path, PNG);
 		const run = await start();
 		const requests: TranscriptContext[] = [];
 		const structured: unknown[] = [];
@@ -1874,26 +1874,54 @@ describe("built-in subagents", () => {
 			if (event.type === "tool_execution_end" && event.toolName === "visual-critic")
 				structured.push(event.result.structuredContent);
 		});
-		const review = { brief: "Readable at a glance", captures: [capture], references: [reference], rubric: "general" };
+		const rubric = {
+			name: "dashboard",
+			instructions: "Prioritize legible status at a glance and reject obscured controls.",
+			passScore: 8,
+			primaryPassScore: 8.2,
+			fatalCap: 5,
+			fatalCaps: [{ kind: "clipping", cap: 3 }],
+			rejectedReferences: [rejected],
+		};
+		const review = { brief: "Readable at a glance", captures: [capture], references: [reference], rubric };
+		const completeReply = {
+			views: [{ label: "Candidate 1", score: 8.5, observation: "Red pixel", fatalDefects: [] }],
+			receipts: [
+				{ label: "Positive reference 1", observation: "Clear hierarchy" },
+				{ label: "Rejected reference 1", observation: "Occluded controls" },
+			],
+			improvements: [],
+			strengths: ["Readable"],
+			missingEvidence: [],
+		};
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("visual-critic", { ...review, references: [capture] })], {
 				stopReason: "toolUse",
 			}),
-			fauxAssistantMessage([fauxToolCall("visual-critic", { ...review, rubric: "mech" })], {
-				stopReason: "toolUse",
-			}),
+			fauxAssistantMessage(
+				[fauxToolCall("visual-critic", { ...review, rubric: { ...rubric, rejectedReferences: [capture] } })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(
+				[
+					fauxToolCall("visual-critic", {
+						...review,
+						rubric: { ...rubric, rejectedReferences: [missingRejected] },
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
 			fauxAssistantMessage([fauxToolCall("visual-critic", review)], { stopReason: "toolUse" }),
 			(context) => {
 				requests.push(context);
 				return fauxAssistantMessage(
-					JSON.stringify({
-						views: [{ label: "Candidate 1", score: 8, observation: "Red pixel", fatalDefects: [] }],
-						receipts: [{ label: "Positive reference 1", observation: "Red pixel" }],
-						improvements: [],
-						strengths: ["Readable"],
-						missingEvidence: [],
-					}),
+					JSON.stringify({ ...completeReply, receipts: completeReply.receipts.slice(0, 1) }),
 				);
+			},
+			fauxAssistantMessage([fauxToolCall("visual-critic", review)], { stopReason: "toolUse" }),
+			(context) => {
+				requests.push(context);
+				return fauxAssistantMessage(JSON.stringify(completeReply));
 			},
 			fauxAssistantMessage("Critic done"),
 		]);
@@ -1901,29 +1929,53 @@ describe("built-in subagents", () => {
 		const results = run.session.messages.filter(
 			(message) => message.role === "toolResult" && message.toolName === "visual-critic",
 		);
-		expect(results).toHaveLength(3);
+		expect(results).toHaveLength(5);
 		expect(structured).toMatchObject([
 			{ review: { verdict: "incomplete" } },
 			{ review: { verdict: "incomplete" } },
-			{ blind: true, review: { verdict: "pass", mean: 8, primary: 8, fatalCount: 0 } },
+			{ review: { verdict: "incomplete" } },
+			{ blind: true, review: { verdict: "incomplete" } },
+			{
+				blind: true,
+				review: {
+					verdict: "pass",
+					mean: 8.5,
+					primary: 8.5,
+					fatalCount: 0,
+					passScore: 8,
+					primaryPassScore: 8.2,
+					rubricName: "dashboard",
+				},
+			},
 		]);
 		expect(results[0]).toMatchObject({ isError: true });
 		expect(results[1]).toMatchObject({
 			isError: true,
-			content: [{ type: "text", text: expect.stringContaining("rejected-examples") }],
+			content: [{ type: "text", text: expect.stringContaining("Image appears more than once") }],
 		});
-		expect(requests).toHaveLength(1);
-		const [context] = requests;
-		expect(tools(context)).toEqual([]);
-		expect(task(context)).toContain("Candidate 1, Positive reference 1");
-		expect(JSON.stringify(context)).not.toMatch(/do-not-leak|Do not send this|used to score poorly/);
-		const user = context.messages.find((message) => message.role === "user");
-		expect(user?.content).toEqual([
-			expect.objectContaining({ type: "text" }),
-			expect.objectContaining({ type: "image" }),
-			expect.objectContaining({ type: "image" }),
-		]);
-		expect(results[2]).toMatchObject({
+		expect(results[2]).toMatchObject({ isError: true });
+		if (results[2].role !== "toolResult") throw new Error("Expected a tool result");
+		expect(contentText(results[2].content)).toContain(missingRejected);
+		expect(results[3]).toMatchObject({
+			isError: true,
+			details: { rejectedReply: { reason: "Missing receipt for Rejected reference 1." } },
+		});
+		expect(requests).toHaveLength(2);
+		for (const context of requests) {
+			expect(tools(context)).toEqual([]);
+			expect(task(context)).toContain("Candidate 1, Positive reference 1, Rejected reference 1");
+			expect(task(context)).toContain(rubric.instructions);
+			expect(task(context)).toContain("passScore >= 8 (mean), primaryPassScore >= 8.2 (primary)");
+			expect(JSON.stringify(context)).not.toMatch(/do-not-leak|Do not send this|used to score poorly/);
+			const user = context.messages.find((message) => message.role === "user");
+			expect(user?.content).toEqual([
+				expect.objectContaining({ type: "text" }),
+				expect.objectContaining({ type: "image" }),
+				expect.objectContaining({ type: "image" }),
+				expect.objectContaining({ type: "image" }),
+			]);
+		}
+		expect(results[4]).toMatchObject({
 			isError: false,
 			details: {
 				isolated: true,
@@ -1932,9 +1984,23 @@ describe("built-in subagents", () => {
 				images: [
 					{ label: "Candidate 1", path: capture },
 					{ label: "Positive reference 1", path: reference },
+					{ label: "Rejected reference 1", path: rejected },
 				],
 			},
 		});
+		const finalResult = getToolResult(run, "visual-critic");
+		initTheme("dark");
+		const card = new ToolExecutionComponent(
+			"visual-critic",
+			finalResult.toolCallId,
+			review,
+			{},
+			run.session.getToolDefinition("visual-critic"),
+			new TuiMainScreen(new VirtualTerminal()),
+			root,
+		);
+		card.updateResult(finalResult);
+		expect(stripAnsi(card.render(160).join("\n"))).toContain("1 captures · 1 references · 1 rejected");
 	});
 
 	test("accepts Astra's original dash report in one turn and keeps the scores on their images", async () => {
@@ -1948,7 +2014,6 @@ describe("built-in subagents", () => {
 			brief: "Review the dash effects",
 			captures: [blue, red, player],
 			references: [reference],
-			rubric: "general",
 		};
 		const reply = readFileSync(new URL("../fixtures/visual-critic-astra-dash.json", import.meta.url), "utf8");
 		let result: unknown;
@@ -1990,7 +2055,7 @@ describe("built-in subagents", () => {
 		writeFileSync(capture, PNG);
 		writeFileSync(reference, PNG);
 		const name = "visual-critic";
-		const params = { brief: "Review the motion", captures: [capture], references: [reference], rubric: "general" };
+		const params = { brief: "Review the motion", captures: [capture], references: [reference] };
 		const reply = '  {"verdict":"incomplete","missingEvidence":42}\n';
 		const reason = "/missingEvidence: must be array";
 		run.setResponses([
