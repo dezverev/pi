@@ -2,14 +2,20 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Project-local subagent models](docs/subagents.md#configure-each-role):** Set a different model in each project without changing the model other projects use. Use `/<subagent> globalmodel` to update the shared default.
+- **[Implementation guidance](docs/subagents.md#delegate-an-implementation-piece):** Choose how much of the implementation plan the parent writes before handing work to `implementationsubagent`.
+- **GPT-6.3 Astra:** Select `gpt-6.3-astra` on OpenAI or OpenAI Codex without changing provider defaults.
+
+### Breaking Changes
+
+- `/<subagent> model` now saves a project override under `.zzpi/subagents/`. To change the shared default as before, use `/<subagent> globalmodel`. Native and MCP calls use the project override first and the global default when no override exists.
+
 ### Added
 
 - GPT-6.3 Astra (`gpt-6.3-astra`) is selectable on OpenAI and OpenAI Codex. Provider defaults are unchanged.
 - Added **Implementation guidance** (`low`, `medium`, `high`) to control how much detail the parent provides in implementation documents and handoffs, independently of the worker model.
-
-### Changed
-
-- `/<subagent> model` now saves a project override under `.zzpi/subagents/`. Use `/<subagent> globalmodel` to set the existing shared default. Native and MCP calls use the project override first and the global default when no override exists.
 
 ### Fixed
 
