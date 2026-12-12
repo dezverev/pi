@@ -5,18 +5,19 @@
 ### New Features
 
 - **[Opt-in `implementationsubagent` over local MCP](docs/subagents.md#use-the-scout-from-another-mcp-client):** Pass `--implementation` to `zzpi subagents-mcp --cwd <directory>` (when **Use implementationsubagent** is enabled in settings) to also expose `implementationsubagent` alongside `readsubagent`, with verified handoff metadata and grouped usage totals.
-
-### Added
-
-- Added `--implementation` to `zzpi subagents-mcp --cwd <directory>` so local MCP clients can optionally invoke `implementationsubagent` when allowed by the saved **Use implementationsubagent** setting.
+- **[Repository-defined `visual-critic` rubrics](docs/subagents.md#submit-a-visual-review):** Replace the hardcoded `mech` rubric with an optional structured `rubric` object supporting custom evaluation instructions, `passScore`, `primaryPassScore`, `fatalCap`, custom `fatalCaps`, and caller-supplied `rejectedReferences`.
 
 ### Breaking Changes
 
-- Replaced the built-in `visual-critic` `"general" | "mech"` string `rubric` parameter (and hardcoded `mech` rejected-floor paths and `gutCheck` gate) with an optional structured `rubric` object (`name`, `instructions`, `passScore`, `primaryPassScore`, `fatalCap`, `fatalCaps`, `rejectedReferences`). Omit `rubric` for the general default (`passScore: 7.5`, `fatalCap: 6.5`), or pass a repository-defined rubric directly.
+- Replaced the built-in `visual-critic` `"general" | "mech"` string `rubric` parameter (and hardcoded `mech` rejected-floor paths and `gutCheck` gate) with an optional structured `rubric` object (`name`, `instructions`, `passScore`, `primaryPassScore`, `fatalCap`, `fatalCaps`, `rejectedReferences`). Omit `rubric` for the general default (`passScore: 7.5`, `fatalCap: 6.5`), or pass a repository-defined rubric directly ([#7](https://github.com/dezverev/pi/pull/7)).
+
+### Added
+
+- Added `--implementation` to `zzpi subagents-mcp --cwd <directory>` so local MCP clients can optionally invoke `implementationsubagent` when allowed by the saved **Use implementationsubagent** setting ([#8](https://github.com/dezverev/pi/pull/8)).
 
 ### Changed
 
-- `visual-critic` now evaluates configurable `passScore`, `primaryPassScore`, `fatalCap`, custom `fatalCaps` defect kinds, and caller-supplied `rejectedReferences` instead of hardcoding domain-specific rubrics in zzpi, and includes the applied pass thresholds and rubric name in its report and structured output. See [Submit a visual review](docs/subagents.md#submit-a-visual-review).
+- `visual-critic` now evaluates configurable `passScore`, `primaryPassScore`, `fatalCap`, custom `fatalCaps` defect kinds, and caller-supplied `rejectedReferences` instead of hardcoding domain-specific rubrics in zzpi, and includes the applied pass thresholds and rubric name in its report and structured output. See [Submit a visual review](docs/subagents.md#submit-a-visual-review) ([#7](https://github.com/dezverev/pi/pull/7)).
 
 ## [1.7.8] - 2026-12-11
 
