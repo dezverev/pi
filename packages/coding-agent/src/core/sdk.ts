@@ -53,6 +53,8 @@ export interface CreateAgentSessionOptions {
 	agentDir?: string;
 	/** Internal: keep nested scouts in the parent agent directory's subagent profiles. */
 	subagentAgentDir?: string;
+	/** Internal: propagate an outer tool-image block override into nested subagent sessions. */
+	blockSubagentToolImages?: boolean;
 	/** Internal: share the parent-owned Rust workspace with nested scouts. */
 	rustSymbols?: RustSymbols;
 
@@ -463,6 +465,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		settingsManager,
 		cwd,
 		subagentAgentDir: options.subagentAgentDir ?? agentDir,
+		blockSubagentToolImages: options.blockSubagentToolImages,
 		rustSymbols: options.rustSymbols,
 		scopedModels: options.scopedModels,
 		resourceLoader,

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Opt-in `implementationsubagent` over local MCP](docs/subagents.md#use-the-scout-from-another-mcp-client):** Pass `--implementation` to `zzpi subagents-mcp --cwd <directory>` (when **Use implementationsubagent** is enabled in settings) to also expose `implementationsubagent` alongside `readsubagent`, with verified handoff metadata and grouped usage totals.
+
+### Added
+
+- Added `--implementation` to `zzpi subagents-mcp --cwd <directory>` so local MCP clients can optionally invoke `implementationsubagent` when allowed by the saved **Use implementationsubagent** setting.
+
 ### Breaking Changes
 
 - Replaced the built-in `visual-critic` `"general" | "mech"` string `rubric` parameter (and hardcoded `mech` rejected-floor paths and `gutCheck` gate) with an optional structured `rubric` object (`name`, `instructions`, `passScore`, `primaryPassScore`, `fatalCap`, `fatalCaps`, `rejectedReferences`). Omit `rubric` for the general default (`passScore: 7.5`, `fatalCap: 6.5`), or pass a repository-defined rubric directly.

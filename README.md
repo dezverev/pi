@@ -1,6 +1,6 @@
 # zzpi
 
-zzpi is an opinionated fork of [Pi](https://github.com/earendil-works/pi). It keeps Pi's extensible terminal agent harness, shared `.pi/` configuration, and SDK compatibility, while adding built-in engineering subagents, `/goal` review loops, local MCP export for the read scout, stricter skill/context isolation, and standalone GitHub Release installers.
+zzpi is an opinionated fork of [Pi](https://github.com/earendil-works/pi). It keeps Pi's extensible terminal agent harness, shared `.pi/` configuration, and SDK compatibility, while adding built-in engineering subagents, `/goal` review loops, local MCP export for `readsubagent` and optional `implementationsubagent`, stricter skill/context isolation, and standalone GitHub Release installers.
 
 It installs as `@dezverev/zzpi` and runs as `zzpi`, leaving any existing `pi` command in place.
 
@@ -18,7 +18,7 @@ Upstream Pi deliberately leaves subagents and review loops to external packages.
   - `visual-critic` — blind review of rendered screenshots against positive (and optional rejected) references with a general default rubric or repo-supplied structured rubrics (custom instructions, passing score thresholds, and fatal-defect caps).
 - **Per-role configuration and cost tracking**: Each subagent has its own profile directory (`~/.pi/agent/subagents/<tool>/`), independent `/<tool> model` and `/<tool> thinking` controls, session/startup toggles (`/<tool> on|off|toggle|status` and `/settings`), and reported token/cost usage folded into parent session totals.
 - **Goal mode (`/goal`)** ([docs](packages/coding-agent/docs/subagents.md#goal-mode)): Run `/goal <prompt>` or `/goal @file` to keep working until three independent `vettingagents` confirm the goal is verified and ready to hand over, with adaptive retry guidance and stall detection.
-- **Expose `readsubagent` over local MCP** ([docs](packages/coding-agent/docs/subagents.md#use-the-scout-from-another-mcp-client)): Run `zzpi subagents-mcp --cwd <dir>` so other MCP clients (such as Claude Code) can call zzpi's `readsubagent` profile and receive its report and usage totals.
+- **Expose subagents over local MCP** ([docs](packages/coding-agent/docs/subagents.md#use-the-scout-from-another-mcp-client)): Run `zzpi subagents-mcp --cwd <dir>` so other MCP clients (such as Claude Code) can call zzpi's `readsubagent` profile by default, or pass `--implementation` (when enabled in zzpi settings) to also opt into `implementationsubagent` with verified handoff metadata and usage totals.
 - **Isolated skill and context discovery**: Automatically discovers skills only in Pi's own configuration directories (not `.agents/skills/`), removes the `CLAUDE.md` fallback context file (`AGENTS.md` and `AGENTS.override.md` still load), and adds a global `disableSkills` setting.
 - **Windows Terminal inline images**: Renders inline image previews via Sixel in Sixel-capable Windows Terminal sessions without extra setup.
 - **Standalone GitHub Release installers and side-by-side updates**: Ships checksum-verified `zzpi` binaries for macOS, Linux, and Windows from `dezverev/pi` with `zzpi update --self` (ignoring upstream `selfUpdateCommand` / `PI_SELF_UPDATE_COMMAND` in favor of `ZZPI_SELF_UPDATE_COMMAND`).

@@ -10,20 +10,28 @@ import { SettingsManager } from "../settings-manager.ts";
 import { startReadSubagentMcpServer } from "./readsubagent-mcp.ts";
 import { RustSymbols } from "./rust-symbols.ts";
 
-const USAGE = `Usage: ${APP_NAME} subagents-mcp --cwd <directory>`;
+const USAGE = `Usage: ${APP_NAME} subagents-mcp --cwd <directory> [--implementation]`;
 
 export async function runSubagentsMcpCommand(
 	args: string[],
 	options: { cwd: string; agentDir: string },
 ): Promise<number> {
 	let cwd: string;
+	let implementationRequested = false;
 	try {
 		const { values } = parseArgs({
 			args,
-			options: { cwd: { type: "string" }, help: { type: "boolean", short: "h" } },
+			options: {
+				cwd: { type: "string" },
+				help: { type: "boolean", short: "h" },
+				implementation: { type: "boolean" },
+			},
 		});
+		implementationRequested = Boolean(values.implementation);
 		if (values.help) {
-			console.log(`${USAGE}\n\nServe readsubagent over local MCP stdio.`);
+			console.log(
+				`${USAGE}\n\nServe readsubagent and optional implementationsubagent over local MCP stdio.\n\n  --implementation  Enable implementationsubagent when allowed by Pi settings.`,
+			);
 			return 0;
 		}
 		if (!values.cwd?.trim()) throw new Error("A workspace directory is required.");
@@ -80,6 +88,8 @@ export async function runSubagentsMcpCommand(
 		const blockImages = settings.getBlockImages();
 		const server = await startReadSubagentMcpServer({
 			enabled: settings.getUseReadSubagent(),
+			implementationRequested,
+			implementationEnabled: implementationRequested && settings.getUseImplementationSubagent(),
 			environment: {
 				agentDir: options.agentDir,
 				allowReadSubagent: false,

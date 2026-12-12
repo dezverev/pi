@@ -279,6 +279,8 @@ export interface AgentSessionConfig {
 	cwd: string;
 	/** Agent directory containing the built-in subagent profiles. */
 	subagentAgentDir?: string;
+	/** Propagate an outer tool-image block override into nested subagent sessions. */
+	blockSubagentToolImages?: boolean;
 	rustSymbols?: RustSymbols;
 	/** Models to cycle through with Ctrl+P (from --models flag) */
 	scopedModels?: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
@@ -483,6 +485,7 @@ export class AgentSession {
 	private _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
 	private _subagentAgentDir: string;
+	private readonly _blockSubagentToolImages: boolean;
 	private readonly rustSymbols: RustSymbols;
 	private readonly ownsRustSymbols: boolean;
 	/** Registration settings are applied only when building the runtime, not when /settings saves them. */
@@ -547,6 +550,7 @@ export class AgentSession {
 		this._resourceLoader = config.resourceLoader;
 		this._customTools = config.customTools ?? [];
 		this._subagentAgentDir = config.subagentAgentDir ?? getAgentDir();
+		this._blockSubagentToolImages = config.blockSubagentToolImages ?? false;
 		this._cwd = config.cwd;
 		this.ownsRustSymbols = !config.rustSymbols;
 		this.rustSymbols =
@@ -4070,6 +4074,7 @@ export class AgentSession {
 				model: this.model,
 				persist: this.sessionFile !== undefined,
 				blockImages: this.settingsManager.getBlockImages(),
+				...(this._blockSubagentToolImages ? { blockToolImages: true } : {}),
 				appendUsage: (record) => this._appendUsage(record),
 			}))) {
 				if (!this._unloadedSubagents.has(tool.name)) this._baseToolDefinitions.set(tool.name, tool);

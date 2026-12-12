@@ -1,14 +1,29 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { type CallToolResult, McpClient, PipeTransport } from "@earendil-works/pi-mcp";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import type { UsageRecord } from "../src/core/extensions/index.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { ChildEnvironment } from "../src/core/subagents/child.ts";
 import {
+	createImplementationTool,
+	type ImplementationHandoff,
+	ImplementationPreflightError,
+} from "../src/core/subagents/implementation.ts";
+import { IMPLEMENTATION_DOC_ROOT } from "../src/core/subagents/implementation-docs.ts";
+import * as mcpServerModule from "../src/core/subagents/readsubagent-mcp.ts";
+import {
+	type ReadSubagentMcpImplementationFactory,
 	type ReadSubagentMcpOptions,
 	type ReadSubagentMcpScoutFactory,
 	type ReadSubagentMcpServer,
 	startReadSubagentMcpServer,
 } from "../src/core/subagents/readsubagent-mcp.ts";
+import { runSubagentsMcpCommand } from "../src/core/subagents/readsubagent-mcp-command.ts";
 import { RustSymbols } from "../src/core/subagents/rust-symbols.ts";
 import { createReadSubagentTool } from "../src/core/subagents/tools.ts";
 
@@ -29,6 +44,7 @@ interface Harness {
 }
 
 const harnesses: Harness[] = [];
+const temporaryDirectories: string[] = [];
 
 afterEach(async () => {
 	await Promise.all(
@@ -37,11 +53,23 @@ afterEach(async () => {
 			await server.closed.catch(() => {});
 		}),
 	);
+	for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
+	vi.restoreAllMocks();
 });
 
 async function launch(
 	overrides: Partial<
-		Pick<ReadSubagentMcpOptions, "enabled" | "scoutFactory" | "shutdownSignal" | "drainTimeoutMs">
+		Pick<
+			ReadSubagentMcpOptions,
+			| "enabled"
+			| "environment"
+			| "scoutFactory"
+			| "implementationEnabled"
+			| "implementationRequested"
+			| "implementationFactory"
+			| "shutdownSignal"
+			| "drainTimeoutMs"
+		>
 	> = {},
 ): Promise<Harness> {
 	const stdin = new PassThrough();
@@ -88,12 +116,64 @@ function result(
 	return { content: [{ type: "text", text }], details, isError };
 }
 
-function usage(provider: string, model: string, input: number): UsageRecord {
+type ImplementationExecute = ReturnType<ReadSubagentMcpImplementationFactory>["execute"];
+type ImplementationResult = Awaited<ReturnType<ImplementationExecute>>;
+
+function implementationFactory(execute: ImplementationExecute): ReadSubagentMcpImplementationFactory {
+	return (getEnvironment) => ({ ...createImplementationTool(getEnvironment), execute });
+}
+
+function implementationHandoff(overrides: Partial<ImplementationHandoff> = {}): ImplementationHandoff {
+	return {
+		executionStatus: "completed",
+		pieceStatus: "completed",
+		confidence: 95,
+		confidenceCheckpointCount: 3,
+		confidenceEvidenceValid: true,
+		confidenceGatePassed: true,
+		confidenceRunId: "fixture-run",
+		confidenceThreshold: 85,
+		minimumObservedConfidence: 90,
+		documentPath: `${IMPLEMENTATION_DOC_ROOT}/fixture.md`,
+		documentUnchanged: true,
+		ledgerPath: `${IMPLEMENTATION_DOC_ROOT}/ledgers/fixture.ledger.md`,
+		ledgerUpdated: true,
+		handoffAccepted: true,
+		...overrides,
+	};
+}
+
+function implementationResult(
+	text: string,
+	handoff = implementationHandoff(),
+	options: { isError?: boolean; status?: string; model?: string; durationMs?: number } = {},
+): ImplementationResult {
+	return {
+		content: [{ type: "text", text }],
+		isError: options.isError ?? false,
+		structuredContent: handoff,
+		details: {
+			...handoff,
+			status: (options.status ?? handoff.executionStatus) as ImplementationResult["details"]["status"],
+			model: options.model ?? "fixture/implementation",
+			durationMs: options.durationMs ?? 24,
+		},
+	} as ImplementationResult;
+}
+
+const implementationArgs = {
+	implementationDoc: `${IMPLEMENTATION_DOC_ROOT}/fixture.md`,
+	task: "Implement one coherent focused adapter piece.",
+	acceptanceCriteria: ["The implementation exposes the approved MCP behavior."],
+	focusedValidation: ["Run the focused Vitest targets."],
+};
+
+function usage(provider: string, model: string, input: number, note: string = "readsubagent"): UsageRecord {
 	return {
 		kind: "subagent",
 		provider,
 		model,
-		note: "readsubagent",
+		note,
 		usage: {
 			input,
 			output: input + 1,
@@ -111,6 +191,7 @@ function receipt(call: CallToolResult): {
 	model?: string;
 	durationMs: number;
 	usage: Array<Record<string, unknown>>;
+	handoff?: ImplementationHandoff;
 } {
 	return call.structuredContent as ReturnType<typeof receipt>;
 }
@@ -192,6 +273,7 @@ describe("readsubagent MCP adapter", () => {
 		expect(receipt(second).usage[0]).toMatchObject({ provider: "fixture", model: "same", input: 7 });
 		expect(receipt(first).usage[0]).not.toEqual(receipt(second).usage[0]);
 		expect(seen).toHaveLength(2);
+		expect(seen.every(({ environment: current }) => current.allowReadSubagent === false)).toBe(true);
 		expect(seen[0].environment.appendUsage).not.toBe(seen[1].environment.appendUsage);
 	});
 
@@ -319,5 +401,557 @@ describe("readsubagent MCP adapter", () => {
 		const { server, stdout } = await launch();
 		stdout.destroy(new Error("fixture output failure"));
 		await expect(server.closed).resolves.toEqual({ status: "failed", reason: "transport-failed" });
+	});
+});
+
+describe("implementationsubagent MCP adapter", () => {
+	const enabledImplementation = { implementationEnabled: true, implementationRequested: true };
+
+	test("keeps the default endpoint read-only and distinguishes launch opt-in from disabled settings", async () => {
+		let readDefaultExecutions = 0;
+		const defaultHarness = await launch({
+			implementationFactory: implementationFactory(async () => {
+				readDefaultExecutions++;
+				return implementationResult("should not run");
+			}),
+		});
+		expect((await defaultHarness.client.listTools()).map(({ name }) => name)).toEqual(["readsubagent"]);
+		const defaultCall = await defaultHarness.client.callTool("implementationsubagent", implementationArgs);
+		expect(defaultCall.isError).toBe(true);
+		expect(text(defaultCall)).toBe(
+			"implementationsubagent is not enabled for this MCP server; pass --implementation at launch.",
+		);
+		expect(readDefaultExecutions).toBe(0);
+
+		const settingsHarness = await launch({ implementationRequested: true, implementationEnabled: false });
+		expect((await settingsHarness.client.listTools()).map(({ name }) => name)).toEqual(["readsubagent"]);
+		const settingsCall = await settingsHarness.client.callTool("implementationsubagent", implementationArgs);
+		expect(settingsCall.isError).toBe(true);
+		expect(text(settingsCall)).toBe("implementationsubagent is disabled by Pi settings.");
+	});
+
+	test("advertises implementation alone when readsubagent is disabled and forwards that setting", async () => {
+		let seenEnvironment: ChildEnvironment | undefined;
+		const onlyImplementationFactory: ReadSubagentMcpImplementationFactory = (getEnvironment) => ({
+			...createImplementationTool(getEnvironment),
+			async execute() {
+				seenEnvironment = getEnvironment();
+				return implementationResult("implementation report");
+			},
+		});
+		const { client } = await launch({
+			enabled: false,
+			...enabledImplementation,
+			implementationFactory: onlyImplementationFactory,
+		});
+		const only = await client.listTools();
+		expect(only.map(({ name }) => name)).toEqual(["implementationsubagent"]);
+		const call = await client.callTool("implementationsubagent", implementationArgs);
+		expect(call.isError).not.toBe(true);
+		expect(text(call)).toBe("implementation report");
+		expect(seenEnvironment?.allowReadSubagent).toBe(false);
+		const scoutCall = await client.callTool("readsubagent", { question: "map files" });
+		expect(text(scoutCall)).toContain("disabled");
+	});
+
+	test("validates the exact native implementation schema before invoking the worker", async () => {
+		let executions = 0;
+		const { client } = await launch({
+			...enabledImplementation,
+			implementationFactory: implementationFactory(async () => {
+				executions++;
+				return implementationResult("should not run");
+			}),
+		});
+		const tool = (await client.listTools()).find(({ name }) => name === "implementationsubagent");
+		expect(tool?.inputSchema).toMatchObject({ type: "object", additionalProperties: false });
+		expect(tool?.inputSchema.properties).not.toHaveProperty("cwd");
+		expect(tool?.inputSchema.required).toEqual(
+			expect.arrayContaining(["implementationDoc", "task", "acceptanceCriteria", "focusedValidation"]),
+		);
+		for (const args of [
+			{},
+			{ ...implementationArgs, task: "short" },
+			{ ...implementationArgs, unknown: true },
+			{ ...implementationArgs, acceptanceCriteria: [] },
+		]) {
+			const call = await client.callTool("implementationsubagent", args);
+			expect(call.isError).toBe(true);
+			expect(receipt(call).status).toBe("invalid");
+		}
+		expect(executions).toBe(0);
+	});
+
+	test("returns capped native text, handoff, model, grouped nested usage, and role environment", async () => {
+		let seen: { environment: ChildEnvironment; args: unknown } | undefined;
+		const footer =
+			"\n\n## Handoff verification\n- handoffAccepted=true\n- ledgerUpdated=true: docs/artifacts/implementationdocs/ledgers/fixture.ledger.md";
+		const report = `${"x".repeat(44_000)}${footer}`;
+		const nativeFactory: ReadSubagentMcpImplementationFactory = (getEnvironment) => ({
+			...createImplementationTool(getEnvironment),
+			async execute(_id, args) {
+				const current = getEnvironment();
+				seen = { environment: current, args };
+				current.appendUsage(usage("fixture", "implementation", 2, "implementationsubagent"));
+				current.appendUsage(usage("fixture", "implementation", 3, "readsubagent"));
+				current.appendUsage(usage("fixture", "scout", 7, "readsubagent"));
+				return implementationResult(report);
+			},
+		});
+		const { client } = await launch({
+			...enabledImplementation,
+			environment: { ...environment, blockToolImages: true },
+			implementationFactory: nativeFactory,
+		});
+		const call = await client.callTool("implementationsubagent", implementationArgs);
+		expect(text(call)).toHaveLength(44_000);
+		expect(text(call).endsWith(footer)).toBe(true);
+		expect(receipt(call)).toMatchObject({
+			report: text(call),
+			status: "completed",
+			model: "fixture/implementation",
+			durationMs: 24,
+			handoff: { handoffAccepted: true, pieceStatus: "completed" },
+		});
+		expect(receipt(call).usage).toHaveLength(2);
+		expect(receipt(call).usage[0]).toMatchObject({ provider: "fixture", model: "implementation", input: 5 });
+		expect(seen?.args).toEqual(implementationArgs);
+		expect(seen?.environment.allowReadSubagent).toBe(true);
+		expect(seen?.environment.blockImages).toBe(true);
+		expect(seen?.environment.blockToolImages).toBe(true);
+	});
+
+	test.each(["blocked", "needs-decomposition"] as const)(
+		"returns a valid %s handoff without treating the MCP call as a crash",
+		async (pieceStatus) => {
+			const handoff = implementationHandoff({ pieceStatus, confidence: 79, handoffAccepted: false });
+			const { client } = await launch({
+				...enabledImplementation,
+				implementationFactory: implementationFactory(async () =>
+					implementationResult(`## Status\n${pieceStatus}`, handoff, { status: "blocked" }),
+				),
+			});
+			const call = await client.callTool("implementationsubagent", implementationArgs);
+			expect(call.isError).not.toBe(true);
+			expect(receipt(call)).toMatchObject({ status: "blocked", handoff: { pieceStatus, handoffAccepted: false } });
+		},
+	);
+
+	test("marks a malformed completed report as an error while preserving its verification handoff", async () => {
+		const handoff = implementationHandoff({
+			pieceStatus: undefined,
+			handoffAccepted: false,
+			parseError: "[format:status-heading] Missing status",
+			parseErrorCode: "status-heading",
+			parseErrorKind: "format",
+		});
+		const { client } = await launch({
+			...enabledImplementation,
+			implementationFactory: implementationFactory(async () =>
+				implementationResult("malformed report\n\n## Handoff verification", handoff, {
+					isError: true,
+					status: "blocked",
+				}),
+			),
+		});
+		const call = await client.callTool("implementationsubagent", implementationArgs);
+		expect(call.isError).toBe(true);
+		expect(receipt(call)).toMatchObject({ status: "blocked", handoff: { parseErrorCode: "status-heading" } });
+	});
+
+	test.each(["failed", "aborted", "timeout", "loop_detected"] as const)(
+		"redacts %s execution text, keeps usage, and strips raw artifact errors",
+		async (executionStatus) => {
+			const handoff = implementationHandoff({
+				executionStatus,
+				pieceStatus: undefined,
+				handoffAccepted: false,
+				documentError: "secret document /private/host/path",
+				ledgerError: "secret ledger /private/host/path",
+			});
+			const { client } = await launch({
+				...enabledImplementation,
+				implementationFactory: (getEnvironment) => ({
+					...createImplementationTool(getEnvironment),
+					async execute() {
+						getEnvironment().appendUsage(usage("fixture", "implementation", 4, "implementationsubagent"));
+						return implementationResult("provider secret and partial output", handoff, {
+							isError: true,
+							status: executionStatus,
+						});
+					},
+				}),
+			});
+			const call = await client.callTool("implementationsubagent", implementationArgs);
+			expect(call.isError).toBe(true);
+			expect(text(call)).toContain(`implementationsubagent ${executionStatus}`);
+			expect(text(call)).not.toContain("provider secret");
+			expect(receipt(call)).toMatchObject({ status: executionStatus });
+			expect(receipt(call).usage).toHaveLength(1);
+			expect(receipt(call).handoff).not.toHaveProperty("documentError");
+			expect(receipt(call).handoff).not.toHaveProperty("ledgerError");
+		},
+	);
+
+	test.each([
+		["busy", "active piece", "busy"],
+		["invalid", "invalid implementation document", "invalid"],
+	] as const)("surfaces safe %s preflight errors", async (reason, message, status) => {
+		const { client } = await launch({
+			...enabledImplementation,
+			implementationFactory: implementationFactory(async () => {
+				throw new ImplementationPreflightError(reason, message);
+			}),
+		});
+		const call = await client.callTool("implementationsubagent", implementationArgs);
+		expect(call.isError).toBe(true);
+		expect(text(call)).toBe(message);
+		expect(receipt(call)).toMatchObject({ status, usage: [] });
+	});
+
+	test("redacts unexpected implementation throws while retaining collected usage", async () => {
+		const factoryWithThrow: ReadSubagentMcpImplementationFactory = (getEnvironment) => ({
+			...createImplementationTool(getEnvironment),
+			async execute() {
+				getEnvironment().appendUsage(usage("fixture", "implementation", 1, "implementationsubagent"));
+				throw new Error("provider stack secret");
+			},
+		});
+		const { client } = await launch({
+			...enabledImplementation,
+			implementationFactory: factoryWithThrow,
+		});
+		const call = await client.callTool("implementationsubagent", implementationArgs);
+		expect(call.isError).toBe(true);
+		expect(text(call)).toBe(
+			"implementationsubagent failed while using Pi's local implementation profile and sessions.",
+		);
+		expect(receipt(call)).toMatchObject({ status: "failed" });
+		expect(receipt(call).usage).toHaveLength(1);
+	});
+
+	test("exercises the real implementation concurrency guard through MCP", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-subagents-mcp-"));
+		temporaryDirectories.push(cwd);
+		const agentDir = join(cwd, "agent");
+		mkdirSync(join(cwd, IMPLEMENTATION_DOC_ROOT, "ledgers"), { recursive: true });
+		mkdirSync(join(agentDir, "subagents", "implementationsubagent"), { recursive: true });
+		writeFileSync(join(cwd, implementationArgs.implementationDoc), "Approved design");
+
+		const faux = registerFauxProvider({ models: [{ id: "worker", input: ["text"] }] });
+		const model = faux.getModel();
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					[model.provider]: {
+						baseUrl: model.baseUrl,
+						api: faux.api,
+						apiKey: "faux-key",
+						models: faux.models,
+					},
+				},
+			}),
+		);
+		writeFileSync(
+			join(agentDir, "subagents", "implementationsubagent", "settings.json"),
+			JSON.stringify({ defaultProvider: model.provider, defaultModel: model.id }),
+		);
+
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		faux.setResponses([
+			() => {
+				started.resolve();
+				return release.promise.then(() => fauxAssistantMessage("malformed child report"));
+			},
+		]);
+		try {
+			const { client } = await launch({
+				...enabledImplementation,
+				scoutFactory: factory(async () => result("scout concurrent answer")),
+				environment: {
+					...environment,
+					agentDir,
+					cwd,
+					rustSymbols: new RustSymbols(cwd, agentDir, () => false),
+					blockToolImages: true,
+				},
+			});
+			const first = client.callTool("implementationsubagent", implementationArgs);
+			const firstOutcome = await Promise.race([
+				started.promise.then(() => "started" as const),
+				first.then((value) => ({ value })),
+			]);
+			expect(firstOutcome).toBe("started");
+			const second = await client.callTool("implementationsubagent", implementationArgs);
+			expect(second.isError).toBe(true);
+			expect(receipt(second)).toMatchObject({ status: "busy", usage: [] });
+			expect(text(second)).toContain("active piece");
+
+			// readsubagent can still run concurrently on the same server while implementation is active.
+			const concurrentScout = await client.callTool("readsubagent", {
+				question: "check concurrent scout",
+			});
+			expect(concurrentScout.isError).not.toBe(true);
+			expect(text(concurrentScout)).toBe("scout concurrent answer");
+
+			release.resolve();
+			const firstResult = await first;
+			expect(firstResult.isError).toBe(true);
+			expect(receipt(firstResult)).toMatchObject({
+				status: "blocked",
+				model: `${model.provider}/${model.id}`,
+				handoff: { executionStatus: "completed", handoffAccepted: false },
+			});
+		} finally {
+			release.resolve();
+			faux.unregister();
+		}
+	});
+
+	test("sanitizes a real missing-document and invalid-ledger preflight error through MCP", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-subagents-mcp-"));
+		temporaryDirectories.push(cwd);
+		mkdirSync(join(cwd, IMPLEMENTATION_DOC_ROOT, "ledgers"), { recursive: true });
+		const missing = `${IMPLEMENTATION_DOC_ROOT}/missing.md`;
+		const { client } = await launch({
+			...enabledImplementation,
+			environment: { ...environment, cwd },
+		});
+		const call = await client.callTool("implementationsubagent", {
+			...implementationArgs,
+			implementationDoc: missing,
+		});
+		expect(call.isError).toBe(true);
+		expect(receipt(call)).toMatchObject({ status: "invalid", usage: [] });
+		expect(text(call)).toBe(`implementation document not found: ${missing}`);
+		expect(text(call)).not.toContain(cwd);
+
+		// A directory at the derived ledger path is classified as an invalid preflight error, not a worker failure.
+		writeFileSync(join(cwd, implementationArgs.implementationDoc), "Approved design");
+		mkdirSync(join(cwd, IMPLEMENTATION_DOC_ROOT, "ledgers", "fixture.ledger.md"));
+		const badLedger = await client.callTool("implementationsubagent", implementationArgs);
+		expect(badLedger.isError).toBe(true);
+		expect(receipt(badLedger)).toMatchObject({ status: "invalid", usage: [] });
+		expect(text(badLedger)).toContain("implementation ledger must be a regular file");
+		expect(text(badLedger)).not.toContain(cwd);
+	});
+
+	test("propagates blockToolImages into nested readsubagent and harvests nested usage end to end", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "pi-subagents-mcp-nested-"));
+		temporaryDirectories.push(cwd);
+		const agentDir = join(cwd, "agent");
+		mkdirSync(join(cwd, IMPLEMENTATION_DOC_ROOT, "ledgers"), { recursive: true });
+		mkdirSync(join(agentDir, "subagents", "implementationsubagent"), { recursive: true });
+		mkdirSync(join(agentDir, "subagents", "readsubagent"), { recursive: true });
+		writeFileSync(join(cwd, implementationArgs.implementationDoc), "Approved design");
+		writeFileSync(
+			join(cwd, "pixel.png"),
+			Buffer.from(
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+				"base64",
+			),
+		);
+
+		const faux = registerFauxProvider({
+			models: [
+				{ id: "worker", input: ["text"] },
+				{ id: "scout-vision", input: ["text", "image"] },
+			],
+		});
+		const workerModel = faux.getModel("worker");
+		const scoutModel = faux.getModel("scout-vision");
+		if (!workerModel || !scoutModel) throw new Error("Missing faux models");
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					[workerModel.provider]: {
+						baseUrl: workerModel.baseUrl,
+						api: faux.api,
+						apiKey: "faux-key",
+						models: faux.models,
+					},
+				},
+			}),
+		);
+		writeFileSync(
+			join(agentDir, "subagents", "implementationsubagent", "settings.json"),
+			JSON.stringify({ defaultProvider: workerModel.provider, defaultModel: workerModel.id }),
+		);
+		writeFileSync(
+			join(agentDir, "subagents", "readsubagent", "settings.json"),
+			JSON.stringify({
+				defaultProvider: scoutModel.provider,
+				defaultModel: scoutModel.id,
+				images: { blockImages: false },
+			}),
+		);
+
+		const scoutContexts: TranscriptContext[] = [];
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Inspect pixel.png", path: "pixel.png" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxToolCall("read", { path: "pixel.png" })], { stopReason: "toolUse" }),
+			(context) => {
+				scoutContexts.push(context);
+				return fauxAssistantMessage("Checked pixel.png without image data.");
+			},
+			fauxAssistantMessage(
+				"## Status\nblocked\n\n## Confidence\n75%\n\n## Low-confidence reason\nImage preview blocked.\n\n## Clarifications needed\nPlease confirm whether text-only inspection suffices.\n\n## Summary\nChecked via nested scout.",
+			),
+		]);
+
+		try {
+			const { client } = await launch({
+				...enabledImplementation,
+				environment: {
+					...environment,
+					agentDir,
+					cwd,
+					rustSymbols: new RustSymbols(cwd, agentDir, () => false),
+					blockImages: true,
+					blockToolImages: true,
+				},
+			});
+			const call = await client.callTool("implementationsubagent", implementationArgs);
+			expect(call.isError).not.toBe(true);
+			expect(scoutContexts).toHaveLength(1);
+			const scoutToolResult = scoutContexts[0]?.messages.find((message) => message.role === "toolResult");
+			expect(scoutToolResult?.content.some((part) => part.type === "image")).toBe(false);
+			expect(
+				scoutToolResult?.content.some(
+					(part) => part.type === "text" && part.text.includes("Image reading is disabled."),
+				),
+			).toBe(true);
+			expect(receipt(call)).toMatchObject({
+				status: "blocked",
+				model: `${workerModel.provider}/${workerModel.id}`,
+				handoff: { executionStatus: "completed", pieceStatus: "blocked", handoffAccepted: false },
+			});
+			const models = receipt(call).usage.map((entry) => entry.model);
+			expect(models).toEqual(expect.arrayContaining([workerModel.id, scoutModel.id]));
+		} finally {
+			faux.unregister();
+		}
+	});
+
+	test("sends bounded neutral implementation progress and cancellation aborts the child", async () => {
+		const started = Promise.withResolvers<void>();
+		const cleaned = Promise.withResolvers<void>();
+		let aborts = 0;
+		const progress: Array<{ message?: string }> = [];
+		const { client } = await launch({
+			...enabledImplementation,
+			implementationFactory: implementationFactory(async (_id, _args, signal, onUpdate) => {
+				for (let index = 0; index < 20; index++) onUpdate?.(implementationResult("secret partial output"));
+				started.resolve();
+				await new Promise<void>((resolve) =>
+					signal?.addEventListener(
+						"abort",
+						() => {
+							aborts++;
+							queueMicrotask(() => {
+								cleaned.resolve();
+								resolve();
+							});
+						},
+						{ once: true },
+					),
+				);
+				return implementationResult(
+					"secret partial output",
+					implementationHandoff({ executionStatus: "aborted" }),
+					{
+						isError: true,
+					},
+				);
+			}),
+		});
+		const cancellation = new AbortController();
+		const pending = client.callTool("implementationsubagent", implementationArgs, {
+			signal: cancellation.signal,
+			onProgress: (update) => progress.push(update),
+		});
+		await started.promise;
+		cancellation.abort();
+		await expect(pending).rejects.toThrow();
+		await cleaned.promise;
+		expect(aborts).toBe(1);
+		expect(progress).toHaveLength(16);
+		expect(progress.every(({ message }) => message === "Implementation subagent is working.")).toBe(true);
+		expect(JSON.stringify(progress)).not.toContain("secret");
+	});
+
+	test("stdin EOF waits for implementation fixture cleanup", async () => {
+		const started = Promise.withResolvers<void>();
+		let cleaned = false;
+		const { client, server, stdin } = await launch({
+			...enabledImplementation,
+			implementationFactory: implementationFactory(async (_id, _args, signal) => {
+				started.resolve();
+				await new Promise<void>((resolve) =>
+					signal?.addEventListener(
+						"abort",
+						() => {
+							queueMicrotask(() => {
+								cleaned = true;
+								resolve();
+							});
+						},
+						{ once: true },
+					),
+				);
+				return implementationResult("cancelled", implementationHandoff({ executionStatus: "aborted" }), {
+					isError: true,
+				});
+			}),
+		});
+		void client.callTool("implementationsubagent", implementationArgs).catch(() => {});
+		await started.promise;
+		stdin.end();
+		await expect(server.closed).resolves.toEqual({ status: "clean" });
+		expect(cleaned).toBe(true);
+	});
+});
+
+describe("subagents-mcp CLI", () => {
+	test("documents and parses the --implementation boolean flag in command help", async () => {
+		const log = vi.spyOn(console, "log").mockImplementation(() => {});
+		await expect(
+			runSubagentsMcpCommand(["--implementation", "--help"], { cwd: process.cwd(), agentDir: "." }),
+		).resolves.toBe(0);
+		const output = log.mock.calls.map((call) => call.join(" ")).join("\n");
+		expect(output).toContain("Usage:");
+		expect(output).toContain("[--implementation]");
+		expect(output).toContain("optional implementationsubagent");
+	});
+
+	test("passes requested and settings-gated implementation options to the server", async () => {
+		const settings = {
+			drainErrors: () => [],
+			getBlockImages: () => true,
+			getUseReadSubagent: () => false,
+			getUseImplementationSubagent: () => false,
+		} as unknown as SettingsManager;
+		vi.spyOn(SettingsManager, "create").mockReturnValue(settings);
+		const start = vi.spyOn(mcpServerModule, "startReadSubagentMcpServer").mockResolvedValue({
+			closed: Promise.resolve({ status: "clean" }),
+			close: async () => ({ status: "clean" }),
+		});
+		await expect(
+			runSubagentsMcpCommand(["--cwd", ".", "--implementation"], {
+				cwd: process.cwd(),
+				agentDir: ".",
+			}),
+		).resolves.toBe(0);
+		expect(start).toHaveBeenCalledTimes(1);
+		expect(start.mock.calls[0]?.[0]).toMatchObject({
+			enabled: false,
+			implementationRequested: true,
+			implementationEnabled: false,
+		});
 	});
 });

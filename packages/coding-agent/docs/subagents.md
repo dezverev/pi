@@ -64,7 +64,7 @@ The critic returns `blind`, the labeled image paths, and `review`. Pi checks for
 
 ## Use the scout from another MCP client
 
-Add a local stdio server entry in the MCP client. For example, a Claude Code `.mcp.json` entry can look like this:
+Add a local stdio server entry in the MCP client. By default, `zzpi subagents-mcp` advertises only `readsubagent`. For example, a Claude Code `.mcp.json` entry can look like this:
 
 ```json
 {
@@ -77,11 +77,24 @@ Add a local stdio server entry in the MCP client. For example, a Claude Code `.m
 }
 ```
 
-Use the absolute path to the executable if the client cannot find `zzpi` on its `PATH`, and replace the example workspace. Adding or removing the client entry enables or disables this connection; there is no separate server setting or per-call approval in zzpi. The server advertises only `readsubagent` and honors zzpi's saved **Use readsubagent** setting at launch. The client may apply its own tool approval rules.
+To also expose `implementationsubagent` (write/shell capable), pass `--implementation` explicitly at launch:
 
-Call `readsubagent` with a `question` and optional source scope such as `paths` or `symbols`. The workspace cannot be changed by a tool call. The scout uses its normal zzpi role profile and stores sessions locally. If the built-in preferred model is unavailable, set the role's model explicitly; there is no interactive parent model to fall back to. The reply includes the capped report as text and in `structuredContent`, alongside status, model, timing, and token and estimated cost totals by provider and model when available.
+```json
+{
+  "mcpServers": {
+    "zzpi-subagents": {
+      "command": "zzpi",
+      "args": ["subagents-mcp", "--cwd", "F:/work/my-repo", "--implementation"]
+    }
+  }
+}
+```
 
-Only enable this server for clients you trust to run that scout profile and spend its provider budget. `--cwd` sets the default directory, not a filesystem sandbox. The scout's tools can access files outside it, and trusted local profile customizations can grant additional capabilities. Rust-analyzer lookup is not enabled in this headless mode. No implementation or other subagent tool is exported.
+Use the absolute path to the executable if the client cannot find `zzpi` on its `PATH`, and replace the example workspace. Adding or removing the client entry enables or disables this connection; there is no separate server setting or per-call approval in zzpi. At launch, the server honors zzpi's saved **Use readsubagent** setting for `readsubagent`, and requires both `--implementation` and **Use implementationsubagent** for `implementationsubagent`. The client may apply its own tool approval rules.
+
+Call `readsubagent` with a `question` and optional source scope such as `paths` or `symbols`. When enabled, call `implementationsubagent` with `implementationDoc`, `task`, `acceptanceCriteria`, `focusedValidation`, and optional `context` or `relevantPaths` (one active implementation piece at a time; concurrent `readsubagent` calls remain allowed). Tool calls cannot change the `--cwd` workspace directory selected at launch. Each role uses its normal zzpi profile and stores sessions locally; nested `readsubagent` inside `implementationsubagent` also follows **Use readsubagent**. If the built-in preferred model is unavailable, set the role's model explicitly; there is no interactive parent model to fall back to. Replies include the capped report as text and in `structuredContent`, alongside status, model, timing, and token and estimated cost totals by provider and model when available (plus the verified `handoff` summary for `implementationsubagent`).
+
+Only enable this server for clients you trust to run those role profiles and spend their provider budget. `--cwd` sets the default directory, not a filesystem sandbox: tools can access files outside it, trusted local profile customizations can grant additional capabilities, and `--implementation` grants code/test editing and shell execution with your user permissions. Rust-analyzer lookup is not enabled in this headless mode. No vetting, debugging, or visual-critic tool is exported.
 
 ## Batched scout lookups
 

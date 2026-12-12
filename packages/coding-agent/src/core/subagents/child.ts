@@ -124,6 +124,7 @@ export async function runChildAgent(
 		const { session } = await createAgentSession({
 			...services,
 			subagentAgentDir: environment.agentDir,
+			blockSubagentToolImages: environment.blockToolImages,
 			rustSymbols: environment.rustSymbols,
 			customTools: rustTool ? [rustTool] : undefined,
 			sessionManager,

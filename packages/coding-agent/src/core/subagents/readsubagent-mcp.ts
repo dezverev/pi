@@ -16,13 +16,20 @@ import { VERSION } from "../../config.ts";
 import type { UsageRecord } from "../extensions/index.ts";
 import { combineUsage } from "../usage-totals.ts";
 import type { ChildEnvironment } from "./child.ts";
+import {
+	createImplementationTool,
+	type ImplementationHandoff,
+	ImplementationPreflightError,
+} from "./implementation.ts";
 import { createReadSubagentTool } from "./tools.ts";
 
 const MAX_TEXT_CHARS = 16_000;
+const MAX_IMPLEMENTATION_TEXT_CHARS = 44_000;
 const MAX_DRAIN_MS = 5_000;
 const MAX_PROGRESS_NOTIFICATIONS = 16;
 
 export type ReadSubagentMcpScoutFactory = typeof createReadSubagentTool;
+export type ReadSubagentMcpImplementationFactory = typeof createImplementationTool;
 
 export type ReadSubagentMcpExit =
 	| { status: "clean" }
@@ -35,6 +42,9 @@ export interface ReadSubagentMcpOptions {
 	stdout: Writable;
 	shutdownSignal?: AbortSignal;
 	scoutFactory?: ReadSubagentMcpScoutFactory;
+	implementationEnabled?: boolean;
+	implementationRequested?: boolean;
+	implementationFactory?: ReadSubagentMcpImplementationFactory;
 	/** Capped at five seconds; intended only to shorten deterministic cleanup tests. */
 	drainTimeoutMs?: number;
 }
@@ -54,10 +64,23 @@ type FailureReason = Exclude<ReadSubagentMcpExit, { status: "clean" }>["reason"]
 export async function startReadSubagentMcpServer(options: ReadSubagentMcpOptions): Promise<ReadSubagentMcpServer> {
 	const { stdin, stdout } = options;
 	const factory = options.scoutFactory ?? createReadSubagentTool;
+	const implementationFactory = options.implementationFactory ?? createImplementationTool;
+	const implementationEnabled = options.implementationEnabled ?? false;
+	const implementationRequested = options.implementationRequested ?? implementationEnabled;
 	const noUsage = () => {};
-	const advertisedTool = factory(() => ({ ...options.environment, appendUsage: noUsage }));
+	const advertisedTool = factory(() => ({
+		...options.environment,
+		allowReadSubagent: false,
+		appendUsage: noUsage,
+	}));
 	const inputSchema = scoutInputSchema(advertisedTool.parameters);
-	const server = new Server({ name: "zzpi-readsubagent", version: VERSION }, { capabilities: { tools: {} } });
+	const advertisedImplementationTool = implementationFactory(() => ({
+		...options.environment,
+		allowReadSubagent: options.enabled,
+		appendUsage: noUsage,
+	}));
+	const implementationInputSchema = advertisedImplementationTool.parameters;
+	const server = new Server({ name: "zzpi-subagents", version: VERSION }, { capabilities: { tools: {} } });
 	const transport = new ScoutStdioTransport(stdin, stdout);
 	const active = new Set<Promise<CallToolResult>>();
 	const drainTimeoutMs = Math.min(MAX_DRAIN_MS, Math.max(0, options.drainTimeoutMs ?? MAX_DRAIN_MS));
@@ -129,18 +152,31 @@ export async function startReadSubagentMcpServer(options: ReadSubagentMcpOptions
 		void shutdown();
 	};
 	server.setRequestHandler(ListToolsRequestSchema, () => ({
-		tools: options.enabled
-			? [
-					{
-						name: "readsubagent",
-						description: advertisedTool.description,
-						inputSchema,
-					},
-				]
-			: [],
+		tools: [
+			...(options.enabled ? [{ name: "readsubagent", description: advertisedTool.description, inputSchema }] : []),
+			...(implementationEnabled
+				? [
+						{
+							name: "implementationsubagent",
+							description: advertisedImplementationTool.description,
+							inputSchema: implementationInputSchema,
+						},
+					]
+				: []),
+		],
 	}));
 	server.setRequestHandler(CallToolRequestSchema, (request, extra) => {
-		const task = handleCall(request.params, extra, options, factory, inputSchema, () => accepting);
+		const task = dispatchCall(
+			request.params,
+			extra,
+			options,
+			factory,
+			implementationFactory,
+			inputSchema,
+			implementationInputSchema,
+			implementationRequested,
+			() => accepting,
+		);
 		active.add(task);
 		void task.then(
 			() => active.delete(task),
@@ -195,17 +231,45 @@ class ScoutStdioTransport extends StdioServerTransport {
 	}
 }
 
-async function handleCall(
+interface McpCallExtra {
+	signal: AbortSignal;
+	requestId: string | number;
+	_meta?: { progressToken?: string | number };
+	sendNotification(notification: {
+		method: "notifications/progress";
+		params: { progressToken: string | number; progress: number; message: string };
+	}): Promise<void>;
+}
+
+function dispatchCall(
 	request: { name: string; arguments?: Record<string, unknown>; _meta?: { progressToken?: string | number } },
-	extra: {
-		signal: AbortSignal;
-		requestId: string | number;
-		_meta?: { progressToken?: string | number };
-		sendNotification(notification: {
-			method: "notifications/progress";
-			params: { progressToken: string | number; progress: number; message: string };
-		}): Promise<void>;
-	},
+	extra: McpCallExtra,
+	options: ReadSubagentMcpOptions,
+	factory: ReadSubagentMcpScoutFactory,
+	implementationFactory: ReadSubagentMcpImplementationFactory,
+	inputSchema: ReturnType<typeof scoutInputSchema>,
+	implementationInputSchema: ReturnType<ReadSubagentMcpImplementationFactory>["parameters"],
+	implementationRequested: boolean,
+	isAccepting: () => boolean,
+): Promise<CallToolResult> {
+	if (request.name === "readsubagent")
+		return handleReadCall(request, extra, options, factory, inputSchema, isAccepting);
+	if (request.name === "implementationsubagent")
+		return handleImplementationCall(
+			request,
+			extra,
+			options,
+			implementationFactory,
+			implementationInputSchema,
+			implementationRequested,
+			isAccepting,
+		);
+	return Promise.resolve(unavailable("The requested MCP tool is unavailable.", "failed"));
+}
+
+async function handleReadCall(
+	request: { name: string; arguments?: Record<string, unknown>; _meta?: { progressToken?: string | number } },
+	extra: McpCallExtra,
 	options: ReadSubagentMcpOptions,
 	factory: ReadSubagentMcpScoutFactory,
 	inputSchema: ReturnType<typeof scoutInputSchema>,
@@ -222,6 +286,7 @@ async function handleCall(
 	const records: UsageRecord[] = [];
 	const tool = factory(() => ({
 		...options.environment,
+		allowReadSubagent: false,
 		appendUsage: (record) => records.push(record),
 	}));
 	let progress = 0;
@@ -270,6 +335,133 @@ async function handleCall(
 			records,
 		);
 	}
+}
+
+async function handleImplementationCall(
+	request: { name: string; arguments?: Record<string, unknown>; _meta?: { progressToken?: string | number } },
+	extra: McpCallExtra,
+	options: ReadSubagentMcpOptions,
+	factory: ReadSubagentMcpImplementationFactory,
+	inputSchema: ReturnType<ReadSubagentMcpImplementationFactory>["parameters"],
+	implementationRequested: boolean,
+	isAccepting: () => boolean,
+): Promise<CallToolResult> {
+	const startedAt = performance.now();
+	if (!(options.implementationEnabled ?? false)) {
+		const report = implementationRequested
+			? "implementationsubagent is disabled by Pi settings."
+			: "implementationsubagent is not enabled for this MCP server; pass --implementation at launch.";
+		return implementationResponse(report, "disabled", 0, []);
+	}
+	if (!isAccepting() || extra.signal.aborted)
+		return implementationResponse("implementationsubagent is shutting down.", "aborted", 0, []);
+	const args = request.arguments ?? {};
+	if (!Value.Check(inputSchema, args))
+		return implementationResponse(
+			"implementationsubagent was not run because its arguments are invalid.",
+			"invalid",
+			0,
+			[],
+		);
+
+	const records: UsageRecord[] = [];
+	const tool = factory(() => ({
+		...options.environment,
+		allowReadSubagent: options.enabled,
+		appendUsage: (record) => records.push(record),
+	}));
+	let progress = 0;
+	const progressToken = request._meta?.progressToken ?? extra._meta?.progressToken;
+	const onUpdate = () => {
+		if (
+			progressToken === undefined ||
+			progress >= MAX_PROGRESS_NOTIFICATIONS ||
+			!isAccepting() ||
+			extra.signal.aborted
+		)
+			return;
+		progress++;
+		void extra
+			.sendNotification({
+				method: "notifications/progress",
+				params: { progressToken, progress, message: "Implementation subagent is working." },
+			})
+			.catch(() => {
+				// A later server/transport close owns endpoint failure reporting.
+			});
+	};
+
+	try {
+		const result = await tool.execute(String(extra.requestId), args, extra.signal, onUpdate, undefined!);
+		const handoff = result.structuredContent as ImplementationHandoff;
+		const executionStatus = handoff.executionStatus;
+		const durationMs = result.details.durationMs ?? performance.now() - startedAt;
+		if (executionStatus === "completed") {
+			const fullReport = result.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
+			const report = capImplementationReport(fullReport);
+			return implementationResponse(
+				report,
+				handoff.handoffAccepted ? "completed" : "blocked",
+				durationMs,
+				records,
+				handoff,
+				result.details.model,
+				result.isError === true,
+			);
+		}
+		const { documentError: _documentError, ledgerError: _ledgerError, ...safeHandoff } = handoff;
+		return implementationResponse(
+			`implementationsubagent ${executionStatus} while using Pi's local implementation profile and sessions.`,
+			executionStatus,
+			durationMs,
+			records,
+			safeHandoff,
+			result.details.model,
+			true,
+		);
+	} catch (error) {
+		if (error instanceof ImplementationPreflightError) {
+			return implementationResponse(error.message, error.reason, performance.now() - startedAt, []);
+		}
+		return implementationResponse(
+			"implementationsubagent failed while using Pi's local implementation profile and sessions.",
+			"failed",
+			performance.now() - startedAt,
+			records,
+		);
+	}
+}
+
+function capImplementationReport(text: string): string {
+	if (text.length <= MAX_IMPLEMENTATION_TEXT_CHARS) return text;
+	const footerIndex = text.lastIndexOf("\n\n## Handoff verification\n");
+	if (footerIndex === -1) return text.slice(0, MAX_IMPLEMENTATION_TEXT_CHARS);
+	const footer = text.slice(footerIndex);
+	if (footer.length >= MAX_IMPLEMENTATION_TEXT_CHARS) return footer.slice(0, MAX_IMPLEMENTATION_TEXT_CHARS);
+	return `${text.slice(0, MAX_IMPLEMENTATION_TEXT_CHARS - footer.length)}${footer}`;
+}
+
+function implementationResponse(
+	report: string,
+	status: string,
+	durationMs: number,
+	records: readonly UsageRecord[],
+	handoff?: Omit<ImplementationHandoff, "documentError" | "ledgerError"> | ImplementationHandoff,
+	model?: string,
+	isError = true,
+): CallToolResult {
+	return {
+		content: [{ type: "text", text: report }],
+		structuredContent: {
+			report,
+			status,
+			...(model ? { model } : {}),
+			durationMs,
+			usage: usageReceipt(records),
+			...(handoff ? { handoff } : {}),
+		},
+		...(isError ? { isError: true } : {}),
+	};
 }
 
 function unavailable(text: string, status: string): CallToolResult {
