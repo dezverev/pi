@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 import {
 	formatChildProgress,
 	renderSubagentCall,
@@ -55,6 +55,17 @@ const handoffSchema = Type.Object({
 	parseErrorKind: Type.Optional(Type.Union([Type.Literal("format"), Type.Literal("semantic")])),
 });
 
+export type ImplementationHandoff = Static<typeof handoffSchema>;
+
+export class ImplementationPreflightError extends Error {
+	readonly reason: "busy" | "invalid";
+
+	constructor(reason: "busy" | "invalid", message: string) {
+		super(message);
+		this.reason = reason;
+	}
+}
+
 const implementationParams = Type.Object(
 	{
 		implementationDoc: Type.String({
@@ -92,16 +103,31 @@ export function createImplementationTool(environment: () => ChildEnvironment) {
 		outputSchema: handoffSchema,
 		parameters: implementationParams,
 		async execute(_id, params, signal, onUpdate) {
-			if (active)
-				throw new Error(`${NAME} already has an active piece; review its handoff before starting another.`);
-			const piece = normalizeImplementationPiece(params.task, params.acceptanceCriteria, params.focusedValidation);
+			if (active) {
+				throw new ImplementationPreflightError(
+					"busy",
+					`${NAME} already has an active piece; review its handoff before starting another.`,
+				);
+			}
+			let piece: ReturnType<typeof normalizeImplementationPiece>;
+			try {
+				piece = normalizeImplementationPiece(params.task, params.acceptanceCriteria, params.focusedValidation);
+			} catch (error) {
+				throw asImplementationPreflightError("invalid", error);
+			}
 			active = true;
 			try {
 				signal?.throwIfAborted();
 				const env = environment();
-				const { document, ledger } = await resolveImplementationArtifacts(env.cwd, params.implementationDoc);
-				const documentBefore = await document.read();
-				const ledgerBefore = await ledger.read();
+				let artifacts: Awaited<ReturnType<typeof resolveImplementationArtifacts>>;
+				try {
+					artifacts = await resolveImplementationArtifacts(env.cwd, params.implementationDoc);
+				} catch (error) {
+					throw sanitizeArtifactResolveError(error, params.implementationDoc);
+				}
+				const { document, ledger } = artifacts;
+				const documentBefore = await readInitialArtifact(document.read, "implementation document", document.path);
+				const ledgerBefore = await readInitialArtifact(ledger.read, "implementation ledger", ledger.path);
 				const confidenceRunId = randomUUID();
 				const prompt = [
 					`Read the complete implementation document (read-only): ${document.absolute}`,
@@ -194,6 +220,52 @@ export function createImplementationTool(environment: () => ChildEnvironment) {
 			renderSubagentCall(NAME, args?.implementationDoc ?? "implementation document", args?.task, theme),
 		renderResult: (result, options, theme, context) => renderSubagentResult(NAME, result, options, theme, context),
 	});
+}
+
+function asImplementationPreflightError(reason: "busy" | "invalid", error: unknown): ImplementationPreflightError {
+	if (error instanceof ImplementationPreflightError) return error;
+	return new ImplementationPreflightError(reason, error instanceof Error ? error.message : String(error));
+}
+
+function sanitizeArtifactResolveError(error: unknown, input: string): ImplementationPreflightError {
+	if (error instanceof ImplementationPreflightError) return error;
+	const code =
+		typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+			? error.code
+			: undefined;
+	if (!code) return asImplementationPreflightError("invalid", error);
+	return new ImplementationPreflightError(
+		"invalid",
+		code === "ENOENT"
+			? `implementation artifact not found: ${input}`
+			: `implementation artifact could not be accessed: ${input}`,
+	);
+}
+
+async function readInitialArtifact(
+	read: () => Promise<Buffer | undefined>,
+	label: "implementation document" | "implementation ledger",
+	path: string,
+): Promise<Buffer | undefined> {
+	try {
+		return await read();
+	} catch (error) {
+		if (error instanceof ImplementationPreflightError) throw error;
+		const code =
+			typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+				? error.code
+				: undefined;
+		const message = error instanceof Error ? error.message : String(error);
+		const isKnownValidationError =
+			message.startsWith(`${label} must `) ||
+			message.startsWith(`${label} exceeds `) ||
+			message === `${label} path changed during the run`;
+		if (!code && isKnownValidationError) throw asImplementationPreflightError("invalid", error);
+		throw new ImplementationPreflightError(
+			"invalid",
+			code === "ENOENT" ? `${label} not found: ${path}` : `${label} could not be read: ${path}`,
+		);
+	}
 }
 
 async function readSnapshot(read: () => Promise<Buffer | undefined>): Promise<{ content?: Buffer; error?: string }> {
