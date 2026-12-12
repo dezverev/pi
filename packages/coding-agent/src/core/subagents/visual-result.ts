@@ -2,54 +2,158 @@ import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import { readReviewJson, reviewInstructions, reviewText } from "./review-json.ts";
 
+const DEFAULT_PASS_SCORE = 7.5;
+const DEFAULT_FATAL_CAP = 6.5;
+const FATAL_KIND_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/u;
+
+export interface VisualFatalCapInput {
+	kind: string;
+	cap: number;
+}
+
+export interface VisualRubricInput {
+	name?: string;
+	instructions?: string;
+	passScore?: number;
+	primaryPassScore?: number;
+	fatalCap?: number;
+	fatalCaps?: readonly VisualFatalCapInput[];
+	rejectedReferences?: readonly string[];
+}
+
+export interface ResolvedVisualRubric {
+	name?: string;
+	instructions?: string;
+	passScore: number;
+	primaryPassScore: number;
+	fatalCap: number;
+	fatalCaps: Readonly<Record<string, number>>;
+}
+
+export function resolveVisualRubric(rubric: VisualRubricInput = {}): ResolvedVisualRubric {
+	if (rubric.name !== undefined && /\p{Cc}/u.test(rubric.name))
+		throw new Error("Visual rubric name must not contain control characters.");
+	const name = resolveOptionalText(rubric.name, "name");
+	const instructions = resolveOptionalText(rubric.instructions, "instructions");
+	const passScore = resolveScore(rubric.passScore, DEFAULT_PASS_SCORE, "passScore");
+	const primaryPassScore = resolveScore(rubric.primaryPassScore, passScore, "primaryPassScore");
+	const fatalCap = resolveScore(rubric.fatalCap, DEFAULT_FATAL_CAP, "fatalCap");
+	const entries = rubric.fatalCaps ?? [];
+	if (entries.length > 12) throw new Error("Visual rubric fatalCaps must contain at most 12 entries.");
+	const fatalCaps: Record<string, number> = {};
+	for (const { kind, cap } of entries) {
+		if (!FATAL_KIND_PATTERN.test(kind)) throw new Error(`Invalid visual rubric fatal kind: ${JSON.stringify(kind)}.`);
+		if (kind === "other") throw new Error('Visual rubric fatalCaps must not define the reserved kind "other".');
+		if (kind in fatalCaps) throw new Error(`Duplicate visual rubric fatal kind: ${JSON.stringify(kind)}.`);
+		fatalCaps[kind] = resolveScore(cap, 0, `fatalCaps.${kind}`);
+	}
+	return {
+		...(name ? { name } : {}),
+		...(instructions ? { instructions } : {}),
+		passScore,
+		primaryPassScore,
+		fatalCap,
+		fatalCaps,
+	};
+}
+
+function resolveOptionalText(value: string | undefined, field: string): string | undefined {
+	if (value === undefined) return undefined;
+	const trimmed = value.trim();
+	if (!trimmed) throw new Error(`Visual rubric ${field} must not be blank.`);
+	return trimmed;
+}
+
+function resolveScore(value: number | undefined, fallback: number, field: string): number {
+	const score = value ?? fallback;
+	if (!Number.isFinite(score) || score < 0 || score > 10)
+		throw new Error(`Visual rubric ${field} must be a finite number from 0 to 10.`);
+	return roundScore(score);
+}
+
 const missing = Type.Array(reviewText, { minItems: 1 });
 const incomplete = Type.Object(
 	{ verdict: Type.Literal("incomplete"), missingEvidence: missing },
 	{ additionalProperties: false },
 );
-const view = Type.Object({
+
+type VisualFatalDefect = { kind: string; region: string; defect: string };
+type VisualView = { label: string; score: number; observation: string; fatalDefects: VisualFatalDefect[] };
+type CompleteVisualReport = {
+	views: VisualView[];
+	receipts: { label: string; observation: string }[];
+	improvements: string[];
+	strengths: string[];
+	missingEvidence: string[];
+};
+
+function visualViewSchema(rubric: ResolvedVisualRubric) {
+	return Type.Object({
+		label: reviewText,
+		score: Type.Number({ minimum: 0, maximum: 10 }),
+		observation: reviewText,
+		fatalDefects: Type.Array(
+			Type.Object({
+				kind: Type.Union([
+					Type.Literal("other"),
+					...Object.keys(rubric.fatalCaps).map((kind) => Type.Literal(kind)),
+				]),
+				region: reviewText,
+				defect: reviewText,
+			}),
+		),
+	});
+}
+
+function visualCompleteSchema(rubric: ResolvedVisualRubric) {
+	return Type.Object(
+		{
+			views: Type.Array(visualViewSchema(rubric)),
+			receipts: Type.Array(Type.Object({ label: reviewText, observation: reviewText })),
+			improvements: Type.Array(reviewText),
+			strengths: Type.Array(reviewText),
+			missingEvidence: Type.Array(reviewText),
+		},
+		{ additionalProperties: false },
+	);
+}
+
+export function visualAnswerSchema(rubric: ResolvedVisualRubric = resolveVisualRubric()) {
+	return Type.Union([incomplete, visualCompleteSchema(rubric)]);
+}
+
+export function visualInstructions(rubric: ResolvedVisualRubric = resolveVisualRubric()): string {
+	return `${reviewInstructions(visualAnswerSchema(rubric))} If any evidence is unavailable, return only verdict: "incomplete" and missingEvidence. Otherwise set missingEvidence to [] and give one labeled view per candidate and one distinctive receipt per positive reference and rejected reference that is attached. Copy each attachment label as given; put any descriptive title in the observation, not the label. Give a one-line visual read for each candidate. Cite the candidate, screen region and (on a strip) frame number for each defect or improvement. Rank the 3–5 most important improvements and name 2–4 concrete strengths where supported by the pixels. Do not invent findings to fill a quota. Pi computes all caps, the mean and the verdict.`;
+}
+
+const outputView = Type.Object({
 	label: reviewText,
 	score: Type.Number({ minimum: 0, maximum: 10 }),
 	observation: reviewText,
-	fatalDefects: Type.Array(
-		Type.Object({
-			kind: Type.Union([
-				Type.Literal("form_or_pose"),
-				Type.Literal("silhouette_or_proportions"),
-				Type.Literal("other"),
-			]),
-			region: reviewText,
-			defect: reviewText,
-		}),
-	),
+	fatalDefects: Type.Array(Type.Object({ kind: Type.String(), region: reviewText, defect: reviewText })),
 });
-const observations = {
-	views: Type.Array(view),
+const outputObservations = {
+	views: Type.Array(outputView),
 	receipts: Type.Array(Type.Object({ label: reviewText, observation: reviewText })),
 	improvements: Type.Array(reviewText),
 	strengths: Type.Array(reviewText),
-	gutCheck: Type.Optional(
-		Type.Union([Type.Literal("scrap"), Type.Literal("resculpt"), Type.Literal("polish to ship")]),
-	),
 };
-const complete = Type.Object(
-	{ ...observations, missingEvidence: Type.Array(reviewText) },
-	{ additionalProperties: false },
-);
-const answer = Type.Union([incomplete, complete]);
-
-export const visualInstructions = `${reviewInstructions(answer)} If any evidence is unavailable, return only verdict: "incomplete" and missingEvidence. Otherwise set missingEvidence to [] and give one labeled view per candidate and one distinctive receipt per positive reference and rejected floor image. Copy each attachment label as given; put any descriptive title in the observation, not the label. Give a one-line visual read for each candidate. Cite the candidate, screen region and (on a strip) frame number for each defect or improvement. Rank the 3–5 most important improvements and name 2–4 concrete strengths where supported by the pixels. Do not invent findings to fill a quota. Include gutCheck for the mech rubric. Pi computes all caps, the mean and the verdict.`;
-
 const visualVerdict = Type.Union([
 	incomplete,
-	Type.Object({
-		...observations,
-		verdict: Type.Union([Type.Literal("pass"), Type.Literal("fail")]),
-		mean: Type.Number(),
-		primary: Type.Number(),
-		fatalCount: Type.Integer(),
-		failedChecks: Type.Array(reviewText),
-	}),
+	Type.Object(
+		{
+			...outputObservations,
+			verdict: Type.Union([Type.Literal("pass"), Type.Literal("fail")]),
+			mean: Type.Number(),
+			primary: Type.Number(),
+			fatalCount: Type.Integer(),
+			failedChecks: Type.Array(reviewText),
+			passScore: Type.Number({ minimum: 0, maximum: 10 }),
+			primaryPassScore: Type.Number({ minimum: 0, maximum: 10 }),
+			rubricName: Type.Optional(reviewText),
+		},
+		{ additionalProperties: false },
+	),
 ]);
 
 export const visualOutput = Type.Object({
@@ -72,13 +176,13 @@ export function incompleteVisual(...missingEvidence: string[]): Incomplete {
 export function evaluateVisual(
 	text: string,
 	evidence: readonly { label: string }[],
-	rubric: "general" | "mech",
+	input: VisualRubricInput | ResolvedVisualRubric = {},
 ): { review: Verdict; rejectedReply?: RejectedVisualReply } {
+	const rubric = isResolvedVisualRubric(input) ? input : resolveVisualRubric(input);
 	let value: unknown;
 	try {
 		value = readReviewJson(text);
 	} catch (error) {
-		// JSON.parse may quote the raw reply in its error; keep that diagnostic in tool details.
 		return {
 			review: incompleteVisual("Invalid review JSON."),
 			rejectedReply: { reply: text, reason: String(error) },
@@ -90,61 +194,56 @@ export function evaluateVisual(
 		: { review };
 }
 
-function scoreVisual(report: unknown, evidence: readonly { label: string }[], rubric: "general" | "mech"): Verdict {
-	// Pick the declared reply shape so errors point to the offending field, not both branches of a union.
-	const schema =
-		report !== null && typeof report === "object" && "verdict" in report && report.verdict === "incomplete"
-			? incomplete
-			: complete;
-	if (!Value.Check(schema, report)) {
-		return incompleteVisual(...Value.Errors(schema, report).map((e) => `${e.instancePath || "/"}: ${e.message}`));
+function scoreVisual(report: unknown, evidence: readonly { label: string }[], rubric: ResolvedVisualRubric): Verdict {
+	if (report !== null && typeof report === "object" && "verdict" in report && report.verdict === "incomplete") {
+		if (!Value.Check(incomplete, report))
+			return incompleteVisual(...Value.Errors(incomplete, report).map(formatSchemaError));
+		return incompleteVisual(...report.missingEvidence);
 	}
-	if ("verdict" in report || report.missingEvidence.length) return incompleteVisual(...report.missingEvidence);
+	const schema = visualCompleteSchema(rubric);
+	if (!Value.Check(schema, report)) return incompleteVisual(...Value.Errors(schema, report).map(formatSchemaError));
+	const complete = report as CompleteVisualReport;
+	if (complete.missingEvidence.length) return incompleteVisual(...complete.missingEvidence);
 	const candidates = evidence.filter((e) => e.label.startsWith("Candidate "));
 	if (!candidates.length) return incompleteVisual("No candidate images.");
-	const views = matchImageLabels(report.views, candidates, "assessment");
+	const views = matchImageLabels(complete.views, candidates, "assessment");
 	if ("verdict" in views) return views;
 	const receipts = matchImageLabels(
-		report.receipts,
+		complete.receipts,
 		evidence.filter((e) => !e.label.startsWith("Candidate ")),
 		"receipt",
 	);
 	if ("verdict" in receipts) return receipts;
-	if (rubric === "mech" && !report.gutCheck) return incompleteVisual("Missing mech gut check.");
-	const scored = views.map((v) => {
-		let score = v.score;
-		for (const { kind } of v.fatalDefects) {
-			const cap =
-				rubric === "mech" && kind === "form_or_pose"
-					? 3
-					: rubric === "mech" && kind === "silhouette_or_proportions"
-						? 4
-						: 6.5;
-			score = Math.min(score, cap);
-		}
-		return { ...v, score };
+	const scored = views.map((view) => {
+		let score = view.score;
+		for (const { kind } of view.fatalDefects) score = Math.min(score, rubric.fatalCaps[kind] ?? rubric.fatalCap);
+		return { ...view, score };
 	});
-	const mean = scored.reduce((sum, v) => sum + v.score, 0) / scored.length;
+	const mean = roundScore(scored.reduce((sum, view) => sum + view.score, 0) / scored.length);
 	const primary = scored[0].score;
-	const fatalCount = scored.reduce((sum, v) => sum + v.fatalDefects.length, 0);
+	const fatalCount = scored.reduce((sum, view) => sum + view.fatalDefects.length, 0);
 	const failedChecks: string[] = [];
-	if (mean < 7.5) failedChecks.push("Mean below 7.5.");
-	if (primary < 7.5) failedChecks.push("Primary below 7.5.");
+	if (mean < rubric.passScore) failedChecks.push(`Mean below ${formatScore(rubric.passScore)}.`);
+	if (primary < rubric.primaryPassScore) failedChecks.push(`Primary below ${formatScore(rubric.primaryPassScore)}.`);
 	if (fatalCount) failedChecks.push("Fatal defects present.");
-	if (rubric === "mech" && report.gutCheck !== "polish to ship")
-		failedChecks.push(`Mech gut check: ${report.gutCheck}.`);
 	return {
 		verdict: failedChecks.length ? "fail" : "pass",
 		failedChecks,
 		views: scored,
 		receipts,
-		improvements: report.improvements,
-		strengths: report.strengths,
-		...(rubric === "mech" ? { gutCheck: report.gutCheck } : {}),
+		improvements: complete.improvements,
+		strengths: complete.strengths,
 		mean,
 		primary,
 		fatalCount,
+		passScore: rubric.passScore,
+		primaryPassScore: rubric.primaryPassScore,
+		...(rubric.name ? { rubricName: rubric.name } : {}),
 	};
+}
+
+function formatSchemaError(error: { instancePath: string; message: string }): string {
+	return `${error.instancePath || "/"}: ${error.message}`;
 }
 
 function matchImageLabels<T extends { label: string }>(
@@ -154,7 +253,6 @@ function matchImageLabels<T extends { label: string }>(
 ): T[] | Incomplete {
 	const byLabel = new Map<string, T>();
 	for (const entry of entries) {
-		// The attachment ID must match in full. Only a title after a spaced dash is commentary.
 		const label = entry.label.trim().split(/\s+[-–—]\s+/u, 1)[0];
 		if (!expected.some((image) => image.label === label))
 			return incompleteVisual(`Unexpected ${kind} label: ${JSON.stringify(entry.label)}.`);
@@ -166,29 +264,60 @@ function matchImageLabels<T extends { label: string }>(
 	return expected.map(({ label }) => byLabel.get(label)!);
 }
 
+export function formatScore(score: number): string {
+	return String(roundScore(score));
+}
+
+function roundScore(score: number): number {
+	return Number(score.toFixed(10));
+}
+
+function isResolvedVisualRubric(value: VisualRubricInput | ResolvedVisualRubric): value is ResolvedVisualRubric {
+	return (
+		"passScore" in value &&
+		value.passScore !== undefined &&
+		"primaryPassScore" in value &&
+		value.primaryPassScore !== undefined &&
+		"fatalCap" in value &&
+		value.fatalCap !== undefined &&
+		value.fatalCaps !== undefined &&
+		!Array.isArray(value.fatalCaps)
+	);
+}
+
 export function renderVisual(review: Verdict): string {
 	if (review.verdict === "incomplete") return `INCOMPLETE: ${review.missingEvidence.join("; ")}`;
+	const name = review.rubricName ? ` (${review.rubricName})` : "";
+	const thresholds =
+		review.passScore === review.primaryPassScore
+			? `mean ${review.mean.toFixed(2)} / 10 (pass >= ${formatScore(review.passScore)}) · primary ${formatScore(review.primary)}`
+			: `mean ${review.mean.toFixed(2)} / 10 (pass >= ${formatScore(review.passScore)}) · primary ${formatScore(review.primary)} (pass >= ${formatScore(review.primaryPassScore)})`;
 	return [
-		`${review.verdict.toUpperCase()} · mean ${review.mean.toFixed(2)} / 10 · primary ${review.primary} · fatal defects ${review.fatalCount}`,
+		`${review.verdict.toUpperCase()}${name} · ${thresholds} · fatal defects ${review.fatalCount}`,
 		...(review.failedChecks.length ? [`Failed checks: ${review.failedChecks.join(" ")}`] : []),
-		...(review.gutCheck ? [`Gut check: ${review.gutCheck}`] : []),
 		"\n| View | Score (/10) | Status | One-line read |",
 		"| --- | ---: | --- | --- |",
-		...review.views.map(
-			(v) =>
-				`| ${v.label} | ${v.score} | ${v.score >= 7.5 ? "PASS" : v.score >= 7 ? "BORDERLINE" : "FAIL"} | ${v.observation.replaceAll("|", "\\|").replace(/\s*\n\s*/gu, " ")} |`,
-		),
+		...review.views.map((view) => {
+			const threshold = view.label === "Candidate 1" ? review.primaryPassScore : review.passScore;
+			const status = view.score >= threshold ? "PASS" : view.score >= threshold - 0.5 ? "BORDERLINE" : "FAIL";
+			return `| ${view.label} | ${view.score} | ${status} | ${view.observation.replaceAll("|", "\\|").replace(/\s*\n\s*/gu, " ")} |`;
+		}),
 		"\nFatal defects:",
 		...(review.fatalCount
-			? review.views.flatMap((v) => v.fatalDefects.map((f) => `- ${v.label}, ${f.region}: ${f.defect}`))
+			? review.views.flatMap((view) =>
+					view.fatalDefects.map(
+						(defect) =>
+							`- ${view.label}${defect.kind === "other" ? "" : ` [${defect.kind}]`}, ${defect.region}: ${defect.defect}`,
+					),
+				)
 			: ["None"]),
 		"\nRanked improvements:",
 		...(review.improvements.length
-			? review.improvements.map((s, i) => `${i + 1}. ${s.replace(/^\d+[.)]\s+/u, "")}`)
+			? review.improvements.map((text, index) => `${index + 1}. ${text.replace(/^\d+[.)]\s+/u, "")}`)
 			: ["None"]),
 		"\nStrengths to preserve:",
-		...(review.strengths.length ? review.strengths.map((s) => `- ${s}`) : ["None"]),
+		...(review.strengths.length ? review.strengths.map((strength) => `- ${strength}`) : ["None"]),
 		"\nReference observations:",
-		...review.receipts.map((r) => `- ${r.label}: ${r.observation}`),
+		...review.receipts.map((receipt) => `- ${receipt.label}: ${receipt.observation}`),
 	].join("\n");
 }

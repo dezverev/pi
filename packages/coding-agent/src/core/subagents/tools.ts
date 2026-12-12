@@ -248,10 +248,10 @@ export function createSubagentTools(environment: () => ChildEnvironment): ToolDe
 			name: "visual-critic",
 			label: "Visual Critic",
 			description:
-				"Independently review rendered captures against positive references using a fresh vision agent. Include only the owner's brief and images, primary view first. For motion include a frame strip. No source, prior scores, logs, or author notes.",
+				"Independently review rendered captures against positive references using a fresh vision agent and the general default or an optional caller-supplied structured rubric. Include only the owner's brief and images, primary view first. For motion include a frame strip. No source, prior scores, logs, or author notes.",
 			promptSnippet: "Review captures cold against visual references without exposing the parent conversation",
 			promptGuidelines: [
-				"When the project's visual gate requires independent review, capture the real rendered output and call visual-critic before presenting the change as verified. Supply the owner's visual brief, rendered captures with the deliverable first, and positive references. Use the mech rubric for mech or hero 3D assets where the project requires it. Do not send code, logs, past verdicts, or author notes.",
+				"When the project's visual gate requires independent review, capture the real rendered output and call visual-critic before presenting the change as verified. Supply the owner's visual brief, rendered captures with the deliverable first, and positive references. Omit rubric for the general default, or supply a structured rubric when the project defines its own evaluation instructions, pass thresholds, fatal caps, or rejected reference images. Do not send code, logs, past verdicts, or author notes.",
 				"A completed visual-critic call is not a visual pass. Check the result against the project's visual gate, including the primary view, the overall score, and fatal defects. Missing evidence or a failed gate is not approval.",
 			],
 			outputSchema: visualOutput,
@@ -262,7 +262,7 @@ export function createSubagentTools(environment: () => ChildEnvironment): ToolDe
 				try {
 					if (env.blockImages)
 						throw new Error("Images are blocked by Pi settings; no visual review was performed.");
-					prepared = await prepareVisualReview(params, env.cwd, signal);
+					prepared = await prepareVisualReview(params, signal);
 				} catch (error) {
 					const review = incompleteVisual(
 						(error instanceof Error ? error.message : String(error)).trim() ||
@@ -274,10 +274,10 @@ export function createSubagentTools(environment: () => ChildEnvironment): ToolDe
 						structuredContent: { blind: false, images: [], review },
 					};
 				}
-				const { prompt, images, evidence } = prepared;
+				const { prompt, images, evidence, rubric } = prepared;
 				onUpdate?.(textResult(`Visual critic: reviewing ${images.length} images`));
 				const run = await runChildAgent(
-					{ name: "visual-critic", instructions: visualCriticPrompt(params.rubric), prompt, images },
+					{ name: "visual-critic", instructions: visualCriticPrompt(rubric), prompt, images },
 					env,
 					signal,
 					(activity) => onUpdate?.(textResult(formatChildProgress(activity), { ...activity, status: "running" })),
@@ -285,7 +285,7 @@ export function createSubagentTools(environment: () => ChildEnvironment): ToolDe
 				const { text, ...details } = run;
 				const { review, rejectedReply } =
 					run.status === "completed"
-						? evaluateVisual(text, evidence, params.rubric)
+						? evaluateVisual(text, evidence, rubric)
 						: { review: incompleteVisual(`${run.status}: ${text}`) };
 				const qualification =
 					run.isolated || run.status !== "completed"
@@ -304,13 +304,15 @@ export function createSubagentTools(environment: () => ChildEnvironment): ToolDe
 					isError: review.verdict === "incomplete",
 				};
 			},
-			renderCall: (args, theme) =>
-				renderSubagentCall(
+			renderCall: (args, theme) => {
+				const rejected = args?.rubric?.rejectedReferences?.length;
+				return renderSubagentCall(
 					"visual-critic",
-					`${args?.captures?.length ?? 0} captures · ${args?.references?.length ?? 0} references`,
+					`${args?.captures?.length ?? 0} captures · ${args?.references?.length ?? 0} references${rejected ? ` · ${rejected} rejected` : ""}`,
 					args?.brief,
 					theme,
-				),
+				);
+			},
 			renderResult: (result, options, theme, context) =>
 				renderSubagentResult("visual-critic", result, options, theme, context),
 		}),
