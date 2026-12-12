@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Implementation agents can now debug in place](docs/subagents.md#delegate-an-implementation-piece):** Enable the setting to let a worker consult the debugger, apply a fix, and rerun the failing check without returning to the parent.
+
 ### Added
 
 - Added **Allow implementation agent to debug** in `/settings` so an [implementation worker](docs/subagents.md#delegate-an-implementation-piece) can consult the debugger, fix in-scope failures and rerun checks without returning to the parent first. Off by default.
