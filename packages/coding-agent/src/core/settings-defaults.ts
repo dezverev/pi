@@ -37,6 +37,7 @@ export const SETTINGS_DEFAULTS = {
 	useVettingAgents: true,
 	useImplementationSubagent: true,
 	implementationGuidance: "medium",
+	allowImplementationDebugging: false,
 	terminal: {
 		showImages: true,
 		imageWidthCells: 60,

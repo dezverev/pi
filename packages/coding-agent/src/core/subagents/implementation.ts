@@ -19,7 +19,7 @@ import {
 	normalizeImplementationPiece,
 	parseImplementationConfidenceCheckpoints,
 } from "./implementation-piece.ts";
-import { getImplementationGuidelines, implementationInstructions } from "./implementation-prompt.ts";
+import { getImplementationGuidelines } from "./implementation-prompt.ts";
 import { limitReport } from "./report.ts";
 
 const NAME = "implementationsubagent";
@@ -106,7 +106,7 @@ export function createImplementationTool(
 			"Delegate each eligible, already-designed implementation piece before editing it yourself. The child edits code and tests within scope and returns a report backed by focused validation, a persistent ledger, and confidence checkpoints.",
 		promptSnippet:
 			"Delegate one already-designed, independently vettable coding piece to a ledger-maintaining implementation worker",
-		promptGuidelines: getImplementationGuidelines(guidance),
+		promptGuidelines: getImplementationGuidelines(guidance, environment().allowImplementationDebugging),
 		outputSchema: handoffSchema,
 		parameters: implementationParams,
 		async execute(_id, params, signal, onUpdate) {
@@ -149,15 +149,11 @@ export function createImplementationTool(
 				]
 					.filter(Boolean)
 					.join("\n\n");
-				const { text, ...details } = await runChildAgent(
-					{ name: NAME, prompt, instructions: implementationInstructions },
-					env,
-					signal,
-					(activity) =>
-						onUpdate?.({
-							content: [{ type: "text", text: formatChildProgress(activity) }],
-							details: { ...activity, status: "running" },
-						}),
+				const { text, ...details } = await runChildAgent({ name: NAME, prompt }, env, signal, (activity) =>
+					onUpdate?.({
+						content: [{ type: "text", text: formatChildProgress(activity) }],
+						details: { ...activity, status: "running" },
+					}),
 				);
 				const decision = details.status === "completed" ? diagnoseImplementationPieceReport(text) : undefined;
 				const report = decision?.ok ? decision.report : undefined;

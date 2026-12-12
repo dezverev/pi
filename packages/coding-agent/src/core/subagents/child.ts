@@ -4,18 +4,25 @@ import { resolve } from "node:path";
 import { type Api, type AssistantMessage, contentText, type ImageContent, type Model } from "@earendil-works/pi-ai";
 import type { AppendUsageHandler } from "../extensions/index.ts";
 import { emitSessionShutdownEvent } from "../extensions/runner.ts";
-import { LIST_MCP_RESOURCE_TEMPLATES_TOOL, LIST_MCP_RESOURCES_TOOL, READ_MCP_RESOURCE_TOOL } from "../mcp-servers.ts";
+import {
+	createToolNameMatcher,
+	LIST_MCP_RESOURCE_TEMPLATES_TOOL,
+	LIST_MCP_RESOURCES_TOOL,
+	READ_MCP_RESOURCE_TOOL,
+} from "../mcp-servers.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
 import type { SettingsManager } from "../settings-manager.ts";
 import { type ChildActivity, createChildActivity, recordChildUsage } from "./activity.ts";
+import { getImplementationInstructions } from "./implementation-prompt.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
-import { getSubagentModels, loadSubagentProfile } from "./profile.ts";
+import { createSubagentSettings, getSubagentModels, loadSubagentProfile } from "./profile.ts";
 import { readProjectSubagentModel } from "./project-model.ts";
 
 import type { RustSymbols } from "./rust-symbols.ts";
 
 export interface ChildEnvironment {
+	allowImplementationDebugging?: boolean;
 	allowReadSubagent: boolean;
 	excludedTools?: readonly string[];
 	rustSymbols: RustSymbols;
@@ -55,13 +62,14 @@ class ChildModelResolutionError extends Error {
 	}
 }
 
-interface ChildTask {
-	name: SubagentName;
+type ChildTask = {
 	prompt: string;
-	instructions: string;
 	cwd?: string;
 	images?: ImageContent[];
-}
+} & (
+	| { name: "implementationsubagent" }
+	| { name: Exclude<SubagentName, "implementationsubagent">; instructions: string }
+);
 
 const ROLE_TOOLS: Record<SubagentName, readonly string[]> = {
 	readsubagent: ["read", "grep", "find", "ls", "codemode"],
@@ -86,14 +94,25 @@ export async function runChildAgent(
 		signal.throwIfAborted();
 		const cwd = resolve(environment.cwd, task.cwd ?? ".");
 		if (!(await stat(cwd)).isDirectory()) throw new Error(`Not a directory: ${cwd}`);
-		const services = await loadSubagentProfile({
-			name: task.name,
-			cwd,
-			parentAgentDir: environment.agentDir,
-			instructions: task.instructions,
-			signal,
-		});
-		const { agentDir, modelRuntime, settingsManager } = services;
+		const profile = { name: task.name, cwd, parentAgentDir: environment.agentDir, signal };
+		const settingsManager = createSubagentSettings(profile);
+		const isImplementation = task.name === "implementationsubagent";
+		const allowDebugging = isImplementation && environment.allowImplementationDebugging === true;
+		const rustTool = task.name === "readsubagent" ? environment.rustSymbols.toolFor(cwd) : undefined;
+		const defaults = [...ROLE_TOOLS[task.name]];
+		if (rustTool) defaults.push(rustTool.name);
+		if (allowDebugging) defaults.push("debuggersubagent");
+		const tools = settingsManager.getDefaultTools(defaults) ?? defaults;
+		// Modifiers resolve exact names first. A remaining wildcard must not undo an explicit removal.
+		const canDebug =
+			allowDebugging &&
+			!createToolNameMatcher(environment.excludedTools ?? [])("debuggersubagent") &&
+			(tools.includes("debuggersubagent") ||
+				(createToolNameMatcher(tools)("debuggersubagent") &&
+					!settingsManager.getSettings().defaultTools?.includes("-debuggersubagent")));
+		const instructions = isImplementation ? getImplementationInstructions(canDebug) : task.instructions;
+		const services = await loadSubagentProfile({ ...profile, instructions }, settingsManager);
+		const { agentDir, modelRuntime } = services;
 		if (environment.blockToolImages) settingsManager.applyOverrides({ images: { blockImages: true } });
 		const model = selectModel(
 			task.name,
@@ -108,14 +127,12 @@ export async function runChildAgent(
 			throw new Error("Images are blocked by Pi settings; no visual review was performed.");
 		}
 
-		const rustTool = task.name === "readsubagent" ? environment.rustSymbols.toolFor(cwd) : undefined;
-		const defaults = rustTool ? [...ROLE_TOOLS[task.name], rustTool.name] : ROLE_TOOLS[task.name];
-		const tools = settingsManager.getDefaultTools(defaults) ?? [...defaults];
 		const isDebugger = task.name === "debuggersubagent";
-		const isImplementation = task.name === "implementationsubagent";
 		const canScout =
 			(task.name === "vettingagents" || isImplementation || isDebugger) && environment.allowReadSubagent;
-		const excludeTools: string[] = SUBAGENT_NAMES.filter((name) => !(name === "readsubagent" && canScout));
+		const excludeTools: string[] = SUBAGENT_NAMES.filter(
+			(name) => !(name === "readsubagent" && canScout) && !(name === "debuggersubagent" && canDebug),
+		);
 		if (isImplementation || isDebugger || task.name === "readsubagent") {
 			excludeTools.push(...(environment.excludedTools ?? []));
 		}

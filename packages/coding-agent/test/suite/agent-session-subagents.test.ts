@@ -59,6 +59,8 @@ describe("built-in subagents", () => {
 			],
 		});
 		root = harness.tempDir;
+		// Keep project settings local to the fixture when tmpdir is inside an enclosing checkout.
+		mkdirSync(join(root, ".git"), { recursive: true });
 		agentDir = join(root, "agent");
 		mkdirSync(agentDir, { recursive: true });
 		const model = harness.getModel();
@@ -254,7 +256,11 @@ describe("built-in subagents", () => {
 		const scoutDirectory = profile("readsubagent", "scout", { defaultTools: ["+edit", "+write"] });
 		writeFileSync(join(scoutDirectory, "SYSTEM.md"), "Configured scout profile");
 		writeFileSync(join(root, "AGENTS.md"), "Parent-only repository context");
-		const run = await start({ persist: true, excludeTools: ["grep"] });
+		const run = await start({
+			persist: true,
+			excludeTools: ["grep"],
+			settingsManager: SettingsManager.inMemory({ allowImplementationDebugging: true }),
+		});
 		initTheme("dark");
 		setKeybindings(new KeybindingsManager());
 		const definition = run.session.getToolDefinition(name);
@@ -628,6 +634,132 @@ describe("built-in subagents", () => {
 				expect.objectContaining({ kind: "subagent", note: "readsubagent", model: "scout" }),
 			]),
 		);
+	});
+
+	test("an opted-in worker consults the debugger, fixes and rechecks in the same session", async () => {
+		const name = "implementationsubagent";
+		const ledger = `${IMPLEMENTATION_DOC_ROOT}/ledgers/nested/export.ledger.md`;
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+		writeFileSync(join(root, implementationArgs.implementationDoc), "The export header must be id,name.");
+		writeFileSync(join(root, "export.csv"), "name,id\n");
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ allowImplementationDebugging: true, useReadSubagent: false }),
+		);
+		profile("debuggersubagent", "vetter", {
+			defaultTools: ["+edit", "+write", "+debuggersubagent", "+implementationsubagent", "+vettingagents"],
+		});
+		const run = await start({
+			settingsManager: SettingsManager.create(root, agentDir),
+			tools: [name],
+			excludeTools: ["gr*p"],
+		});
+		// Changing the saved value must not change either side of the registered contract until reload.
+		run.session.settingsManager.setAllowImplementationDebugging(false);
+		expect(run.session.systemPrompt).toContain("If debuggersubagent is available to the child");
+		expect(run.session.getActiveToolNames()).not.toContain("debuggersubagent");
+		const call = (tool: string, args: Parameters<typeof fauxToolCall>[1]) =>
+			fauxAssistantMessage([fauxToolCall(tool, args)], { stopReason: "toolUse" });
+		const command = 'read -r header < export.csv; echo "$header"; test "$header" = "id,name"';
+		const diagnosis = "The columns are reversed. Put id before name in export.csv.";
+		let markers: string[] = [];
+		const checkpoint = (count: number) =>
+			call("write", { path: ledger, content: markers.slice(0, count).join("\n") });
+		run.setResponses([
+			call(name, implementationArgs),
+			(ctx) => {
+				expect(tools(ctx)).toEqual(["read", "bash", "edit", "write", "find", "ls", "debuggersubagent"]);
+				const system = getCurrentSystemPrompt(ctx.messages);
+				expect(system).toContain("A first failure alone does not cap confidence");
+				expect(system).not.toContain("Do not debug failures");
+				markers = task(ctx).match(/<!-- implementationsubagent-confidence:[\w-]+:[\w-]+:85% -->/g) ?? [];
+				return call("read", { path: implementationArgs.implementationDoc });
+			},
+			() => checkpoint(1),
+			call("bash", { command }),
+			(ctx) => {
+				const failed = ctx.messages.find((m) => m.role === "toolResult" && m.toolName === "bash");
+				expect(failed).toMatchObject({ isError: true });
+				expect(failed && contentText(failed.content)).toContain("name,id");
+				return checkpoint(2);
+			},
+			call("debuggersubagent", {
+				task: "Why does the export header check fail?",
+				evidence: "Expected id,name but read name,id",
+				command,
+				paths: ["export.csv"],
+			}),
+			(ctx) => {
+				expect(tools(ctx)).toEqual(["read", "bash", "find", "ls"]);
+				expect(task(ctx)).toContain("Expected id,name but read name,id");
+				expect(task(ctx)).not.toContain("implementationsubagent-confidence");
+				return fauxAssistantMessage(diagnosis);
+			},
+			(ctx) => {
+				const report = ctx.messages.find((m) => m.role === "toolResult" && m.toolName === "debuggersubagent");
+				expect(report && contentText(report.content)).toContain(diagnosis);
+				return call("read", { path: "export.csv" });
+			},
+			call("edit", { path: "export.csv", edits: [{ oldText: "name,id", newText: "id,name" }] }),
+			call("bash", { command }),
+			(ctx) => {
+				const checks = ctx.messages.filter((m) => m.role === "toolResult" && m.toolName === "bash");
+				expect(checks).toMatchObject([{ isError: true }, { isError: false }]);
+				return checkpoint(3);
+			},
+			fauxAssistantMessage("## Status\ncompleted\n\n## Confidence\n85%\n\n## Summary\nVerified export.csv."),
+			fauxAssistantMessage("Ready for review"),
+		]);
+		await run.session.prompt("Delegate the export fixture.");
+		const result = getToolResult(run, name);
+		expect(result.details, contentText(result.content)).toMatchObject({
+			handoffAccepted: true,
+			confidenceCheckpointCount: 3,
+			minimumObservedConfidence: 85,
+		});
+		expect(readFileSync(join(root, "export.csv"), "utf8")).toBe("id,name\n");
+		await run.session.reload();
+		expect(run.session.systemPrompt).toContain("The parent owns diagnosis decisions");
+		expect(run.session.systemPrompt).not.toContain("If debuggersubagent is available to the child");
+	});
+
+	test.each([
+		{ enabled: false, defaultTools: ["+debuggersubagent"], excludeTools: [], canDebug: false },
+		{ enabled: true, defaultTools: ["-debuggersubagent"], excludeTools: [], canDebug: false },
+		{ enabled: true, defaultTools: ["read"], excludeTools: [], canDebug: false },
+		{ enabled: true, defaultTools: ["read", "debugger*"], excludeTools: ["debug*agent"], canDebug: false },
+		{ enabled: true, defaultTools: ["read", "debugger*"], excludeTools: [], canDebug: true },
+		{ enabled: true, defaultTools: ["debugger*", "-debuggersubagent"], excludeTools: [], canDebug: false },
+		{
+			enabled: true,
+			defaultTools: ["debugger*", "-debuggersubagent", "+debuggersubagent"],
+			excludeTools: [],
+			canDebug: true,
+		},
+	])("resolves worker debugger access: %j", async ({ enabled, defaultTools, excludeTools, canDebug }) => {
+		const name = "implementationsubagent";
+		profile(name, "scout", { allowImplementationDebugging: true, defaultTools });
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+		writeFileSync(join(root, implementationArgs.implementationDoc), "Approved design");
+		const run = await start({
+			settingsManager: SettingsManager.inMemory(enabled ? { allowImplementationDebugging: true } : {}),
+			excludeTools,
+		});
+		const workers: TranscriptContext[] = [];
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall(name, implementationArgs)], { stopReason: "toolUse" }),
+			(ctx) => {
+				workers.push(ctx);
+				return fauxAssistantMessage("## Status\nblocked\n\n## Confidence\n85%");
+			},
+			fauxAssistantMessage("Parent handles the handoff"),
+		]);
+		await run.session.prompt("Delegate the export fixture.");
+		expect(workers).toHaveLength(1);
+		expect(tools(workers[0]!).includes("debuggersubagent")).toBe(canDebug);
+		const system = getCurrentSystemPrompt(workers[0]!.messages);
+		expect(system.includes("Do not debug failures")).toBe(!canDebug);
+		expect(system.includes("call debuggersubagent with a bounded question")).toBe(canDebug);
 	});
 
 	test.each(["mismatched confidence", "changed design", "missing ledger", "low confidence", "malformed report"])(

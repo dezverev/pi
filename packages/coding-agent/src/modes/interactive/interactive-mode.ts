@@ -5120,6 +5120,7 @@ export class InteractiveMode {
 					useVettingAgents: this.settingsManager.getUseVettingAgents(),
 					useImplementationSubagent: this.settingsManager.getUseImplementationSubagent(),
 					implementationGuidance: this.settingsManager.getImplementationGuidance(),
+					allowImplementationDebugging: this.settingsManager.getAllowImplementationDebugging(),
 					steeringMode: this.session.steeringMode,
 					followUpMode: this.session.followUpMode,
 					transport: this.settingsManager.getTransport(),
@@ -5190,6 +5191,8 @@ export class InteractiveMode {
 					onUseImplementationSubagentChange: (enabled) =>
 						this.settingsManager.setUseImplementationSubagent(enabled),
 					onImplementationGuidanceChange: (guidance) => this.settingsManager.setImplementationGuidance(guidance),
+					onAllowImplementationDebuggingChange: (enabled) =>
+						this.settingsManager.setAllowImplementationDebugging(enabled),
 					onSteeringModeChange: (mode) => {
 						this.session.setSteeringMode(mode);
 					},

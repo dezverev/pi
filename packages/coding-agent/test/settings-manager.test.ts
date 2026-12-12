@@ -441,6 +441,43 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("allowImplementationDebugging", () => {
+		const globalPath = join(agentDir, "settings.json");
+		const projectPath = join(projectDir, ".pi", "settings.json");
+
+		it("defaults to false and ignores project settings on startup and reload", async () => {
+			expect(SettingsManager.inMemory().getAllowImplementationDebugging()).toBe(false);
+			writeFileSync(projectPath, JSON.stringify({ allowImplementationDebugging: true }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getAllowImplementationDebugging()).toBe(false);
+
+			writeFileSync(projectPath, JSON.stringify({ allowImplementationDebugging: false }));
+			writeFileSync(globalPath, JSON.stringify({ allowImplementationDebugging: true }));
+			await manager.reload();
+			expect(manager.getAllowImplementationDebugging()).toBe(true);
+		});
+
+		it("rejects malformed global opt-ins", () => {
+			for (const invalid of ["true", "false", 1, null, {}, [true]]) {
+				writeFileSync(globalPath, JSON.stringify({ allowImplementationDebugging: invalid }));
+				expect(SettingsManager.create(projectDir, agentDir).getAllowImplementationDebugging()).toBe(false);
+			}
+		});
+
+		it("persists both boolean values only in the agent directory", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			for (const enabled of [true, false]) {
+				manager.setAllowImplementationDebugging(enabled);
+				expect(manager.getAllowImplementationDebugging()).toBe(enabled);
+				await manager.flush();
+
+				expect(JSON.parse(readFileSync(globalPath, "utf8"))).toEqual({ allowImplementationDebugging: enabled });
+				expect(existsSync(projectPath)).toBe(false);
+				expect(SettingsManager.create(projectDir, agentDir).getAllowImplementationDebugging()).toBe(enabled);
+			}
+		});
+	});
+
 	describe("cacheWarming", () => {
 		it("defaults to idle and ignores project settings", () => {
 			expect(SettingsManager.create(projectDir, agentDir).getCacheWarmingMode()).toBe("idle");

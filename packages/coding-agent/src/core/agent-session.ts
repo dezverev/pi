@@ -4066,9 +4066,12 @@ export class AgentSession {
 		if (!this.settingsManager.getUseImplementationSubagent()) this._unloadedSubagents.add("implementationsubagent");
 		for (const name of this._unloadedSubagents) this._pendingToolNames.delete(name);
 		if (!this._baseToolsOverride) {
+			const allowImplementationDebugging =
+				this._isAllowedTool("implementationsubagent") && this.settingsManager.getAllowImplementationDebugging();
 			for (const tool of createSubagentTools(
 				() => ({
 					agentDir: this._subagentAgentDir,
+					allowImplementationDebugging,
 					allowReadSubagent: !this._unloadedSubagents.has("readsubagent"),
 					excludedTools: this._excludedToolNames,
 					rustSymbols: this.rustSymbols,

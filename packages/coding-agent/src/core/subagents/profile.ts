@@ -49,12 +49,11 @@ export async function configureSubagentModel(
 	scope: SubagentModelScope = "project",
 	pick?: (title: string, choices: SubagentModelChoice[]) => Promise<string | undefined>,
 ): Promise<string | undefined> {
-	const { name, cwd, parentAgentDir } = options;
+	const { name, cwd } = options;
 	const command = scope === "project" ? "model" : "globalmodel";
 	if (!reference && !pick) throw new Error(`Use /${name} ${command} <provider/model> or /${name} ${command} default.`);
 
-	const agentDir = join(parentAgentDir, "subagents", name);
-	const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+	const settings = createSubagentSettings(options);
 	checkProfileErrors(settings);
 	if (reference === "default") return persistModel(name, cwd, settings, scope);
 
@@ -128,13 +127,21 @@ async function persistModel(
 		: `${name} global model: default (automatic selection saved in the role profile)`;
 }
 
+function profileDir({ name, parentAgentDir }: SubagentProfileOptions): string {
+	return join(parentAgentDir, "subagents", name);
+}
+
+export function createSubagentSettings(options: SubagentProfileOptions): SettingsManager {
+	return SettingsManager.create(options.cwd, profileDir(options), { projectTrusted: false });
+}
+
 /** Load the same trusted role resources and credentials for model selection and child execution. */
 export async function loadSubagentProfile(
-	{ name, cwd, parentAgentDir, instructions, signal }: SubagentProfileOptions,
-	settings?: SettingsManager,
+	options: SubagentProfileOptions,
+	settingsManager = createSubagentSettings(options),
 ) {
-	const agentDir = join(parentAgentDir, "subagents", name);
-	const settingsManager = settings ?? SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+	const { name, cwd, parentAgentDir, instructions, signal } = options;
+	const agentDir = profileDir(options);
 	const modelRuntime = await ModelRuntime.create({
 		authPath: profileFile(agentDir, parentAgentDir, "auth.json"),
 		modelsPath: profileFile(agentDir, parentAgentDir, "models.json"),

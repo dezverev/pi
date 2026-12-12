@@ -379,6 +379,12 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.implementationGuidance,
 			}),
 		),
+		allowImplementationDebugging: Type.Optional(
+			Type.Boolean({
+				description: "Allow the implementation agent to debug failures. Agent-directory setting only.",
+				default: SETTINGS_DEFAULTS.allowImplementationDebugging,
+			}),
+		),
 		defaultTools: Type.Optional(
 			Type.Array(Type.String(), {
 				description:

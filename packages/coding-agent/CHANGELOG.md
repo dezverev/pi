@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added **Allow implementation agent to debug** in `/settings` so an [implementation worker](docs/subagents.md#delegate-an-implementation-piece) can consult the debugger, fix in-scope failures and rerun checks without returning to the parent first. Off by default.
+
 ## [1.9.0] - 2026-12-12
 
 ### New Features

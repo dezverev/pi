@@ -104,6 +104,23 @@ describe("SettingsSelectorComponent", () => {
 		expect(onImplementationGuidanceChange.mock.calls.flat()).toEqual(["medium", "high", "low"]);
 	});
 
+	it.each([false, true])("toggles implementation debugging from %s and shows the reload hint", (enabled) => {
+		const onAllowImplementationDebuggingChange = vi.fn();
+		const config = {
+			allowImplementationDebugging: enabled,
+			availableDefaultModels: [],
+		} as unknown as SettingsConfig;
+		const callbacks = { onAllowImplementationDebuggingChange } as unknown as SettingsCallbacks;
+		const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+		for (const character of "debug") list.handleInput(character);
+
+		const rendered = stripAnsi(list.render(120).join("\n"));
+		expect(rendered).toContain("Allow implementation agent to debug");
+		expect(rendered).toContain("/reload");
+		list.handleInput("\r");
+		expect(onAllowImplementationDebuggingChange.mock.calls).toEqual([[!enabled]]);
+	});
+
 	it("cycles through share destinations", () => {
 		const onSessionShareDestinationChange = vi.fn();
 		const config = {

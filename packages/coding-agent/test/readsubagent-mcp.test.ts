@@ -443,6 +443,7 @@ describe("implementationsubagent MCP adapter", () => {
 		const { client } = await launch({
 			enabled: false,
 			...enabledImplementation,
+			environment: { ...environment, allowImplementationDebugging: true },
 			implementationFactory: onlyImplementationFactory,
 		});
 		const only = await client.listTools();
@@ -451,6 +452,7 @@ describe("implementationsubagent MCP adapter", () => {
 		expect(call.isError).not.toBe(true);
 		expect(text(call)).toBe("implementation report");
 		expect(seenEnvironment?.allowReadSubagent).toBe(false);
+		expect(seenEnvironment?.allowImplementationDebugging).toBe(true);
 		const scoutCall = await client.callTool("readsubagent", { question: "map files" });
 		expect(text(scoutCall)).toContain("disabled");
 	});
@@ -1211,12 +1213,12 @@ describe("subagents-mcp CLI", () => {
 	});
 
 	test("passes requested and settings-gated implementation options to the server", async () => {
-		const settings = {
-			drainErrors: () => [],
-			getBlockImages: () => true,
-			getUseReadSubagent: () => false,
-			getUseImplementationSubagent: () => false,
-		} as unknown as SettingsManager;
+		const settings = SettingsManager.inMemory({
+			images: { blockImages: true },
+			useReadSubagent: false,
+			useImplementationSubagent: false,
+			allowImplementationDebugging: true,
+		});
 		vi.spyOn(SettingsManager, "create").mockReturnValue(settings);
 		const start = vi.spyOn(mcpServerModule, "startReadSubagentMcpServer").mockResolvedValue({
 			closed: Promise.resolve({ status: "clean" }),
@@ -1233,6 +1235,7 @@ describe("subagents-mcp CLI", () => {
 			enabled: false,
 			implementationRequested: true,
 			implementationEnabled: false,
+			environment: { allowImplementationDebugging: true },
 		});
 	});
 });

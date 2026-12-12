@@ -533,6 +533,11 @@
       "description": "Implementation detail guidance for the parent. Agent-directory setting only.",
       "default": "medium"
     },
+    "allowImplementationDebugging": {
+      "type": "boolean",
+      "description": "Allow the implementation agent to debug failures. Agent-directory setting only.",
+      "default": false
+    },
     "defaultTools": {
       "type": "array",
       "items": {

@@ -9,6 +9,10 @@ import {
 	isImplementationHandoffAccepted,
 	parseImplementationConfidenceCheckpoints,
 } from "../src/core/subagents/implementation-piece.ts";
+import {
+	getImplementationGuidelines,
+	getImplementationInstructions,
+} from "../src/core/subagents/implementation-prompt.ts";
 
 describe("implementation artifact paths", () => {
 	let temp: string;
@@ -56,6 +60,47 @@ describe("implementation artifact paths", () => {
 		mkdirSync(unrelated);
 		symlinkSync(unrelated, join(cwd, IMPLEMENTATION_DOC_ROOT, "ledgers"), "junction");
 		await expect(resolveImplementationArtifacts(cwd, doc)).rejects.toThrow("must not redirect");
+	});
+});
+
+describe("implementation debugging policy", () => {
+	test("defaults to stopping for diagnosis and capping confidence on unexplained failure", () => {
+		const parent = getImplementationGuidelines("medium");
+		expect(parent).toEqual(getImplementationGuidelines("medium", false));
+		expect(parent.join("\n")).toContain("must stop after the piece or when debugging is needed");
+
+		const worker = getImplementationInstructions(false);
+		expect(worker).toMatch(/Do not debug failures, .*or call debuggersubagent/);
+		expect(worker).toContain("If diagnosis is needed, stop");
+		expect(worker).toMatch(/ambiguity, unexplained failure, .*caps confidence at 79%/);
+	});
+
+	test("allows same-piece diagnosis only when the child has the debugger", () => {
+		const parent = getImplementationGuidelines("medium", true).join("\n");
+		expect(parent).toContain("If debuggersubagent is available to the child");
+		expect(parent).toContain("diagnose, fix, and recheck in-scope failures in the same piece");
+		expect(parent).toContain("Otherwise the child must stop when diagnosis is needed");
+		expect(parent).not.toContain("or when debugging is needed");
+		expect(parent).toContain("Advance only when handoffAccepted=true");
+	});
+
+	test("lets the worker investigate before applying the failure cap without relaxing the confidence gate", () => {
+		const worker = getImplementationInstructions(true);
+		expect(worker).not.toMatch(/Do not debug failures|If diagnosis is needed, stop/);
+		expect(worker).not.toContain("ambiguity, unexplained failure,");
+		expect(worker).toMatch(/A first failure alone does not cap confidence: 80–89% .*focused check is failing/);
+		expect(worker).toMatch(/At the final checkpoint, .*80–89% means criteria and focused checks pass/);
+		expect(worker).toContain("If debuggersubagent is unavailable, stop and return blocked");
+		expect(worker).toContain("Log unexpected results and reassess confidence");
+		expect(worker).toContain("Handle routine errors locally");
+		expect(worker).toMatch(/substantial unexplained failure, call debuggersubagent .*scoped, sanitized evidence/);
+		expect(worker).toContain("Never send diagnostic evidence to readsubagent");
+		expect(worker).toContain("confirm the diagnosis yourself, fix only within the approved scope");
+		expect(worker).toContain("rerun the original focused check, and continue the same piece");
+		expect(worker).toMatch(/requires out-of-scope work, or cannot be verified, .*return blocked with evidence/);
+		expect(worker).toMatch(/failure still unexplained after bounded investigation, .*caps confidence at 79%/);
+		expect(worker).toContain("Below 80% at any checkpoint, stop immediately");
+		expect(worker).toContain("Report the minimum score from this run");
 	});
 });
 

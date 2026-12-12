@@ -73,6 +73,7 @@ export interface SettingsConfig {
 	useVettingAgents: boolean;
 	useImplementationSubagent: boolean;
 	implementationGuidance: ImplementationGuidance;
+	allowImplementationDebugging: boolean;
 	steeringMode: "all" | "one-at-a-time";
 	followUpMode: "all" | "one-at-a-time";
 	transport: Transport;
@@ -119,6 +120,7 @@ export interface SettingsCallbacks {
 	onUseVettingAgentsChange: (enabled: boolean) => void;
 	onUseImplementationSubagentChange: (enabled: boolean) => void;
 	onImplementationGuidanceChange: (guidance: ImplementationGuidance) => void;
+	onAllowImplementationDebuggingChange: (enabled: boolean) => void;
 	onSteeringModeChange: (mode: "all" | "one-at-a-time") => void;
 	onFollowUpModeChange: (mode: "all" | "one-at-a-time") => void;
 	onTransportChange: (transport: Transport) => void;
@@ -526,6 +528,13 @@ export class SettingsSelectorComponent extends Container {
 				description: "Detail level for implementation handoffs (run /reload to apply)",
 				currentValue: config.implementationGuidance,
 				values: ["low", "medium", "high"],
+			},
+			{
+				id: "allow-implementation-debugging",
+				label: "Allow implementation agent to debug",
+				description: "Let the agent investigate failures and call debuggersubagent (run /reload to apply)",
+				currentValue: config.allowImplementationDebugging ? "true" : "false",
+				values: ["true", "false"],
 			},
 			{
 				id: "steering-mode",
@@ -950,6 +959,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "implementation-guidance":
 						callbacks.onImplementationGuidanceChange(newValue as ImplementationGuidance);
+						break;
+					case "allow-implementation-debugging":
+						callbacks.onAllowImplementationDebuggingChange(newValue === "true");
 						break;
 					case "steering-mode":
 						callbacks.onSteeringModeChange(newValue as "all" | "one-at-a-time");

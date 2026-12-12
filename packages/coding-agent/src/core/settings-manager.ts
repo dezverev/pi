@@ -1407,6 +1407,16 @@ export class SettingsManager {
 		this.save();
 	}
 
+	getAllowImplementationDebugging(): boolean {
+		return this.globalSettings.allowImplementationDebugging === true;
+	}
+
+	setAllowImplementationDebugging(enabled: boolean): void {
+		this.globalSettings.allowImplementationDebugging = enabled;
+		this.markModified("allowImplementationDebugging");
+		this.save();
+	}
+
 	/** The resolved `defaultTools` selection, or undefined when no settings layer sets it. */
 	getDefaultTools(defaults: readonly string[] = DEFAULT_TOOL_NAMES): string[] | undefined {
 		const tools = this.settings.defaultTools;
