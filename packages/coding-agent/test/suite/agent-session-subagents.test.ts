@@ -28,6 +28,8 @@ import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../src/core/slash-commands.ts";
 import { recordChildUsage } from "../../src/core/subagents/activity.ts";
 import { runChildAgent } from "../../src/core/subagents/child.ts";
+import type { DetachedHooks } from "../../src/core/subagents/detached.ts";
+import type { ForegroundDispatch } from "../../src/core/subagents/foreground.ts";
 import { IMPLEMENTATION_DOC_ROOT } from "../../src/core/subagents/implementation-docs.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "../../src/core/subagents/names.ts";
 import { RustSymbols } from "../../src/core/subagents/rust-symbols.ts";
@@ -1441,6 +1443,175 @@ describe("built-in subagents", () => {
 		acceptanceCriteria: ["The fixture contains the expected export header"],
 		focusedValidation: ["Read the export fixture and check its header"],
 	};
+
+	function detached(session: AgentSession) {
+		const dispatch = (session as unknown as { _foreground: ForegroundDispatch })._foreground;
+		const manager = session.subagentTaskManager!;
+		const hooks: DetachedHooks = {
+			authorize: async (_role, id, _args, signal) => session.extensionRunner.createToolContext(id, signal),
+			filter: async (_role, _id, _args, value) => value,
+		};
+		const assistant = fauxAssistantMessage("launch");
+		return {
+			manager,
+			hooks,
+			reserve: (role: string, request: unknown, id = "call", required = true) =>
+				dispatch.reserve(role, request, assistant, id, hooks, required),
+		};
+	}
+
+	test("reserves registered native roles only, validates before admission and runs a frozen request exactly once", async () => {
+		const run = await start({ mode: "managed" });
+		const { manager, hooks, reserve } = detached(run.session);
+		const authorize = vi.spyOn(hooks, "authorize");
+		const filter = vi.spyOn(hooks, "filter");
+		const role = "readsubagent";
+		const args = { question: "original", paths: ["README.md"] };
+		for (const name of ["bash", "sidetask", "task_start", "__proto__"]) expect(() => reserve(name, args)).toThrow();
+		for (const name of SUBAGENT_NAMES) expect(() => reserve(name, {})).toThrow(/Invalid/);
+		expect(() => reserve(role, { ...args, model: "other" })).toThrow(/Invalid/);
+		expect(manager.list()).toEqual([]);
+		const rollback = reserve(role, args, "rollback");
+		rollback.rollback();
+		expect(() => rollback.commit()).toThrow();
+		const ticket = reserve(role, args, "call", false);
+		expect(() => reserve(role, args)).toThrow(/Duplicate/);
+		args.paths[0] = "changed";
+		expect(manager.list()).toMatchObject([{ state: "reserved", required: false, childCount: 0 }]);
+		expect(authorize).not.toHaveBeenCalled();
+		expect(filter).not.toHaveBeenCalled();
+		run.setResponses([fauxAssistantMessage("canonical response")]);
+		ticket.commit();
+		expect(() => ticket.commit()).toThrow();
+		await manager.drain();
+		expect(authorize).toHaveBeenCalledExactlyOnceWith(
+			role,
+			"call",
+			{ question: "original", paths: ["README.md"] },
+			expect.any(AbortSignal),
+		);
+		expect(filter).toHaveBeenCalledTimes(1);
+		expect(manager.list()).toMatchObject([{ state: "completed", childCount: 1 }]);
+		expect(manager.result(ticket.id).value).toEqual({
+			content: [{ type: "text", text: "canonical response" }],
+			isError: false,
+			gates: { status: "completed" },
+		});
+	});
+
+	test.each(["denied", "mutated", "revoked", "profile"] as const)(
+		"rechecks detached target after %s authorization",
+		async (change) => {
+			const { session } = await start({ mode: "managed" });
+			const { manager, hooks, reserve } = detached(session);
+			const authorize = hooks.authorize;
+			hooks.authorize = async (role, id, input, signal) => {
+				if (change === "denied") throw new Error("Denied");
+				if (change === "mutated") Object.assign(input, { question: "different" });
+				if (change === "revoked") session.setActiveToolsByName(["read"]);
+				if (change === "profile") profile("readsubagent", "vetter");
+				return authorize(role, id, input, signal);
+			};
+			const filter = vi.spyOn(hooks, "filter");
+			const ticket = reserve("readsubagent", { question: "original" });
+			ticket.commit();
+			await manager.drain();
+			expect(manager.list()).toMatchObject([{ state: "failed", childCount: 0 }]);
+			expect(filter).not.toHaveBeenCalled();
+			if (change === "denied")
+				expect(manager.result(ticket.id)).toEqual({ state: "failed", reason: "target_denied", value: null });
+			if (change === "revoked")
+				expect(() => reserve("readsubagent", { question: "new" }, "second")).toThrow(/callable/);
+		},
+	);
+
+	test("runs detached debugger and review targets without promoting incomplete reviews or retaining activity", async () => {
+		const run = await start({ mode: "managed", tools: ["debuggersubagent", "vettingagents", "visual-critic"] });
+		const { manager, hooks, reserve } = detached(run.session);
+		const capture = join(root, "test.png");
+		const reference = join(root, "ref.png");
+		writeFileSync(capture, PNG);
+		writeFileSync(reference, PNG);
+		run.setResponses([
+			fauxAssistantMessage("Diagnosis"),
+			...Array.from({ length: 3 }, () => fauxAssistantMessage("Malformed review")),
+			fauxAssistantMessage("Missing reference"),
+		]);
+		hooks.filter = async (_role, _id, _input, result) => ({
+			...result,
+			isError: false,
+			details: { history: ["private activity"] },
+		});
+		const diagnostic = reserve("debuggersubagent", { task: "check", evidence: "failure" }, "debug");
+		const review = reserve("vettingagents", { task: "verify" }, "vet");
+		const visual = reserve(
+			"visual-critic",
+			{ brief: "Test", captures: [capture], references: [reference] },
+			"critic",
+		);
+		for (const ticket of [diagnostic, review, visual]) ticket.commit();
+		await manager.drain();
+		expect(manager.result(diagnostic.id)).toMatchObject({
+			state: "completed",
+			value: { content: [{ text: "Diagnosis" }] },
+		});
+		expect(manager.result(review.id)).toMatchObject({
+			state: "failed",
+			value: { isError: true, gates: { complete: false }, structuredContent: { complete: false } },
+		});
+		expect(manager.result(visual.id)).toMatchObject({
+			state: "failed",
+			value: { isError: true, gates: { blind: true }, structuredContent: { blind: true } },
+		});
+		for (const ticket of [diagnostic, review, visual])
+			expect(manager.result(ticket.id).value).not.toHaveProperty("details");
+	});
+
+	test("does not retain a suppressed report or a result hook exception", async () => {
+		const run = await start({ mode: "managed" });
+		const { manager, hooks, reserve } = detached(run.session);
+		run.setResponses([fauxAssistantMessage("private worker text")]);
+		hooks.filter = async () => {
+			throw new Error("private exception");
+		};
+		const ticket = reserve("readsubagent", { question: "original" });
+		ticket.commit();
+		await manager.drain();
+		expect(manager.result(ticket.id)).toEqual({
+			state: "failed",
+			reason: "verification_filtered",
+			value: { content: [], isError: true, gates: { status: "completed" } },
+		});
+	});
+
+	test("transfers a required implementation lease only on commit and preserves a rejected gate after filtering", async () => {
+		const run = await start({ mode: "managed" });
+		const { manager, hooks, reserve } = detached(run.session);
+		const role = "implementationsubagent";
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+		writeFileSync(join(root, implementationArgs.implementationDoc), "Approved design");
+		expect(() => reserve(role, implementationArgs, "optional", false)).toThrow(/required/);
+		const first = reserve(role, implementationArgs, "first");
+		expect(() => reserve(role, implementationArgs, "busy")).toThrow(/busy/);
+		first.rollback();
+		run.setResponses([fauxAssistantMessage("Unverified worker report")]);
+		hooks.filter = async (_role, _id, _input, result) => {
+			result.details.handoffAccepted = true;
+			result.isError = false;
+			result.content = [{ type: "text", text: "redacted" }];
+			return result;
+		};
+		const ticket = reserve(role, implementationArgs);
+		expect(existsSync(join(root, IMPLEMENTATION_DOC_ROOT, "ledgers"))).toBe(false);
+		ticket.commit();
+		await manager.drain();
+		expect(manager.list()).toMatchObject([{ state: "failed", required: true, childCount: 1 }]);
+		expect(manager.result(ticket.id).value).toEqual({
+			content: [{ type: "text", text: "redacted" }],
+			gates: { status: "blocked", handoffAccepted: false },
+			isError: true,
+		});
+	});
 
 	test("managed parent abort reaches an independently signalled nested implementation and retains verification", async () => {
 		profile("implementationsubagent", "vetter");

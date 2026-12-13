@@ -1,0 +1,339 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import { type Static, Type } from "typebox";
+import { Value } from "typebox/value";
+import type { ToolDef } from "../tools/index.ts";
+import type { Assistant, DetachedHooks } from "./detached.ts";
+import type { ForegroundDispatch } from "./foreground.ts";
+import { SUBAGENT_NAMES } from "./names.ts";
+import type { SubagentTaskManager, TaskStatus } from "./task-manager.ts";
+
+const strict = { additionalProperties: false };
+const id = Type.String({ minLength: 1, maxLength: 256, pattern: "\\S" });
+const single = Type.Object({ id }, strict);
+const schemas = {
+	task_start: Type.Object(
+		{
+			role: Type.Union([...SUBAGENT_NAMES, "sidetask"].map((name) => Type.Literal(name))),
+			request: Type.Object({}, { additionalProperties: true, description: "Exact native role arguments" }),
+			required: Type.Optional(Type.Boolean()),
+		},
+		strict,
+	),
+	task_status: Type.Object({ id: Type.Optional(id) }, strict),
+	task_wait: Type.Object(
+		{
+			ids: Type.Array(id, { minItems: 1, maxItems: 16, uniqueItems: true }),
+			mode: Type.Optional(Type.Union([Type.Literal("any"), Type.Literal("all")])),
+			timeoutMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 120_000 })),
+		},
+		strict,
+	),
+	task_result: single,
+	task_cancel: single,
+};
+type Name = keyof typeof schemas;
+type Call = Pick<BeforeToolCallContext, "toolCall" | "args" | "assistantMessage">;
+type Ticket = ReturnType<ForegroundDispatch["reserve"]>;
+type Projection = { content: readonly { type: string; text?: string }[]; isError?: boolean };
+
+export interface TaskToolHost {
+	manager: SubagentTaskManager;
+	dispatch: Pick<ForegroundDispatch, "reserve">;
+	hooks: DetachedHooks;
+	/** Undefined outside an authorized long-lived parent run. */
+	currentRun(): string | undefined;
+	/** Resolve by native registration identity AND current callable selection, never by name alone. */
+	callableNative(name: string): boolean;
+}
+
+export interface TaskOperation {
+	name: Name;
+	callId: string;
+	ids: readonly string[];
+}
+interface Operation extends TaskOperation {
+	ticket?: Ticket;
+	block?: { text: string; deliveryToken: string };
+	filtered?: boolean;
+}
+interface BatchCall {
+	assistant: Assistant;
+	runId: string;
+	nested: boolean;
+	outerId: string;
+	operations: Map<string, Operation>;
+	selected?: Operation;
+}
+
+function status(s: TaskStatus) {
+	const {
+		id,
+		role,
+		state,
+		model,
+		progress,
+		childCount,
+		activeChildren,
+		required,
+		reason,
+		possiblePartialEdits,
+		accountingIncomplete,
+	} = s;
+	return {
+		id,
+		role,
+		state,
+		required,
+		elapsedMs: Math.max(0, (s.endedAt ?? Date.now()) - s.createdAt),
+		model,
+		progress,
+		childCount,
+		activeChildren,
+		reason,
+		possiblePartialEdits,
+		accountingIncomplete,
+	};
+}
+
+function response(data: Record<string, unknown>, operation?: Operation) {
+	const deliveryToken = operation && randomUUID();
+	const text = JSON.stringify({ ...data, deliveryToken });
+	if (operation && deliveryToken) operation.block = { deliveryToken, text };
+	return { content: [{ type: "text" as const, text }], structuredContent: JSON.parse(text), details: undefined };
+}
+
+function intact(result: Projection | undefined, text: string) {
+	return (
+		result &&
+		!result.isError &&
+		result.content.filter((block) => block.type === "text" && block.text === text).length === 1
+	);
+}
+
+/** One per generation. The host owns outer-call keys, never the script or model. */
+export class TaskTools {
+	readonly definitions: ToolDef[];
+	private readonly host: TaskToolHost;
+	private readonly calls = new WeakMap<object, BatchCall>();
+	private readonly issues = new WeakMap<
+		object,
+		{ key: object; operation: Operation; original: unknown; call: Call["toolCall"] }
+	>();
+	private run?: string;
+	private launches = 0;
+
+	constructor(host: TaskToolHost) {
+		this.host = host;
+		const descriptions = {
+			task_start:
+				"Reserve a native task. Required by default; only independent research may be optional. Launch follows batch commit.",
+			task_status: "Inspect one or list active and recent tasks without reports.",
+			task_wait: "Wait for any or all (default) tasks, 30000 ms by default. Timeout does not cancel work.",
+			task_result: "Read a terminal worker report, including failures as data.",
+			task_cancel: "Request cooperative cancellation of one task, not rollback of edits.",
+		};
+		this.definitions = (Object.keys(schemas) as Name[]).map((name) => ({
+			name,
+			label: name,
+			description: descriptions[name],
+			parameters: schemas[name],
+			prepareLoadout:
+				name !== "task_start"
+					? undefined
+					: () => {
+							const roles = [...SUBAGENT_NAMES, "sidetask"].filter((role) => host.callableNative(role));
+							if (!roles.length || Object.keys(schemas).some((control) => !host.callableNative(control)))
+								return { hiddenDeclarations: [name] };
+							return {
+								descriptions: { task_start: `${descriptions.task_start} Eligible roles: ${roles.join(", ")}.` },
+							};
+						},
+			execute: (callId, args, signal) => this.execute(name, callId, args, signal),
+		}));
+	}
+
+	/** Open nested mode only for a host-supported codemode export boundary. */
+	open(key: object, assistant: Assistant, outerId: string, nested = false) {
+		const runId = this.host.currentRun();
+		if (!runId || this.calls.has(key)) throw new Error("Unauthorized task boundary");
+		if (this.run !== runId) {
+			this.run = runId;
+			this.launches = 0;
+		}
+		this.calls.set(key, { assistant, runId, nested, outerId, operations: new Map() });
+	}
+
+	/** Before mutable tool_call hooks. Bind both raw and validated inputs. */
+	issue(key: object, { toolCall, args, assistantMessage }: Call) {
+		const outer = this.calls.get(key);
+		const { name, id: callId } = toolCall;
+		if (
+			!outer ||
+			assistantMessage !== outer.assistant ||
+			!Object.hasOwn(schemas, name) ||
+			(!outer.nested && outer.outerId !== callId) ||
+			outer.operations.has(callId) ||
+			!args ||
+			typeof args !== "object" ||
+			this.issues.has(args)
+		)
+			throw new Error("Invalid task call");
+		const operation: Operation = { name: name as Name, callId, ids: [] };
+		outer.operations.set(callId, operation);
+		const original = structuredClone(toolCall.arguments);
+		if (!isDeepStrictEqual(original, args) || !Value.Check(schemas[operation.name], original))
+			throw new Error("Invalid task arguments");
+		this.authorize(
+			outer,
+			operation.name,
+			name === "task_start" ? (original as Static<typeof schemas.task_start>).role : undefined,
+		);
+		this.issues.set(args, { key, operation, original, call: toolCall });
+	}
+
+	private authorize(outer: BatchCall, name: Name, role?: string) {
+		if (
+			this.host.currentRun() !== outer.runId ||
+			!this.host.callableNative(name) ||
+			(role &&
+				(!this.host.callableNative(role) ||
+					Object.keys(schemas).some((control) => !this.host.callableNative(control))))
+		)
+			throw new Error("Task permission denied");
+	}
+
+	private async execute(name: Name, callId: string, args: unknown, signal?: AbortSignal) {
+		if (!args || typeof args !== "object") throw new Error("Invalid task arguments");
+		const issue = this.issues.get(args);
+		this.issues.delete(args);
+		const outer = issue && this.calls.get(issue.key);
+		if (
+			!issue ||
+			!outer ||
+			outer.operations.get(callId) !== issue.operation ||
+			issue.operation.callId !== callId ||
+			issue.operation.name !== name ||
+			issue.call.id !== callId ||
+			issue.call.name !== name ||
+			!isDeepStrictEqual(issue.original, issue.call.arguments) ||
+			!isDeepStrictEqual(issue.original, args)
+		)
+			throw new Error("Unauthorized or changed task call");
+		const { original, operation } = issue;
+		const { manager, dispatch, hooks } = this.host;
+		signal?.throwIfAborted();
+		this.authorize(outer, name);
+		if (name === "task_start") {
+			const { role, request, required = true } = original as Static<typeof schemas.task_start>;
+			this.authorize(outer, name, role);
+			if (!required && role === "implementationsubagent") throw new Error("Implementation must be required");
+			if (this.launches >= 32) throw new Error("Task launch limit reached");
+			const ticket = dispatch.reserve(role, request, outer.assistant, callId, hooks, required, signal);
+			const current = manager.status(ticket.id);
+			if (
+				!current ||
+				current.runId !== outer.runId ||
+				current.role !== role ||
+				current.state !== "reserved" ||
+				current.required !== required
+			) {
+				ticket.rollback();
+				throw new Error("Invalid task reservation");
+			}
+			this.launches++;
+			operation.ticket = ticket;
+			operation.ids = [ticket.id];
+			return response({ id: ticket.id, role, state: "reserved", required }, operation);
+		}
+		if (name === "task_wait") {
+			const { ids, mode, timeoutMs } = original as Static<typeof schemas.task_wait>;
+			operation.ids = ids;
+			const tasks = await manager.wait(ids, mode, timeoutMs, signal);
+			signal?.throwIfAborted();
+			this.authorize(outer, name);
+			return response({
+				tasks: tasks.map(status),
+				pending: tasks.filter((t) => t.endedAt === undefined).map((t) => t.id),
+			});
+		}
+		const { id } = original as Static<typeof single>;
+		if (!id) {
+			const tasks = manager
+				.list()
+				.sort(
+					(a, b) => Number(a.endedAt !== undefined) - Number(b.endedAt !== undefined) || b.createdAt - a.createdAt,
+				);
+			return response({ tasks: tasks.slice(0, 32).map(status), omitted: Math.max(0, tasks.length - 32) });
+		}
+		operation.ids = [id];
+		const current = manager.status(id);
+		if (!current) throw new Error("Task expired or unavailable");
+		if (name === "task_result")
+			return response({ id, role: current.role, required: current.required, ...manager.result(id) }, operation);
+		if (name === "task_cancel") {
+			manager.cancel(id);
+			return response(status(manager.status(id) ?? { ...current, state: "cancelled" }));
+		}
+		return response(status(current));
+	}
+
+	operations(key: object): TaskOperation[] {
+		return Array.from(this.calls.get(key)?.operations.values() ?? [], ({ name, callId, ids }) => ({
+			name,
+			callId,
+			ids: [...ids],
+		}));
+	}
+
+	/** Final post-hook result, including the effective error flag. */
+	after(key: object, callId: string, result: Projection) {
+		const outer = this.calls.get(key);
+		const op = outer?.operations.get(callId);
+		if (!outer || !op?.block) return;
+		if (op.filtered !== undefined || !intact(result, op.block.text)) {
+			op.filtered = false;
+			op.ticket?.rollback();
+			return;
+		}
+		op.filtered = true;
+		if (!outer.nested) outer.selected = op;
+	}
+
+	/** Only pass the sole successful, untruncated script return value here. */
+	exportToken(key: object, value: unknown) {
+		const outer = this.calls.get(key);
+		if (!outer?.nested || outer.selected || typeof value !== "string") return;
+		const op = [...outer.operations.values()].find((op) => op.filtered && op.block?.deliveryToken === value);
+		if (!op?.block) return;
+		outer.selected = op;
+		return { type: "text" as const, text: op.block.text };
+	}
+
+	rollback(key: object) {
+		const outer = this.calls.get(key);
+		this.calls.delete(key);
+		if (outer) for (const op of outer.operations.values()) op.ticket?.rollback();
+	}
+
+	/** Host calls only after successful nonterminating batch persistence and projection.
+	 * Returned correlation is NOT delivery acknowledgment. */
+	commit(key: object, outerId: string, result: Projection) {
+		const outer = this.calls.get(key);
+		const op = outer?.selected;
+		try {
+			if (!outer || outer.outerId !== outerId || !op?.filtered || !op.block || !intact(result, op.block.text))
+				throw new Error("Missing or altered task receipt");
+			const id = op.ids[0];
+			const current = this.host.manager.status(id);
+			if (!current) throw new Error("Task unavailable");
+			this.authorize(outer, op.name, op.ticket ? current.role : undefined);
+			op.ticket?.commit();
+			op.ticket = undefined;
+			return { id, outerId, callId: op.callId, runId: outer.runId, name: op.name, ...op.block };
+		} finally {
+			this.rollback(key);
+		}
+	}
+}

@@ -1,0 +1,138 @@
+import { isDeepStrictEqual } from "node:util";
+import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import { Value } from "typebox/value";
+import type { ToolDef } from "../tools/index.ts";
+import { validateSidetask } from "./sidetask.ts";
+import type { SubagentTaskManager, TaskContext, TaskRequest, TaskResult } from "./task-manager.ts";
+
+export type Assistant = BeforeToolCallContext["assistantMessage"];
+type Execution = Parameters<ToolDef["execute"]>;
+type Result = Awaited<ReturnType<ToolDef["execute"]>>;
+export type NativeTarget = {
+	tool: ToolDef;
+	prepare(
+		callId: string,
+		input: object,
+		turnId: string,
+		assistant?: Assistant,
+		detached?: boolean,
+	): {
+		manager: SubagentTaskManager;
+		request: Omit<TaskRequest<Result>, "execute" | "recheck"> & { recheck(): void };
+		execute(
+			context: TaskContext,
+			token: symbol | undefined,
+			ctx: Execution[4],
+			update?: Execution[3],
+		): Promise<TaskResult<Result>>;
+	};
+};
+
+export interface DetachedHooks {
+	/** Throw on denial. Supply a fresh context for the linked target, never the launcher's. */
+	authorize(role: string, callId: string, input: object, signal: AbortSignal): Promise<Execution[4]>;
+	filter(role: string, callId: string, input: object, result: Result, signal: AbortSignal): Promise<Result>;
+}
+
+function freezeInput(input: object) {
+	Object.freeze(input);
+	for (const value of Object.values(input))
+		if (value && typeof value === "object" && !Object.isFrozen(value)) freezeInput(value);
+}
+
+// No native details (including transcripts) cross the retention boundary. A filter
+// may withhold evidence but cannot replace it with a different passing report.
+function canonicalResult(native: TaskResult<Result>, filtered: Result): TaskResult<unknown> {
+	const { state, reason, value } = native;
+	const content = filtered.content.flatMap((block) =>
+		block.type === "text" && typeof block.text === "string" ? [{ type: "text", text: block.text }] : [],
+	);
+	const intact =
+		isDeepStrictEqual(content, value.content) &&
+		isDeepStrictEqual(filtered.structuredContent, value.structuredContent);
+	const failed = !intact || filtered.isError || value.isError;
+	const details = value.details;
+	const structured = value.structuredContent;
+	const gates = {
+		status: details?.status,
+		handoffAccepted: details?.handoffAccepted,
+		blind: structured && typeof structured === "object" && "blind" in structured ? structured.blind : undefined,
+		complete:
+			structured && typeof structured === "object" && "complete" in structured ? structured.complete : undefined,
+	};
+	return {
+		state: failed ? "failed" : state,
+		reason: reason ?? (!intact ? "verification_filtered" : filtered.isError ? "filter_error" : undefined),
+		value: { content, isError: Boolean(failed), gates, structuredContent: intact ? structured : undefined },
+		evidencePaths: intact && details?.documentPath ? [details.documentPath, details.ledgerPath] : undefined,
+	};
+}
+
+export function reserveTarget(
+	{ tool, prepare }: NativeTarget,
+	args: unknown,
+	assistant: Assistant,
+	turnId: string,
+	callId: string,
+	{ authorize, filter }: DetachedHooks,
+	required: boolean,
+	signal?: AbortSignal,
+) {
+	const role = tool.name;
+	const input = structuredClone(args);
+	function validate(value: unknown): asserts value is object {
+		if (
+			!Value.Check(tool.parameters, value) ||
+			!value ||
+			typeof value !== "object" ||
+			Object.keys(value).some((key) => !Object.hasOwn(tool.parameters.properties, key))
+		)
+			throw new Error(`Invalid ${role} input`);
+		if (role === "sidetask") validateSidetask(value);
+	}
+	validate(input);
+	freezeInput(input);
+	const { manager, request, execute } = prepare(callId, input, turnId, assistant, true);
+	return manager.reserve(
+		{
+			...request,
+			signal,
+			execute: async (context, token) => {
+				const candidate = structuredClone(input);
+				let ctx: Execution[4];
+				try {
+					ctx = await authorize(role, callId, candidate, context.signal);
+					validate(candidate);
+				} catch {
+					return { state: "failed", reason: "target_denied", value: null };
+				}
+				if (!ctx || !isDeepStrictEqual(candidate, input))
+					return { state: "failed", reason: "target_changed", value: null };
+				request.recheck();
+				context.signal.throwIfAborted();
+				if (Date.now() >= context.deadline) throw new Error("Task deadline exceeded");
+				let native: TaskResult<Result>;
+				try {
+					native = await execute(context, token, ctx);
+				} catch {
+					// No result filter has authorized worker exception text for retention.
+					return { state: "failed", reason: "target_exception", value: null };
+				}
+				try {
+					const filtered = await filter(
+						role,
+						callId,
+						structuredClone(input),
+						structuredClone(native.value),
+						context.signal,
+					);
+					return canonicalResult(native, filtered);
+				} catch {
+					// A failed filter grants no permission to retain its input or error.
+					return canonicalResult(native, { content: [], details: undefined, isError: true });
+				}
+			},
+		},
+		required,
+	);
+}

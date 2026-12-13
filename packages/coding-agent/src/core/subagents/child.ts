@@ -193,7 +193,27 @@ export function admitSidetask(
 			);
 			return selected ? { ...result, selection: selected.stats() } : result;
 		};
-	return Object.assign(bind, { model: `${reference.provider}/${reference.model}`, thinking: effort });
+	return Object.assign(bind, {
+		model: `${reference.provider}/${reference.model}`,
+		thinking: effort,
+		recheck(selectedTurns?: number) {
+			const latest = sidetaskSelection({
+				...current(),
+				issuingRuntime: selectedTurns !== undefined ? issued?.runtime : undefined,
+			});
+			if (
+				latest.source !== source ||
+				latest.reference.provider !== reference.provider ||
+				latest.reference.model !== reference.model ||
+				latest.effort !== effort
+			)
+				throw new Error("sidetask profile changed after admission");
+			if (selectedTurns !== undefined) {
+				if (!issued || source !== "parent") throw new Error("Selected context requires the issuing parent");
+				selectedContext(issued, selectedTurns);
+			}
+		},
+	});
 }
 
 export async function runChildAgent(

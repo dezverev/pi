@@ -118,6 +118,7 @@ type TaskCompletion<T> = Omit<TaskResult<T>, "state"> & { state: Terminal };
 interface Live {
 	status: TaskStatus;
 	controller: AbortController;
+	bindQueuedProfile?: TaskRequest<unknown>["bindQueuedProfile"];
 	binding?: Promise<void>;
 	lease?: ImplementationLease;
 	timer?: ReturnType<typeof setTimeout>;
@@ -289,8 +290,13 @@ export class SubagentTaskManager {
 			job.resolve = (result) => resolve(result as TaskCompletion<T>);
 			job.reject = reject;
 		});
-		const bind = request.bindQueuedProfile;
-		if (bind && !job.lease && (this.free <= 0 || this.queue.length)) {
+		this.enqueue(job);
+		return { id: job.status.id, completion };
+	}
+
+	private bindQueued(job: Live): void {
+		const bind = job.bindQueuedProfile;
+		if (bind) {
 			job.binding = (async () => {
 				const { model, thinking } = await bind(job.controller.signal);
 				if (job.stop) return;
@@ -301,8 +307,6 @@ export class SubagentTaskManager {
 			// Dispatch observes the rejection; queued cancellation must drain it too.
 			void job.binding.catch(() => {});
 		}
-		this.enqueue(job);
-		return { id: job.status.id, completion };
 	}
 
 	reserve<T>(request: TaskRequest<T>, required = true) {
@@ -400,6 +404,7 @@ export class SubagentTaskManager {
 		const job: Live = {
 			status,
 			controller: new AbortController(),
+			bindQueuedProfile: request.bindQueuedProfile,
 			expires: 0,
 			start: () =>
 				this.scope(job, id, async (context) => {
@@ -470,10 +475,12 @@ export class SubagentTaskManager {
 			this.dispatch(job);
 			return;
 		}
+		const waiting = this.free <= 0 || this.queue.length > 0;
 		job.status.state = "queued";
 		job.status.queuedAt = Date.now();
 		this.queue.push(job);
 		this.arm(job, 5 * minute, () => this.stop(job, "timeout"));
+		if (waiting) this.bindQueued(job);
 		this.publish(job.status);
 		this.pump();
 	}

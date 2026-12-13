@@ -7,6 +7,7 @@ import type { ModelRuntime } from "../model-runtime.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
 import type { ToolDef } from "../tools/index.ts";
 import type { ChildEnvironment } from "./child.ts";
+import { type Assistant, type DetachedHooks, type NativeTarget, reserveTarget } from "./detached.ts";
 import type { ForegroundServices } from "./load-managed.ts";
 import type { SubagentName } from "./names.ts";
 import type { IssuedContext } from "./selected-context.ts";
@@ -69,6 +70,7 @@ function selection(services: ForegroundServices, role: SubagentName, cwd: string
 /** One per managed root runtime. Use the validated argument object's identity to carry
  * the actual issuing message across async hooks, including nested and goal calls. */
 export class ForegroundDispatch {
+	private readonly targets = new Map<string, NativeTarget>();
 	private readonly turns = new WeakMap<object, string>();
 	private readonly calls = new WeakMap<
 		object,
@@ -82,6 +84,10 @@ export class ForegroundDispatch {
 		this.services = services;
 	}
 
+	get currentRunId(): string {
+		return this.runId;
+	}
+
 	startRun(goal: boolean): void {
 		this.runId = randomUUID();
 		this.goalId = goal ? this.runId : undefined;
@@ -90,14 +96,60 @@ export class ForegroundDispatch {
 	issue({ assistantMessage, toolCall, args }: BeforeToolCallContext): void {
 		const research = toolCall.name === "sidetask";
 		if ((!research && !this.services.subagentName(toolCall.name)) || !args || typeof args !== "object") return;
-		const turnId = this.turns.get(assistantMessage) ?? randomUUID();
-		this.turns.set(assistantMessage, turnId);
+		const turnId = this.turn(assistantMessage);
 		this.calls.set(args, {
 			turnId,
 			callId: toolCall.id,
 			assistant: research ? assistantMessage : undefined,
 			digest: createHash("sha256").update(JSON.stringify(args)).digest("hex"),
 		});
+	}
+
+	private turn(assistant: Assistant) {
+		const id = this.turns.get(assistant) ?? randomUUID();
+		this.turns.set(assistant, id);
+		return id;
+	}
+
+	reserve(
+		role: string,
+		args: unknown,
+		assistant: Assistant,
+		callId: string,
+		hooks: DetachedHooks,
+		required = true,
+		signal?: AbortSignal,
+	) {
+		const target = this.targets.get(role);
+		if (!target || typeof required !== "boolean") throw new Error("Invalid native task target");
+		return reserveTarget(target, args, assistant, this.turn(assistant), callId, hooks, required, signal);
+	}
+
+	private register(tool: ToolDef, prepare: NativeTarget["prepare"]): ToolDef {
+		this.targets.set(tool.name, { tool, prepare });
+		return {
+			...tool,
+			execute: async (callId, args, signal, onUpdate, ctx) => {
+				const role = tool.name;
+				if (!args || typeof args !== "object") throw new Error(`Invalid ${role} input`);
+				const issue = this.calls.get(args);
+				if (role === "sidetask" && (!issue?.assistant || issue.callId !== callId))
+					throw new Error("Missing sidetask call authorization");
+				const input = structuredClone(args);
+				if (issue && issue.digest !== createHash("sha256").update(JSON.stringify(input)).digest("hex"))
+					throw new Error(`Changed ${role} input after validation`);
+				const { manager, request, execute } = prepare(callId, input, issue?.turnId ?? this.runId, issue?.assistant);
+				const { completion } = manager.foreground({
+					...request,
+					signal,
+					execute: (context, token) => execute(context, token, ctx, onUpdate),
+				});
+				const result = await completion;
+				if (result.reason === "accounting_incomplete" && !result.value.isError)
+					throw new Error("accounting incomplete");
+				return result.value;
+			},
+		};
 	}
 
 	sidetask(
@@ -109,62 +161,57 @@ export class ForegroundDispatch {
 		const definition = createSidetaskTool(async () => {
 			throw new Error("Sidetask requires admission");
 		});
-		return defineTool({
-			...definition,
-			execute: async (callId, args, signal, onUpdate) => {
-				const issue = this.calls.get(args);
-				if (!issue?.assistant || issue.callId !== callId) throw new Error("Missing sidetask call authorization");
-				const input = structuredClone(args);
-				validateSidetask(input);
-				if (issue.digest !== createHash("sha256").update(JSON.stringify(input)).digest("hex"))
-					throw new Error("Changed sidetask input after validation");
-				const { manager, leafId } = current();
-				if (!manager) throw new Error("Sidetask requires managed execution");
-				const env = environment();
-				const bind = this.services.admitSidetask(
-					env,
-					authority,
-					input.contextMode === "selected" ? issuer(issue.assistant) : undefined,
-				);
-				const { completion } = manager.foreground({
+		return this.register(defineTool(definition), (callId, input, turnId, assistant, detached) => {
+			if (!assistant) throw new Error("Missing sidetask call authorization");
+			validateSidetask(input);
+			const { manager, leafId } = current();
+			if (!manager) throw new Error("Sidetask requires managed execution");
+			const env = environment();
+			const bind = this.services.admitSidetask(
+				env,
+				authority,
+				input.contextMode === "selected" ? issuer(assistant) : undefined,
+			);
+			const check = () => {
+				if (current().manager !== manager || !authority().enabled || environment().cwd !== env.cwd)
+					throw new Error("Sidetask no longer callable");
+				if (detached) bind.recheck(input.contextMode === "selected" ? (input.recentTurns ?? 3) : undefined);
+			};
+			if (detached) check();
+			return {
+				manager,
+				request: {
 					owner: manager.owner,
 					runId: this.runId,
 					goalId: this.goalId,
 					leafId: leafId ?? undefined,
-					turnId: issue.turnId,
+					turnId,
 					callId,
 					role: "sidetask",
 					title: input.title ?? definition.label,
 					model: bind.model,
 					thinking: bind.thinking,
 					cwd: env.cwd,
-					signal,
-					recheck: () => {
-						if (current().manager !== manager || !authority().enabled)
-							throw new Error("Sidetask no longer callable");
-					},
-					execute: async (context) => {
-						const value = await createSidetaskTool(bind(context)).execute(
-							callId,
-							input,
-							context.signal,
-							(update) => {
-								try {
-									onUpdate?.(update);
-								} catch {
-									/* Observers cannot interrupt research. */
-								}
-							},
-						);
-						return value.details.status === "blocked"
-							? { state: "blocked", reason: "sidetask_blocked", value }
-							: { state: "completed", value };
-					},
-				});
-				const result = await completion;
-				if (result.reason === "accounting_incomplete") throw new Error("accounting incomplete");
-				return result.value;
-			},
+					recheck: check,
+				},
+				execute: async (context, _token, _ctx, onUpdate) => {
+					const value = await createSidetaskTool(bind(context)).execute(
+						callId,
+						input,
+						context.signal,
+						(update) => {
+							try {
+								onUpdate?.(update);
+							} catch {
+								/* Observers cannot interrupt research. */
+							}
+						},
+					);
+					return value.details.status === "blocked"
+						? { state: "blocked", reason: "sidetask_blocked", value }
+						: { state: "completed", value };
+				},
+			};
 		});
 	}
 
@@ -184,41 +231,43 @@ export class ForegroundDispatch {
 			workerThinking,
 			createSubagentTools,
 		} = this.services;
-		const role = subagentName(tool.name)!;
-		return {
-			...tool,
-			execute: async (callId, args, signal, onUpdate, ctx) => {
-				const { manager, leafId, callable } = current();
-				if (!manager || !callable) throw new Error(`${role} is no longer callable`);
-				if (!args || typeof args !== "object") throw new Error(`Invalid ${role} input`);
-				const issue = this.calls.get(args);
-				const input = structuredClone(args);
-				if (issue && issue.digest !== createHash("sha256").update(JSON.stringify(input)).digest("hex"))
-					throw new Error(`Changed ${role} input after validation`);
-				const env = environment();
-				const cwd = resolve(env.cwd, "cwd" in input && typeof input.cwd === "string" ? input.cwd : ".");
-				const { model, thinking, key } = selection(this.services, role, cwd, env);
-				const recheck = () => {
-					const now = current();
-					if (manager !== now.manager || !now.callable) throw new Error(`${role} is no longer callable`);
-					if (selection(this.services, role, cwd, environment()).key !== key)
-						throw new Error(`${role} profile changed after admission`);
-				};
-				let queuedRuntime: ModelRuntime | undefined;
-				let bound: { model: string; thinking: string } | undefined;
-				const { completion } = manager.foreground({
+		const role = subagentName(tool.name);
+		if (!role || role !== tool.name) throw new Error("Unknown specialist");
+		return this.register(tool, (callId, input, turnId, _assistant, detached) => {
+			const { manager, leafId, callable } = current();
+			if (!manager || !callable) throw new Error(`${role} is no longer callable`);
+			const env = environment();
+			if (detached && env.taskContext) throw new Error("Nested task not allowed");
+			const cwd = resolve(env.cwd, "cwd" in input && typeof input.cwd === "string" ? input.cwd : ".");
+			const { model, thinking, key } = selection(this.services, role, cwd, env);
+			if (detached && model === "invalid-project-model") throw new Error(`Invalid ${role} profile`);
+			const recheck = () => {
+				const now = current();
+				if (manager !== now.manager || !now.callable) throw new Error(`${role} is no longer callable`);
+				const latest = environment();
+				if (
+					latest.cwd !== env.cwd ||
+					latest.agentDir !== env.agentDir ||
+					selection(this.services, role, cwd, latest).key !== key
+				)
+					throw new Error(`${role} profile changed after admission`);
+			};
+			let queuedRuntime: ModelRuntime | undefined;
+			let bound: { model: string; thinking: string } | undefined;
+			return {
+				manager,
+				request: {
 					owner: manager.owner,
 					runId: this.runId,
 					goalId: this.goalId,
 					leafId: leafId ?? undefined,
-					turnId: issue?.turnId ?? this.runId,
+					turnId,
 					callId,
 					role,
 					title: tool.label,
 					model,
 					thinking,
 					cwd,
-					signal,
 					recheck,
 					// Use the actual role registry, not the parent's availability or an assumed fallback.
 					// Do not load worker extensions while waiting for a slot.
@@ -252,61 +301,55 @@ export class ForegroundDispatch {
 									}
 								}
 							: undefined,
-					execute: async (taskContext, token) => {
-						const invocation: ChildEnvironment = {
-							...env,
-							taskContext,
-							takeQueuedRuntime() {
-								const runtime = queuedRuntime;
-								queuedRuntime = undefined;
-								return runtime;
-							},
-							checkProfile(actual, level) {
-								recheck();
-								if (model !== "automatic" && !model.includes("*") && actual !== model)
-									throw new Error(`${role} resolved a different model after admission`);
-								if (bound && (bound.model !== actual || bound.thinking !== level))
-									throw new Error(`${role} profile changed after admission`);
-								bound ??= { model: actual, thinking: level };
-								taskContext.selectProfile?.(actual, level);
-							},
+				},
+				execute: async (taskContext, token, ctx, onUpdate) => {
+					const invocation: ChildEnvironment = {
+						...env,
+						taskContext,
+						takeQueuedRuntime() {
+							const runtime = queuedRuntime;
+							queuedRuntime = undefined;
+							return runtime;
+						},
+						checkProfile(actual, level) {
+							recheck();
+							if (model !== "automatic" && !model.includes("*") && actual !== model)
+								throw new Error(`${role} resolved a different model after admission`);
+							if (bound && (bound.model !== actual || bound.thinking !== level))
+								throw new Error(`${role} profile changed after admission`);
+							bound ??= { model: actual, thinking: level };
+							taskContext.selectProfile?.(actual, level);
+						},
+					};
+					if (role === "implementationsubagent" && !token) throw new Error("Missing implementation reservation");
+					const native = createSubagentTools(() => invocation, guidance, token ? { token } : undefined).find(
+						(candidate) => candidate.name === role,
+					)!;
+					const value = await native.execute(
+						callId,
+						input,
+						taskContext.signal,
+						(update) => {
+							try {
+								onUpdate?.(update);
+							} catch {
+								/* Progress observers cannot interrupt a lens. */
+							}
+						},
+						ctx,
+					);
+					if (value.isError)
+						return {
+							state: "failed",
+							reason: value.details?.status ?? "incomplete",
+							retainFailureOnStop: role !== "implementationsubagent" || value.details?.handoffAccepted === false,
+							value,
 						};
-						if (role === "implementationsubagent" && !token)
-							throw new Error("Missing implementation reservation");
-						const native = createSubagentTools(() => invocation, guidance, token ? { token } : undefined).find(
-							(candidate) => candidate.name === role,
-						)!;
-						const value = await native.execute(
-							callId,
-							input,
-							taskContext.signal,
-							(update) => {
-								try {
-									onUpdate?.(update);
-								} catch {
-									/* Progress observers cannot interrupt a lens. */
-								}
-							},
-							ctx,
-						);
-						if (value.isError)
-							return {
-								state: "failed",
-								reason: value.details?.status ?? "incomplete",
-								retainFailureOnStop:
-									role !== "implementationsubagent" || value.details?.handoffAccepted === false,
-								value,
-							};
-						if (role === "implementationsubagent" && value.details?.handoffAccepted !== true)
-							return { state: "blocked", reason: "handoff_rejected", value };
-						return { state: "completed", value };
-					},
-				});
-				const result = await completion;
-				if (result.reason === "accounting_incomplete" && !result.value.isError)
-					throw new Error("accounting incomplete");
-				return result.value;
-			},
-		};
+					if (role === "implementationsubagent" && value.details?.handoffAccepted !== true)
+						return { state: "blocked", reason: "handoff_rejected", value };
+					return { state: "completed", value };
+				},
+			};
+		});
 	}
 }

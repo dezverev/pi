@@ -808,3 +808,49 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 - Review identified wire header and transport drift, shadowed tool provenance, restored exclusions, manual routing and lost SDK/RPC results. Repaired in 1bd33dd47 and 0bb9fda97. Parent reran isolated project-model and profile tests with TMPDIR=/tmp (12 passed). A worker's earlier checkout-local test had overwritten untracked scout config. Restored openai/gpt-6.2-sol from all five pre-incident scout results in this session using normal project-model serialization. No byte-for-byte backup of the prior file. Subsequent tests use isolated roots.
 - 16 focused files: 389 passed, one optional skip. Real tmux on Darwin arm64 as in Stage 1: prior message, /sidetask status, /sidetask run, selected invocation. Node dev succeeded. Fresh standalone initially refused inheritance; debugger and parent reproduced Bun 1.3.14 lacking undici.install and bypassing dispatcher. Pinned native Bun transport; refuse proxy environments, changed global fetch or dispatcher. Parent Bun probe: accepted configured transport, rejected dynamic HTTP_PROXY and fetch replacement. npm run check, build:offline, Bun compile and copy assets passed. Repeated smoke on development and fresh standalone 1.9.1: five SSE requests each, 10 parent tools with guidance, only read in both children, prior marker absent from explicit but present in selected, structured report reached parent. No live provider selection test.
+
+## 3a — Shared role admission seam
+
+<!-- implementationsubagent-confidence:c6758261-ecc6-4872-b578-df860d404a61:initial:89% -->
+2026-12-13 07:26 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Registered native factories, manager tickets and existing faux/loopback fixtures support shared preparation, deferred authorization and focused validation. Isolated TMPDIR available. No launcher exposure.
+
+<!-- implementationsubagent-confidence:c6758261-ecc6-4872-b578-df860d404a61:milestone-1:87% -->
+2026-12-13 07:28 UTC — Duplicate foreground admission anchor rejected edit without changes. Separate detached filtering from shared preparation, anchor on role-specific fields. Timestamp command also included an invalid empty head probe, no effect.
+
+<!-- implementationsubagent-confidence:c6758261-ecc6-4872-b578-df860d404a61:milestone-2:89% -->
+2026-12-13 07:30 UTC — `packages/coding-agent/src/core/subagents/{foreground,detached,child,task-manager}.ts`: shared preparation, deferred callbacks, canonical projection, selected checks and queued binding on commit. Isolated root npm run check passed (formatted four). Next exercise actual session adapters.
+
+<!-- implementationsubagent-confidence:c6758261-ecc6-4872-b578-df860d404a61:milestone-3:87% -->
+2026-12-13 07:31 UTC — `packages/coding-agent/test/{suite/agent-session-subagents,sidetask-selected}.test.ts` added bridge tests. Root check passed (formatted two), focused run 215 passed, one skip, one fixture failure: implementation filter assigned after reserve, which captures callback identity. Install before reservation and repeat.
+
+<!-- implementationsubagent-confidence:c6758261-ecc6-4872-b578-df860d404a61:milestone-4:91% -->
+2026-12-13 07:32 UTC — Filter fixture corrected. Added debugger, triple vet and visual execution, blind gate projection, failed-filter refusal and selected override check. Supplied isolated Vitest passed 217, one skipped. Strengthen queued binding and callback error isolation before final checks.
+
+<!-- implementationsubagent-confidence:c6758261-ecc6-4872-b578-df860d404a61:milestone-5:92% -->
+2026-12-13 07:34 UTC — Added post-hook synchronous recheck/deadline, suppressed unfiltered worker and callback exceptions, extended suite and `packages/coding-agent/test/subagent-task-manager.test.ts` queued bind timing. Isolated root check passed (formatted four) then supplied Vitest 219 passed, one skipped.
+
+<!-- implementationsubagent-confidence:c6758261-ecc6-4872-b578-df860d404a61:final:93% -->
+2026-12-13 07:34 UTC — Completed shared role admission. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; from `packages/coding-agent`, `node ../../node_modules/vitest/dist/cli.js --run test/subagent-task-manager.test.ts test/suite/agent-session-subagents.test.ts test/sidetask-selected.test.ts` passed 219, one optional skip. Real session adapters with faux and loopback workers cover six targets, registration, mutation, rollback, transfer, gate filtering, stale selection, queued binding, foreground parity. Four core files, three tests above and ledger only. No deviations or blockers; linked callbacks injected, launcher/receipt integration and actual tool exposure remain later work. No project-model suite, builds or paid calls.
+
+## 3a — Internal task controls
+
+<!-- implementationsubagent-confidence:fb0765e4-3273-4a9a-8b89-1dbb27bcd2ed:initial:90% -->
+2026-12-13 07:36 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress; manager tickets and host-injected reserve support standalone controls and focused checks. TMPDIR confirmed despite malformed ls/head probe. No live wiring.
+
+<!-- implementationsubagent-confidence:fb0765e4-3273-4a9a-8b89-1dbb27bcd2ed:milestone-1:88% -->
+2026-12-13 07:38 UTC — Added `packages/coding-agent/src/core/subagents/task-tools.ts` and read-only run ID in `foreground.ts`. Host keys, validated inputs, control projections, tickets and single export are isolated from registration. Next exercise with real manager and injected targets.
+
+<!-- implementationsubagent-confidence:fb0765e4-3273-4a9a-8b89-1dbb27bcd2ed:milestone-2:89% -->
+2026-12-13 07:39 UTC — Added `packages/coding-agent/test/subagent-task-tools.test.ts` exercising validated calls, reserveTarget, nested operations, failure paths and saturation. Ready for isolated checks.
+
+<!-- implementationsubagent-confidence:fb0765e4-3273-4a9a-8b89-1dbb27bcd2ed:milestone-3:88% -->
+2026-12-13 07:40 UTC — Isolated focused pair passed 24/24. Root check formatted two files then tsc rejected unknown args and non-JSON response type at task-tools.ts:138–143. Narrow input and return JSON projection matching text; recheck.
+
+<!-- implementationsubagent-confidence:fb0765e4-3273-4a9a-8b89-1dbb27bcd2ed:milestone-4:92% -->
+2026-12-13 07:41 UTC — Root check passed (formatted one), focused pair 24/24. Added pre-hook authority check, dynamic guidance, stale operation guard and JSON projection. Strengthen nested report filtering, stale run and changed cancellation checks before final validation.
+
+<!-- implementationsubagent-confidence:fb0765e4-3273-4a9a-8b89-1dbb27bcd2ed:milestone-5:92% -->
+2026-12-13 07:41 UTC — Added nested report suppression, cross-call token denial, unacknowledged export, revoked permission and stale-run rollback cases. Ready for final isolated checks.
+
+<!-- implementationsubagent-confidence:fb0765e4-3273-4a9a-8b89-1dbb27bcd2ed:final:93% -->
+2026-12-13 07:41 UTC — Completed internal task controls. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted test); from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/subagent-task-manager.test.ts test/subagent-task-tools.test.ts` passed 25/25. Actual manager, validated ToolDefs and reserveTarget with injected host and worker; no live exposure, project-model suite or builds. Two core files, test above and ledger only. No deviations or blockers. Session hooks, batch disposition, codemode transport, acknowledgment and settlement remain later pieces.

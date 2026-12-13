@@ -55,6 +55,33 @@ afterEach(() => {
 });
 
 describe("generation and admission", () => {
+	it("binds a queued detached profile only at commit and waits for it before dispatch", async () => {
+		const hold = gate();
+		const binding = gate();
+		launch({
+			execute: async () => {
+				await hold.wait;
+				return ok;
+			},
+		});
+		const bindQueuedProfile = vi.fn(async () => {
+			await binding.wait;
+			return { model: "bound", thinking: "low" };
+		});
+		const execute = vi.fn(async () => ok);
+		manager.reserve(request({ bindQueuedProfile, execute })).rollback();
+		const ticket = manager.reserve(request({ bindQueuedProfile, execute }));
+		expect(bindQueuedProfile).not.toHaveBeenCalled();
+		ticket.commit();
+		expect(bindQueuedProfile).toHaveBeenCalledOnce();
+		hold.release();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(execute).not.toHaveBeenCalled();
+		binding.release();
+		await manager.drain();
+		expect(execute).toHaveBeenCalledOnce();
+		expect(manager.status(ticket.id)).toMatchObject({ model: "bound", state: "completed" });
+	});
 	it("rejects stale owners, duplicate calls, stale fence releases and late commit", async () => {
 		for (const limit of [0, 1.2, 17]) expect(() => new SubagentTaskManager("s", 1, limit)).toThrow();
 		const other = new SubagentTaskManager("session", 2);

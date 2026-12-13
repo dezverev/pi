@@ -10,6 +10,7 @@ import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { admitSidetask } from "../src/core/subagents/child.ts";
+import type { ForegroundDispatch } from "../src/core/subagents/foreground.ts";
 import { RustSymbols } from "../src/core/subagents/rust-symbols.ts";
 import { createSidetaskTool } from "../src/core/subagents/sidetask.ts";
 import { SubagentTaskManager } from "../src/core/subagents/task-manager.ts";
@@ -659,6 +660,42 @@ it.each(["deny", "mutate"] as const)("rejects %s hooks before sidetask admission
 		await f.close();
 	}
 });
+
+it.each([false, true])(
+	"binds detached selected context before commit and rejects revoked snapshots (invalidate=%s)",
+	async (invalidate) => {
+		const f = await fixture(undefined, undefined, { manual: true });
+		try {
+			const { session } = f;
+			await session.prompt("parent-sentinel");
+			const issue = session.messages.at(-1);
+			if (issue?.role !== "assistant") throw new Error("missing issuer");
+			const manager = session.subagentTaskManager!;
+			const dispatch = (session as unknown as { _foreground: ForegroundDispatch })._foreground;
+			const reserve = (assistant: typeof issue) =>
+				dispatch.reserve("sidetask", { task: "Compare", contextMode: "selected" }, assistant, "linked", {
+					authorize: async (_role, id, _args, signal) => session.extensionRunner.createToolContext(id, signal),
+					filter: async (_role, _id, _args, result) => result,
+				});
+			expect(() => reserve({ ...issue })).toThrow(/issuing parent/);
+			expect(manager.list()).toEqual([]);
+			const ticket = reserve(issue);
+			expect(f.captures).toHaveLength(1);
+			if (invalidate) f.invalidate();
+			ticket.commit();
+			await manager.drain();
+			expect(f.captures).toHaveLength(invalidate ? 1 : 2);
+			expect(manager.result(ticket.id).state).toBe(invalidate ? "failed" : "completed");
+			if (!invalidate) {
+				expect(f.captures[1]).toContain("parent-sentinel");
+				expect(manager.result(ticket.id).value).toMatchObject({ structuredContent: JSON.parse(report) });
+				expect(JSON.stringify(manager.result(ticket.id))).not.toContain("parent-sentinel");
+			}
+		} finally {
+			await f.close();
+		}
+	},
+);
 
 it("uses only the issuing request's last three proven turns on both worker sends", async () => {
 	const f = await fixture();
