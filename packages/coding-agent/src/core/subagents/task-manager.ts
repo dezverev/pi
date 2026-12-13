@@ -222,6 +222,8 @@ export interface TaskContext {
 
 /** Adapter supplies the final native verdict after hooks, validation and cleanup. */
 export interface TaskResult<T> {
+	/** Linked target was refused before native execution. Never expose this internal flag. */
+	beforeEffects?: true;
 	state: "completed" | "blocked" | "failed";
 	/** Foreground adapters may keep a native failure as evidence when stop wins. */
 	retainFailureOnStop?: boolean;
@@ -266,6 +268,7 @@ interface Live {
 	bindQueuedProfile?: TaskRequest<unknown>["bindQueuedProfile"];
 	binding?: Promise<void>;
 	lease?: ImplementationLease;
+	executing?: true;
 	timer?: ReturnType<typeof setTimeout>;
 	expires: number;
 	unlink?: () => void;
@@ -614,7 +617,9 @@ export class SubagentTaskManager {
 					await recheck(binding, context);
 					if (Date.now() >= job.expires) this.stop(job, "timeout");
 					context.signal.throwIfAborted();
-					return execute(context, job.lease?.transfer(context));
+					const token = job.lease?.transfer(context);
+					job.executing = true;
+					return execute(context, token);
 				}),
 		};
 		if (role === implementation) {
@@ -635,12 +640,20 @@ export class SubagentTaskManager {
 			this.admitting = true;
 			try {
 				job.lease = this.reserveImplementation?.();
-				if (!job.lease) throw new Error("Implementation busy");
+			} catch (error) {
+				if (!detached) throw error;
+				throw new Error("implementation_reservation_failed");
 			} finally {
 				this.admitting = false;
 			}
+			if (!job.lease) throw new Error("Implementation busy");
 			if (signal?.aborted || this.closed) {
-				job.lease.release();
+				try {
+					job.lease.release();
+				} catch (error) {
+					if (!detached) throw error;
+					throw new Error("cleanup_failed");
+				}
 				throw new Error("Task cancelled");
 			}
 		}
@@ -668,10 +681,12 @@ export class SubagentTaskManager {
 		job.status.state = "cancelled";
 		job.status.launchFailed = true;
 		job.status.endedAt = Date.now();
-		this.publish(job.status);
 		try {
 			job.lease?.release();
+		} catch {
+			job.status.reason = "cleanup_failed";
 		} finally {
+			this.publish(job.status);
 			this.live.delete(job.status.id);
 			this.pump();
 		}
@@ -822,8 +837,10 @@ export class SubagentTaskManager {
 			thrown = { error };
 			result = {
 				state: "failed",
-				reason: "exception",
-				value: error instanceof Error ? error.message : typeof error === "string" ? error : "Task threw",
+				// No linked result filter has permitted exception text. Foreground rejects with the original error.
+				reason: job.executing ? "target_exception" : "preflight_failed",
+				value: null,
+				reportLost: job.executing,
 			};
 		}
 		this.finish(job, result, thrown);
@@ -835,11 +852,12 @@ export class SubagentTaskManager {
 		job.unlink?.();
 		if (!job.stop && Date.now() >= job.expires) job.stop = "timeout";
 		status.endedAt = Date.now();
+		const possibleEffects = !!job.executing && !result.beforeEffects;
 		try {
 			job.lease?.release();
 		} catch (error) {
 			thrown = { error };
-			result = { state: "failed", reason: "cleanup_failed", value: null };
+			result = { state: "failed", reason: "cleanup_failed", value: null, reportLost: possibleEffects || undefined };
 		}
 		try {
 			if (status.accountingIncomplete) {
@@ -852,7 +870,7 @@ export class SubagentTaskManager {
 			status.reason =
 				job.stop === "timeout" && status.startedAt === undefined ? "queue_timeout" : (job.stop ?? code);
 			if (status.detached) {
-				const { reportLost, ...report } = result;
+				const { reportLost, beforeEffects: _beforeEffects, ...report } = result;
 				if (status.role === implementation && reportLost && status.state !== "cancelled") status.state = "failed";
 				let json = canonical(
 					job.stop || status.state !== report.state
@@ -891,7 +909,7 @@ export class SubagentTaskManager {
 				if (this.recent.size > slots) this.recent.delete(this.recent.keys().next().value!);
 			}
 			if (status.role === implementation && status.state !== "completed") {
-				status.possiblePartialEdits = status.startedAt !== undefined;
+				status.possiblePartialEdits = status.detached ? possibleEffects : status.startedAt !== undefined;
 				this.rejectedRuns.add(status.runId);
 			}
 			this.publish(status);

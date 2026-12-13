@@ -468,7 +468,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				} else cacheWarmer.start(request, cacheContextIsCurrent(model));
 			}
 			const provenance = session.requestProvenance;
-			const pending = options?.sessionId === sessionManager.getSessionId() ? provenance?.prepareSend() : undefined;
+			const pending =
+				options?.sessionId === sessionManager.getSessionId() ? provenance?.prepareSend(auditable) : undefined;
 			if (!pending) return modelRuntime.streamSimple(model, context, requestOptions);
 			const transformHeaders = requestOptions.transformHeaders;
 			let transformedHeaders = false;
@@ -478,15 +479,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					return transformHeaders(headers);
 				};
 			const response = modelRuntime.streamSimple(model, context, requestOptions, (messages, prepared) => {
-				if (
-					agent.prepareRequest !== prepareRequest ||
-					agent.transformContext !== transformContext ||
-					agent.convertToLlm !== convertToLlmWithBlockImages ||
-					agent.streamFunction !== streamFunction ||
-					prepared.onPayload !== transformProviderPayload ||
-					extensionRunnerRef.current?.hasHandlers("before_provider_request")
-				)
-					return;
+				if (!auditable() || prepared.onPayload !== transformProviderPayload) return;
 				// Preserve late payload handlers but revoke issuance before any such transformation.
 				prepared.onPayload = (payload) => {
 					if (extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();
@@ -570,6 +563,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// Only the SDK's audited request path can preserve provenance. A custom adapter
 	// delegating to one of these functions is not proof of an unchanged mapping.
 	const { prepareRequest, transformContext, streamFunction } = agent;
+	const auditable = () =>
+		agent.prepareRequest === prepareRequest &&
+		agent.transformContext === transformContext &&
+		agent.convertToLlm === convertToLlmWithBlockImages &&
+		agent.streamFunction === streamFunction &&
+		agent.onPayload === transformProviderPayload &&
+		!extensionRunnerRef.current?.hasHandlers("before_provider_request");
 	const extensionsResult = resourceLoader.getExtensions();
 
 	return {

@@ -1294,9 +1294,10 @@ export class AgentSession {
 			this._failedResponse = undefined;
 			// Already taking a request: after turn commits and queued input, before projection and hooks.
 			if (!failed && !this._retryAttempt && !signal?.aborted && this._taskInbox?.size) this._flushTaskInbox();
+			const deliveryRequest = this._taskTools ? {} : undefined;
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
-				const delivery = this._taskTools?.watch(projection);
+				const delivery = deliveryRequest && this._taskTools?.watch(projection, deliveryRequest);
 				if (previousPrepareRequest) {
 					delivery?.observe([], false);
 					this._requestProvenance?.invalidate();
@@ -5237,6 +5238,7 @@ export class AgentSession {
 			manager,
 			dispatch,
 			callableNative,
+			canDeliver: (assistant) => this._requestProvenance?.canDeliver(assistant) === true,
 			currentRun: () =>
 				current() && this._isAgentRunActive && !this._agentRunAbortRequested ? dispatch.currentRunId : undefined,
 			hooks: {

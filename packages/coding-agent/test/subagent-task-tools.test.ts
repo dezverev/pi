@@ -65,6 +65,7 @@ function fixture() {
 		manager,
 		hooks,
 		currentRun: () => run,
+		canDeliver: () => true,
 		callableNative: (name) => !denied.has(name),
 		dispatch: {
 			reserve(role, args, message, callId, callbacks, required = true, signal) {
@@ -107,6 +108,7 @@ function fixture() {
 	}
 	return {
 		manager,
+		target,
 		tools,
 		assistant,
 		prepare,
@@ -218,6 +220,44 @@ describe("generation task controls", () => {
 		expect(report.result.isError).toBeFalsy();
 		expect(report.data).toMatchObject({ state: "failed", reason: "target_denied" });
 		expect(worker).toHaveBeenCalledTimes(2);
+	});
+
+	it.each(["prepare", "initial", "linked", "worker"])("never exports %s exception text", async (phase) => {
+		const { manager, target, worker, invoke } = fixture();
+		const failure = new Error("PRIVATE_SENTINEL");
+		const prepare = target.prepare;
+		let checks = 0;
+		target.prepare = (...args) => {
+			if (phase === "prepare") throw failure;
+			const prepared = prepare(...args);
+			prepared.request.recheck = () => {
+				checks++;
+				if (phase === "initial" || (phase === "linked" && checks === 2)) throw failure;
+			};
+			return prepared;
+		};
+		worker.mockRejectedValue(failure);
+		const events: unknown[] = [];
+		manager.subscribe((event) => events.push(event));
+		if (phase === "prepare") {
+			await expect(invoke("task_start", start)).rejects.toThrow(/^preflight_failed:[^_]+$/);
+			expect(manager.list()).toEqual([]);
+			return;
+		}
+		const { id } = (await invoke("task_start", start)).commit();
+		await manager.drain();
+		const reason =
+			phase === "initial" ? "preflight_failed" : phase === "linked" ? "recheck_failed" : "target_exception";
+		expect(manager.result(id)).toEqual({ state: "failed", reason, value: null });
+		const status = await invoke("task_status", { id });
+		for (let i = 0; i < 2; i++) {
+			const report = await invoke("task_result", { id });
+			expect(report.data).toMatchObject({ state: "failed", reason });
+			expect(JSON.stringify([events, manager.list(), status.result, report.result])).not.toContain(
+				"PRIVATE_SENTINEL",
+			);
+		}
+		expect(worker).toHaveBeenCalledTimes(phase === "worker" ? 1 : 0);
 	});
 
 	it("correlates actual nested operations, exports once and rolls back discarded launches", async () => {

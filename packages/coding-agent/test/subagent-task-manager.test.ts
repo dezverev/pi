@@ -376,8 +376,90 @@ describe("queue and execution", () => {
 			},
 		});
 		await manager.drain();
-		expect(manager.result(thrown)).toEqual({ state: "failed", reason: "exception", value: error.message });
+		expect(manager.result(thrown)).toEqual({ state: "failed", reason: "target_exception", value: null });
 	});
+
+	it("keeps implementation reservation and rollback exceptions out of detached responses", async () => {
+		const failure = new Error("PRIVATE_LEASE");
+		const fail = () => {
+			throw failure;
+		};
+		manager = new SubagentTaskManager("session", 2, 1, fail);
+		expect(() => manager.foreground(request({ role: impl }))).toThrow(failure);
+		expect(() => manager.reserve(request({ role: impl }))).toThrow(/^implementation_reservation_failed$/);
+		const abort = new AbortController();
+		const release = vi.fn(fail);
+		manager = new SubagentTaskManager("session", 2, 1, () => {
+			abort.abort();
+			return { transfer: fail, release };
+		});
+		expect(() => manager.reserve(request({ role: impl, signal: abort.signal }))).toThrow(/^cleanup_failed$/);
+		const events: TaskStatus[] = [];
+		manager.subscribe((event) => events.push(event));
+		manager.reserve(request({ role: impl })).rollback();
+		await Promise.resolve();
+		expect(events.at(-1)).toMatchObject({ launchFailed: true, reason: "cleanup_failed" });
+		expect(JSON.stringify(events)).not.toContain("PRIVATE_LEASE");
+		expect(release).toHaveBeenCalledTimes(2);
+		expect(manager.list()).toEqual([]);
+	});
+
+	it("discards queued binding exceptions without dispatch or retry", async () => {
+		const hold = gate();
+		launch({
+			execute: async () => {
+				await hold.wait;
+				return ok;
+			},
+		});
+		const bindQueuedProfile = vi.fn(async () => {
+			throw new Error("PRIVATE_BIND");
+		});
+		const execute = vi.fn(async () => ok);
+		const events: TaskStatus[] = [];
+		manager.subscribe((event) => events.push(event));
+		const id = launch({ bindQueuedProfile, execute });
+		hold.release();
+		await manager.drain();
+		expect(bindQueuedProfile).toHaveBeenCalledOnce();
+		expect(execute).not.toHaveBeenCalled();
+		expect(manager.result(id)).toEqual({ state: "failed", reason: "preflight_failed", value: null });
+		expect(JSON.stringify([manager.list(), events])).not.toContain("PRIVATE_BIND");
+	});
+
+	it.each(["recheck", "transfer", "execute", "release"])(
+		"keeps detached %s throws private and fences only lost reports",
+		async (phase) => {
+			const fail = (step: string) => {
+				if (step === phase) throw new Error("PRIVATE_IMPL");
+			};
+			const release = vi.fn(() => fail("release"));
+			manager = new SubagentTaskManager("session", 2, 1, () => ({
+				transfer() {
+					fail("transfer");
+					return Symbol();
+				},
+				release,
+			}));
+			const execute = vi.fn(async () => {
+				fail("execute");
+				return { state: "completed" as const, value: { handoffAccepted: true } };
+			});
+			const id = launch({ role: impl, recheck: () => fail("recheck"), execute });
+			await manager.drain();
+			const effects = phase === "execute" || phase === "release";
+			expect(execute).toHaveBeenCalledTimes(effects ? 1 : 0);
+			expect(release).toHaveBeenCalledOnce();
+			expect(manager.status(id)?.possiblePartialEdits).toBe(effects);
+			expect(Boolean(manager.status(id)?.reportLost)).toBe(effects);
+			expect(manager.result(id)).toEqual({
+				state: "failed",
+				reason: phase === "release" ? "cleanup_failed" : effects ? "target_exception" : "preflight_failed",
+				value: null,
+			});
+			expect(JSON.stringify(manager.list())).not.toContain("PRIVATE_IMPL");
+		},
+	);
 
 	it.each([
 		["visual-critic", 5],

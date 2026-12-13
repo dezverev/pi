@@ -93,7 +93,13 @@ export function reserveTarget(
 	}
 	validate(input);
 	freezeInput(input);
-	const { manager, request, execute } = prepare(callId, input, turnId, assistant, true);
+	let prepared: ReturnType<NativeTarget["prepare"]>;
+	try {
+		prepared = prepare(callId, input, turnId, assistant, true);
+	} catch {
+		throw new Error("preflight_failed: check callable role, profile and issuing parent context");
+	}
+	const { manager, request, execute } = prepared;
 	return manager.reserve(
 		{
 			...request,
@@ -105,13 +111,17 @@ export function reserveTarget(
 					ctx = await authorize(role, callId, candidate, context.signal);
 					validate(candidate);
 				} catch {
-					return { state: "failed", reason: "target_denied", value: null };
+					return { state: "failed", reason: "target_denied", value: null, beforeEffects: true };
 				}
 				if (!ctx || !isDeepStrictEqual(candidate, input))
-					return { state: "failed", reason: "target_changed", value: null };
-				request.recheck();
-				context.signal.throwIfAborted();
-				if (Date.now() >= context.deadline) throw new Error("Task deadline exceeded");
+					return { state: "failed", reason: "target_changed", value: null, beforeEffects: true };
+				try {
+					request.recheck();
+					context.signal.throwIfAborted();
+					if (Date.now() >= context.deadline) throw new Error("Task deadline exceeded");
+				} catch {
+					return { state: "failed", reason: "recheck_failed", value: null, beforeEffects: true };
+				}
 				let native: TaskResult<Result>;
 				try {
 					native = await execute(context, token, ctx);

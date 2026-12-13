@@ -58,6 +58,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let unsubscribeBackpressure: (() => void) | undefined;
 
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
+		if (shuttingDown && "type" in obj && obj.type === "extension_ui_request") return;
 		writeRawStdout(serializeJsonLine(obj));
 	};
 
@@ -77,10 +78,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	};
 
 	// Pending extension UI requests waiting for response
-	const pendingExtensionRequests = new Map<
-		string,
-		{ resolve: (value: any) => void; reject: (error: Error) => void }
-	>();
+	const pendingExtensionRequests = new Map<string, (response: RpcExtensionUIResponse) => void>();
 
 	// Extension shutdown requests (ctx.shutdown()) wait until input is attached, no command is
 	// being handled, and the session is idle. See checkShutdownRequested().
@@ -98,10 +96,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		request: Record<string, unknown>,
 		parseResponse: (response: RpcExtensionUIResponse) => T,
 	): Promise<T> {
-		if (opts?.signal?.aborted) return Promise.resolve(defaultValue);
+		if (shuttingDown || opts?.signal?.aborted) return Promise.resolve(defaultValue);
 
 		const id = crypto.randomUUID();
-		return new Promise((resolve, reject) => {
+		return new Promise((resolve) => {
 			let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
 			const cleanup = () => {
@@ -117,18 +115,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			opts?.signal?.addEventListener("abort", onAbort, { once: true });
 
 			if (opts?.timeout) {
-				timeoutId = setTimeout(() => {
-					cleanup();
-					resolve(defaultValue);
-				}, opts.timeout);
+				timeoutId = setTimeout(onAbort, opts.timeout);
 			}
 
-			pendingExtensionRequests.set(id, {
-				resolve: (response: RpcExtensionUIResponse) => {
-					cleanup();
-					resolve(parseResponse(response));
-				},
-				reject,
+			pendingExtensionRequests.set(id, (response) => {
+				cleanup();
+				resolve(parseResponse(response));
 			});
 			output({ type: "extension_ui_request", id, ...request } as RpcExtensionUIRequest);
 		});
@@ -255,24 +247,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			return "";
 		},
 
-		async editor(title: string, prefill?: string): Promise<string | undefined> {
-			const id = crypto.randomUUID();
-			return new Promise((resolve, reject) => {
-				pendingExtensionRequests.set(id, {
-					resolve: (response: RpcExtensionUIResponse) => {
-						if ("cancelled" in response && response.cancelled) {
-							resolve(undefined);
-						} else if ("value" in response) {
-							resolve(response.value);
-						} else {
-							resolve(undefined);
-						}
-					},
-					reject,
-				});
-				output({ type: "extension_ui_request", id, method: "editor", title, prefill } as RpcExtensionUIRequest);
-			});
-		},
+		editor: (title, prefill) =>
+			createDialogPromise(undefined, undefined, { method: "editor", title, prefill }, (r) =>
+				"cancelled" in r && r.cancelled ? undefined : "value" in r ? r.value : undefined,
+			),
 
 		addAutocompleteProvider(): void {
 			// Autocomplete provider composition is not supported in RPC mode
@@ -797,6 +775,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<void> {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		// Disposal drains tasks whose authorization hooks may be waiting on the client.
+		for (const [id, respond] of pendingExtensionRequests) {
+			respond({ type: "extension_ui_response", id, cancelled: true });
+		}
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		await runtimeHost.dispose();
@@ -842,11 +824,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			parsed.type === "extension_ui_response"
 		) {
 			const response = parsed as RpcExtensionUIResponse;
-			const pending = pendingExtensionRequests.get(response.id);
-			if (pending) {
-				pendingExtensionRequests.delete(response.id);
-				pending.resolve(response);
-			}
+			pendingExtensionRequests.get(response.id)?.(response);
 			return;
 		}
 
@@ -864,8 +842,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (
 					response.success &&
 					response.command === "inspect_subagent_task" &&
+					response.data.role === "implementationsubagent" &&
 					response.data.reportLost &&
-					response.data.state === "failed"
+					(response.data.state === "failed" || response.data.state === "cancelled")
 				)
 					inspectedFailure = response.data.id;
 				await waitForRawStdoutBackpressure();

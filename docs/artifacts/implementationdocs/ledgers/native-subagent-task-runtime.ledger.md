@@ -1265,3 +1265,67 @@ Complementary existing tests in the changed suite: live scout model/progress and
 2026-12-13 10:57 UTC — Narrowed result. Supplied isolated Vitest pair passed 323, one optional skip. Both malformed waits recorded once with zero control hooks; changing successful script returns excluded. Add mixed valid status and malformed launch, then final isolated checks.
 <!-- implementationsubagent-confidence:1c8c567e-25e8-4b44-9199-00456bddb001:final:94% -->
 2026-12-13 10:58 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted suite); packages/coding-agent Vitest suite/agent-session-subagents and suite/agent-session-codemode passed 324, one optional skip. Faux sessions and QuickJS verify two sends, no launch, goal exclusion, single authorized status beside invalid launch, ordinary validation errors and legacy fixtures. Five sources, suite above and ledger only. No live providers, deviations, remaining work or blockers.
+
+## Stage 3 — Auditable required delivery
+<!-- implementationsubagent-confidence:83105a31-8aa8-426c-80f9-48c3aa023ce8:initial:90% -->
+2026-12-13 11:00 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Single issuing-request proof lifecycle with SDK bind, repeated preparation and launcher checks; faux session fixtures and isolated focused checks available. No blockers.
+<!-- implementationsubagent-confidence:83105a31-8aa8-426c-80f9-48c3aa023ce8:milestone-1:88% -->
+2026-12-13 11:03 UTC — `packages/coding-agent/src/core/{sdk,request-provenance}.ts` bind live capability to audited response even before first target. TaskTools edit rejected duplicate pending anchor; retry exact summary context. Raw RPC test launch fixture also needs audited SDK path.
+<!-- implementationsubagent-confidence:83105a31-8aa8-426c-80f9-48c3aa023ce8:milestone-2:91% -->
+2026-12-13 11:03 UTC — `packages/coding-agent/src/core/{agent-session,subagents/task-tools}.ts` and `test/subagent-task-tools.test.ts` wired issuer checks and request-keyed re-projection. Supplied isolated Vitest trio passed 357, skipped one. Add direct regressions and migrate RPC launch test transport next.
+<!-- implementationsubagent-confidence:83105a31-8aa8-426c-80f9-48c3aa023ce8:milestone-3:91% -->
+2026-12-13 11:04 UTC — `packages/coding-agent/test/{suite/agent-session-subagents,rpc-prompt-response-semantics}.test.ts` now cover admission, commit drift, optional, virtual compaction with edit and SDK-backed required RPC. Isolated subset passed 8/8. Root check next.
+<!-- implementationsubagent-confidence:83105a31-8aa8-426c-80f9-48c3aa023ce8:milestone-4:93% -->
+2026-12-13 11:05 UTC — Root npm run check passed (formatted three). Supplied isolated trio plus changed RPC suite passed 398, one skip. Strengthen issuer negative by restoring adapters during launcher hook, then repeat both checks.
+<!-- implementationsubagent-confidence:83105a31-8aa8-426c-80f9-48c3aa023ce8:final:94% -->
+2026-12-13 11:06 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed without fixes; from packages/coding-agent Vitest subagent-task-tools, suite/agent-session-subagents, sidetask-selected and rpc-prompt-response-semantics again 398 passed, one optional skip. Faux SDK sends verify restored adapters cannot authorize an unaudited issuer, commit rollback, optional dispatch, first launch and legacy surface. Controlled route/threshold and real compaction entry verify surviving and removed evidence. Four core files, three tests above and ledger only. No deviations, blockers or remaining work; no live providers or builds.
+
+## Stage 3 — Detached exception privacy
+<!-- implementationsubagent-confidence:28fcece6-d0c9-4069-9af9-f014448d3d93:initial:90% -->
+2026-12-13 11:08 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Manager start/finish and linked authorization offer a bounded effect boundary; manager, control and RPC fixtures support sentinel tests and isolated checks. Corrected malformed head probe. No blockers.
+<!-- implementationsubagent-confidence:28fcece6-d0c9-4069-9af9-f014448d3d93:milestone-1:89% -->
+2026-12-13 11:09 UTC — `packages/coding-agent/src/core/subagents/{task-manager,detached}.ts` now suppress raw throws with phase-specific failures and separate linked pre-effect refusals from lost implementation reports. Next test manager, model and RPC paths, including foreground identity and cleanup.
+<!-- implementationsubagent-confidence:28fcece6-d0c9-4069-9af9-f014448d3d93:milestone-2:89% -->
+2026-12-13 11:10 UTC — Added sentinel, phase, no-retry and recovery checks in `packages/coding-agent/test/{subagent-task-manager,subagent-task-tools,rpc-prompt-response-semantics}.test.ts`. Ready for supplied isolated checks.
+<!-- implementationsubagent-confidence:28fcece6-d0c9-4069-9af9-f014448d3d93:milestone-3:92% -->
+2026-12-13 11:11 UTC — Isolated four suites passed 381, one skip; root npm run check passed (formatted three). Harden synchronous implementation reservation and rollback cleanup exceptions too, then recheck. Prior ledger replacement was a no-op.
+<!-- implementationsubagent-confidence:28fcece6-d0c9-4069-9af9-f014448d3d93:milestone-4:88% -->
+2026-12-13 11:12 UTC — Added lease error isolation and tests. Root check passed (formatted one); four suites 381 passed, one skip, rollback test read events synchronously before `task-manager.ts:410` queueMicrotask notification. Await microtask then repeat checks.
+<!-- implementationsubagent-confidence:28fcece6-d0c9-4069-9af9-f014448d3d93:final:94% -->
+2026-12-13 11:13 UTC — Completed. Awaited observer notification. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed with no fixes; packages/coding-agent Vitest subagent-task-manager, subagent-task-tools, suite/agent-session-subagents and rpc-prompt-response-semantics 382 passed, one optional skip. Manager, repeated model retrieval and controlled JSONL RPC tests verify stable failures, sentinel suppression, no retry, foreground errors and pre/post-effect recovery. Two sources, three tests above and ledger only. No live providers, builds, deviations, remaining work or blockers.
+
+## Stage 3 — RPC shutdown repair scope
+<!-- implementationsubagent-confidence:3546ae87-3f95-4782-9aee-d8ed28eee828:initial:79% -->
+2026-12-13 11:14 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Two independent outcomes in `packages/coding-agent/src/modes/rpc/rpc-mode.ts`: disconnected UI cancellation before shutdown drain (:101–131,797–818) and connected client inspection authorization for cancelled lost reports (:437,864–870). Separate tests in `test/rpc-prompt-response-semantics.test.ts` at :1056 and :372. Stopped under single-piece rule.
+<!-- implementationsubagent-confidence:3546ae87-3f95-4782-9aee-d8ed28eee828:final:79% -->
+2026-12-13 11:14 UTC — Needs decomposition. Ledger only; no implementation or validation run. Request shutdown and pending authorization regression alone, with cancelled report inspection and recovery regression separate. Both pending; no other blockers or deviations.
+
+## Stage 3 — RPC disconnected authorization
+<!-- implementationsubagent-confidence:ffa09717-d8bd-469a-a712-0e4849f11c94:initial:91% -->
+2026-12-13 11:16 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Pending map and common shutdown path plus existing managed cleanup fixture support isolated focused checks. Malformed optional status probe; no edits yet.
+<!-- implementationsubagent-confidence:ffa09717-d8bd-469a-a712-0e4849f11c94:milestone-1:90% -->
+2026-12-13 11:16 UTC — `packages/coding-agent/src/modes/rpc/rpc-mode.ts` unifies editor with dialogs, routes shutdown through cancellation responses before dispose and fences new UI output. Next exercise live and disconnected dialogs with managed drain.
+<!-- implementationsubagent-confidence:ffa09717-d8bd-469a-a712-0e4849f11c94:milestone-2:89% -->
+2026-12-13 11:17 UTC — `packages/coding-agent/test/rpc-prompt-response-semantics.test.ts` adds connected replies, pending and late UI decisions, simulated cleanup receipt and shutdown ordering. Ready for isolated checks.
+<!-- implementationsubagent-confidence:ffa09717-d8bd-469a-a712-0e4849f11c94:milestone-3:84% -->
+2026-12-13 11:18 UTC — Focused Vitest 34 passed, connected test references out-of-scope managed, both shutdown cases timed out. Bounded debugger investigation and recheck next.
+<!-- implementationsubagent-confidence:ffa09717-d8bd-469a-a712-0e4849f11c94:milestone-4:89% -->
+2026-12-13 11:19 UTC — Confirmed debugger finding: agent-session.ts:2303 startup setStatus precedes dialogs; exact assertion before trigger strands authorization during finally. Clear startup output and trigger before assertions; correct connected options.
+<!-- implementationsubagent-confidence:ffa09717-d8bd-469a-a712-0e4849f11c94:milestone-5:92% -->
+2026-12-13 11:20 UTC — Corrected startup and connected fixture. Original isolated RPC suite now 37/37 including both drain paths, no late grants and one accounting receipt. Root check next.
+<!-- implementationsubagent-confidence:ffa09717-d8bd-469a-a712-0e4849f11c94:milestone-6:93% -->
+2026-12-13 11:20 UTC — Root npm run check passed (formatted one file). Repeat focused suite post-format.
+<!-- implementationsubagent-confidence:ffa09717-d8bd-469a-a712-0e4849f11c94:final:94% -->
+2026-12-13 11:20 UTC — Completed disconnected authorization repair. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/rpc-prompt-response-semantics.test.ts` again 37/37. In-process EOF/SIGTERM, controlled detached execution and simulated receipt verified denial, no new UI, cleanup before credential settlement and single exit; connected replies and prompt tests passed. RPC source, test and ledger only. No deviations, remaining work or blockers for this piece.
+
+## Stage 3 — RPC cancelled implementation recovery
+<!-- implementationsubagent-confidence:763521c0-aa6f-4d48-9c1c-da8a01fd279b:initial:93% -->
+2026-12-13 11:22 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. RPC detail marker is the isolated mismatch; controlled manager and client fixture support cancellation, delivery and sticky admission checks plus isolated root validation. No blockers.
+<!-- implementationsubagent-confidence:763521c0-aa6f-4d48-9c1c-da8a01fd279b:milestone-1:92% -->
+2026-12-13 11:23 UTC — `packages/coding-agent/{src/modes/rpc/rpc-mode.ts,test/rpc-prompt-response-semantics.test.ts,docs/rpc-commands.md}` updated. Real RPC cancellation with injected worker and trusted delivery seam tests both loss states, flags and recovery runs. Ready for isolated checks.
+<!-- implementationsubagent-confidence:763521c0-aa6f-4d48-9c1c-da8a01fd279b:milestone-2:89% -->
+2026-12-13 11:23 UTC — Root check formatted test then TS2322: reportLost accepts true or undefined. RPC suite 38 passed, one new same-run probe reused original admission ID and hit duplicate guard. Correct optional flag and use distinct call IDs before rechecking.
+<!-- implementationsubagent-confidence:763521c0-aa6f-4d48-9c1c-da8a01fd279b:milestone-3:94% -->
+2026-12-13 11:24 UTC — Corrected both fixture issues. Root npm run check passed without fixes and isolated RPC suite 39/39, including same-run denial with distinct calls and fresh recovery reservation.
+<!-- implementationsubagent-confidence:763521c0-aa6f-4d48-9c1c-da8a01fd279b:final:94% -->
+2026-12-13 11:24 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/rpc-prompt-response-semantics.test.ts` passed 39/39. In-process RPC verifies terminal inspection, explicit flags, ordinary cancellation denial and sticky failure. Model delivery simulated at manager acknowledgment seam, not live provider. Three files above and ledger only; no deviations, blockers or remaining work for this piece.

@@ -14,6 +14,7 @@ import { AgentSession } from "../src/core/agent-session.ts";
 import { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.ts";
+import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { RpcClient } from "../src/modes/rpc/rpc-client.ts";
@@ -111,41 +112,33 @@ async function createRuntimeHost(options: {
 	}
 
 	let requests = 0;
-	const agent = new Agent({
-		getApiKey: () => "test-key",
-		initialState: {
-			model,
-			systemPrompt: "Test",
-			tools: [],
-		},
-		streamFn: (_model, _context, _options) => {
-			const stream = createAssistantMessageEventStream();
-			queueMicrotask(() => {
-				stream.push({ type: "start", partial: createAssistantMessage("") });
-				setTimeout(async () => {
-					await options.parentGate;
-					const message = createAssistantMessage("done");
-					requests++;
-					if (options.launch && requests === 1) {
-						message.content = [
-							{
-								type: "toolCall",
-								name: "task_start",
-								id: "launch",
-								arguments: { role: "sidetask", request: { task: "compare" }, required: true },
-							},
-						];
-						message.stopReason = "toolUse";
-					} else if (options.poll && requests <= 2) {
-						message.content = [{ type: "toolCall", name: "task_status", id: `poll-${requests}`, arguments: {} }];
-						message.stopReason = "toolUse";
-					}
-					stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
-				}, options.responseDelayMs);
-			});
-			return stream;
-		},
-	});
+	const streamFn = () => {
+		const stream = createAssistantMessageEventStream();
+		queueMicrotask(() => {
+			stream.push({ type: "start", partial: createAssistantMessage("") });
+			setTimeout(async () => {
+				await options.parentGate;
+				const message = createAssistantMessage("done");
+				requests++;
+				if (options.launch && requests === 1) {
+					message.content = [
+						{
+							type: "toolCall",
+							name: "task_start",
+							id: "launch",
+							arguments: { role: "sidetask", request: { task: "compare" }, required: true },
+						},
+					];
+					message.stopReason = "toolUse";
+				} else if (options.poll && requests <= 2) {
+					message.content = [{ type: "toolCall", name: "task_status", id: `poll-${requests}`, arguments: {} }];
+					message.stopReason = "toolUse";
+				}
+				stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+			}, options.responseDelayMs);
+		});
+		return stream;
+	};
 
 	const sessionManager = SessionManager.inMemory();
 	const settingsManager = options.sidetask
@@ -160,21 +153,37 @@ async function createRuntimeHost(options: {
 		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
 	}
 
-	const session = new AgentSession({
-		subagentHost: options.host ?? "rpc",
+	const tools = options.background
+		? ["sidetask", "task_start", "task_result", "task_status", "task_wait", "task_cancel"]
+		: options.sidetask
+			? ["sidetask"]
+			: undefined;
+	const config = {
+		subagentHost: options.host ?? ("rpc" as const),
 		subagentAgentDir: tempDir,
-		initialActiveToolNames: options.background
-			? ["sidetask", "task_start", "task_result", "task_status", "task_wait", "task_cancel"]
-			: options.sidetask
-				? ["sidetask"]
-				: undefined,
-		agent,
 		sessionManager,
 		settingsManager,
 		cwd: tempDir,
 		modelRuntime: getModelRuntime(modelRegistry),
 		resourceLoader: createTestResourceLoader({ extensionsResult: options.extensionsResult }),
-	});
+	};
+	// Required launches need the SDK's audited projection, conversion and send boundary.
+	if (options.launch)
+		vi.spyOn(config.modelRuntime, "streamSimple").mockImplementation((_model, context, request, beforeSend) => {
+			beforeSend?.(context.messages, request ?? {});
+			return streamFn();
+		});
+	const session = options.launch
+		? (await createAgentSession({ ...config, model, tools, agentDir: tempDir })).session
+		: new AgentSession({
+				...config,
+				initialActiveToolNames: tools,
+				agent: new Agent({
+					getApiKey: () => "test-key",
+					initialState: { model, systemPrompt: "Test", tools: [] },
+					streamFn,
+				}),
+			});
 
 	const runtimeHost = {
 		session,
@@ -323,6 +332,112 @@ describe("RPC prompt response semantics", () => {
 			await cleanup();
 		}
 	});
+
+	it.each(["preflight_failed", "target_exception"])("exposes only %s for detached throws over RPC", async (reason) => {
+		const { client, runtimeHost, cleanup } = await startRpcMode(managed);
+		const manager = runtimeHost.session.subagentTaskManager!;
+		try {
+			const execute = vi.fn(async () => {
+				throw new Error("PRIVATE_RPC");
+			});
+			const ticket = manager.reserve(
+				{
+					owner: manager.owner,
+					role: "readsubagent",
+					runId: "run",
+					turnId: "turn",
+					callId: "call",
+					title: "probe",
+					model: "fixture",
+					thinking: "off",
+					cwd: ".",
+					recheck() {
+						if (reason === "preflight_failed") throw new Error("PRIVATE_RPC");
+					},
+					execute,
+				},
+				true,
+			);
+			ticket.commit();
+			await manager.drain();
+			expect(await client.listSubagentTasks()).toMatchObject([{ state: "failed", reason }]);
+			expect((await client.inspectSubagentTask(ticket.id)).report).toEqual({ state: "failed", reason, value: null });
+			expect(rpcIo.outputLines.join("")).not.toContain("PRIVATE_RPC");
+			expect(execute).toHaveBeenCalledTimes(reason === "target_exception" ? 1 : 0);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it.each([true, false])(
+		"gates cancelled implementation recovery on inspected loss (reportLost: %s)",
+		async (lost) => {
+			const { client, runtimeHost, cleanup, lineHandler } = await startRpcMode(managed);
+			const manager = runtimeHost.session.subagentTaskManager!;
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let call = 0;
+			const reserve = (runId: string) =>
+				manager.reserve({
+					owner: manager.owner,
+					role: "implementationsubagent",
+					runId,
+					turnId: runId,
+					callId: `attempt-${++call}`,
+					title: "piece",
+					model: "fixture",
+					thinking: "off",
+					cwd: ".",
+					recheck: () => {},
+					execute: async () => {
+						started.resolve();
+						await release.promise;
+						return { state: "failed", value: { handoffAccepted: false }, reportLost: lost || undefined };
+					},
+				});
+			try {
+				const ticket = reserve("original");
+				const taskId = ticket.id;
+				const confirm = () =>
+					client.confirmImplementationRecovery(taskId, { failureAcknowledged: true, artifactsInspected: true });
+				ticket.commit();
+				await started.promise;
+				await client.inspectSubagentTask(taskId);
+				await client.cancelSubagentTask(taskId);
+				release.resolve();
+				await manager.wait([taskId]);
+				manager.acknowledge(taskId);
+				await expect(confirm()).rejects.toThrow(/Inspect/);
+				const detail = await client.inspectSubagentTask(taskId);
+				expect(detail.state).toBe("cancelled");
+				expect(Boolean(detail.reportLost)).toBe(lost);
+				if (!lost) {
+					await expect(confirm()).rejects.toThrow(/Inspect/);
+					expect(manager.status(taskId)?.artifactsInspected).toBeUndefined();
+					return;
+				}
+				for (const flag of ["failureAcknowledged", "artifactsInspected"]) {
+					lineHandler(JSON.stringify({ id: flag, type: "confirm_implementation_recovery", taskId, [flag]: true }));
+					await vi.waitFor(() =>
+						expect(parseOutputLines(rpcIo.outputLines)).toContainEqual(
+							expect.objectContaining({ id: flag, success: false }),
+						),
+					);
+				}
+				manager.setRecoveryRun("fresh");
+				expect(() => reserve("fresh")).toThrow(/fenced/);
+				await confirm();
+				expect(manager.status(taskId)).toMatchObject({ state: "cancelled", artifactsInspected: true });
+				manager.setRecoveryRun("original");
+				expect(() => reserve("original")).toThrow(/fenced/);
+				manager.setRecoveryRun("fresh");
+				reserve("fresh").rollback();
+			} finally {
+				release.resolve();
+				await cleanup();
+			}
+		},
+	);
 
 	it("returns controlled terminal evidence only in detail and requires explicit inspected recovery", async () => {
 		const { client, runtimeHost, cleanup, lineHandler } = await startRpcMode(managed);
@@ -1008,63 +1123,118 @@ describe("RPC shutdown triggers", () => {
 		}
 	});
 
-	it.each(["eof", "signal"] as const)("awaits managed detached cleanup before RPC exit on %s", async (trigger) => {
-		const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
-		vi.spyOn(process.stdin, "pause").mockImplementation(() => process.stdin);
-		const host = await startRpcMode({ withAuth: false, responseDelayMs: 0, sidetask: true });
-		const { session } = host.runtimeHost;
-		const { modelRuntime, settingsManager, resourceLoader } = session;
-		const cwd = session.sessionManager.getCwd();
-		const runtime = new AgentSessionRuntime(
-			session,
-			{ cwd, agentDir: cwd, modelRuntime, settingsManager, resourceLoader, diagnostics: [] },
-			async () => {
-				throw new Error("Unexpected replacement");
-			},
-		);
-		vi.mocked(host.runtimeHost.dispose).mockImplementation(() => runtime.dispose());
-		const manager = session.subagentTaskManager!;
-		const started = Promise.withResolvers<AbortSignal>();
-		const release = Promise.withResolvers<void>();
-		const settled = vi.spyOn(modelRuntime, "settleCredentialWrites");
+	it("accepts connected confirmation and editor replies by request ID", async () => {
+		const host = await startRpcMode({ withAuth: false, responseDelayMs: 0 });
 		try {
-			const ticket = manager.reserve(
-				{
-					owner: manager.owner,
-					role: "readsubagent",
-					runId: "run",
-					callId: "call",
-					turnId: "turn",
-					title: "held",
-					model: "fixture",
-					thinking: "off",
-					cwd,
-					recheck: () => {},
-					execute: async ({ signal }) => {
-						started.resolve(signal);
-						await release.promise;
-						return { state: "completed", value: null };
-					},
-				},
-				false,
-			);
-			ticket.commit();
-			const signal = await started.promise;
-			host[trigger]();
-			expect(signal.aborted).toBe(true);
-			expect(manager.status(ticket.id)?.state).toBe("draining");
-			expect(exit).not.toHaveBeenCalled();
-			expect(settled).not.toHaveBeenCalled();
-			release.resolve();
-			await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(trigger === "signal" ? 143 : 0));
-			expect(settled).toHaveBeenCalledBefore(exit);
-			expect(manager.list()).toEqual([]);
+			const ui = host.runtimeHost.session.extensionRunner.getUIContext();
+			const answers = Promise.all([ui.confirm("Allow", "Proceed?"), ui.editor("Reason")]);
+			for (const { id, method } of parseOutputLines(rpcIo.outputLines).reverse()) {
+				if (method === "confirm" || method === "editor") {
+					const reply = method === "confirm" ? { confirmed: true } : { value: "approved" };
+					host.lineHandler(JSON.stringify({ type: "extension_ui_response", id, ...reply }));
+				}
+			}
+			expect(await answers).toEqual([true, "approved"]);
 		} finally {
-			release.resolve();
-			await runtime.dispose();
 			await host.cleanup();
 		}
 	});
+
+	it.each(["eof", "signal"] as const)(
+		"denies pending authorization and drains detached cleanup on RPC %s",
+		async (trigger) => {
+			const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+			vi.spyOn(process.stdin, "pause").mockImplementation(() => process.stdin);
+			const host = await startRpcMode({ withAuth: false, responseDelayMs: 0, sidetask: true });
+			const { session } = host.runtimeHost;
+			const { modelRuntime, settingsManager, resourceLoader } = session;
+			const cwd = session.sessionManager.getCwd();
+			const runtime = new AgentSessionRuntime(
+				session,
+				{ cwd, agentDir: cwd, modelRuntime, settingsManager, resourceLoader, diagnostics: [] },
+				async () => {
+					throw new Error("Unexpected replacement");
+				},
+			);
+			vi.mocked(host.runtimeHost.dispose).mockImplementation(() => runtime.dispose());
+			const manager = session.subagentTaskManager!;
+			const started = Promise.withResolvers<AbortSignal>();
+			const release = Promise.withResolvers<void>();
+			const settled = vi.spyOn(modelRuntime, "settleCredentialWrites");
+			rpcIo.outputLines = [];
+			const usage = vi.spyOn(session.sessionManager, "appendUsage");
+			const ui = session.extensionRunner.getUIContext();
+			const authorize = () =>
+				Promise.all([
+					ui.confirm("Allow", "Proceed?"),
+					ui.editor("Reason"),
+					ui.input("Input"),
+					ui.select("Select", ["yes"]),
+				]);
+			const decisions = vi.fn();
+			const requests = () =>
+				parseOutputLines(rpcIo.outputLines).filter((line) => line.type === "extension_ui_request");
+			try {
+				const ticket = manager.reserve(
+					{
+						owner: manager.owner,
+						role: "readsubagent",
+						runId: "run",
+						callId: "call",
+						turnId: "turn",
+						title: "held",
+						model: "fixture",
+						thinking: "off",
+						cwd,
+						recheck: () => {},
+						execute: async ({ signal }) => {
+							const pending = authorize();
+							started.resolve(signal);
+							const answers = await pending;
+							decisions(answers, await authorize());
+							ui.notify("closing");
+							await release.promise;
+							session.sessionManager.appendUsage(
+								"cleanup",
+								"fixture",
+								"fixture",
+								createAssistantMessage("").usage,
+							);
+							return { state: "completed", value: null };
+						},
+					},
+					false,
+				);
+				ticket.commit();
+				const signal = await started.promise;
+				const pending = requests();
+				host[trigger]();
+				expect(pending.map((request) => request.method)).toEqual(["confirm", "editor", "input", "select"]);
+				for (const { id } of pending) {
+					host.lineHandler(JSON.stringify({ type: "extension_ui_response", id, confirmed: true, value: "yes" }));
+				}
+				const denied = [false, undefined, undefined, undefined];
+				await vi.waitFor(() => expect(decisions).toHaveBeenCalledWith(denied, denied));
+				expect(requests()).toEqual(pending);
+				expect(signal.aborted).toBe(true);
+				expect(manager.status(ticket.id)?.state).toBe("draining");
+				expect(exit).not.toHaveBeenCalled();
+				expect(settled).not.toHaveBeenCalled();
+				release.resolve();
+				await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(trigger === "signal" ? 143 : 0));
+				expect(usage).toHaveBeenCalledTimes(1);
+				expect(usage).toHaveBeenCalledBefore(settled);
+				expect(settled).toHaveBeenCalledTimes(1);
+				expect(settled).toHaveBeenCalledBefore(exit);
+				expect(exit).toHaveBeenCalledTimes(1);
+				expect(manager.list()).toEqual([]);
+			} finally {
+				release.resolve();
+				await runtime.dispose();
+				await host.cleanup();
+			}
+		},
+	);
 
 	async function startWithSlowDispose() {
 		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);

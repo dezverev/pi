@@ -173,7 +173,7 @@ The receipt precedes dispatch of the optional worker. Continue using the parent;
 - `inspectSubagentTask(taskId)` returns detail in `data`, including child durations and available usage, without local call history. Only terminal detached tasks include `data.report` (state, value and optional reason or evidence paths). A failed result is data, not a command error. Reading it does not bill, acknowledge model delivery or accept a handoff.
 - `cancelSubagentTask(taskId)` returns the current summary in `data`. Cancellation is cooperative, repeatable, may return `draining`, and does not abort the parent or siblings or undo edits. List, inspect and cancel also work during a parent run.
 
-For an irrecoverable failed implementation (`reportLost: true`), first inspect its terminal detail, review partial edits, ledger and validation artifacts, then obtain explicit user confirmation while the parent is idle:
+Recovery applies only to a failed or cancelled implementation with `reportLost: true`. A normal cancellation does not qualify. Neither listing the task nor delivering the failure to the model substitutes for `inspect_subagent_task`. First inspect its terminal detail, review partial edits, ledger and validation artifacts, then obtain explicit user confirmation while the parent is idle:
 
 ```json
 {"id":"r","type":"confirm_implementation_recovery","taskId":"<task-id>","failureAcknowledged":true,"artifactsInspected":true}

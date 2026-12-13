@@ -315,6 +315,7 @@ export class RequestProvenance {
 	private targets: OuterResultPosition[] = [];
 	private active?: ProjectionTrace;
 	private issued?: WeakRef<AssistantMessage>;
+	private auditable?: () => boolean;
 	private snapshot?: RequestSnapshot;
 	private current = new WeakSet<RequestSnapshot>();
 	private prefix?: { length: number; digest: string };
@@ -340,12 +341,14 @@ export class RequestProvenance {
 	private clearCutoff() {
 		this.active = undefined;
 		this.issued = undefined;
+		this.auditable = undefined;
 		this.snapshot = undefined;
 	}
 	begin(projection: SessionProjection, native?: NativeResultOrigins, delivery?: DeliveryWatch) {
 		this.clearCutoff();
 		if (delivery) this.watchOuterResults(delivery.targets);
-		if (this.history || this.targets.length)
+		// The first required launch needs an audited issuer before there are results to watch.
+		if (this.history || this.background)
 			this.active = new ProjectionTrace(projection, this.history, this.targets, native, delivery);
 		this.targets = [];
 	}
@@ -356,7 +359,7 @@ export class RequestProvenance {
 	converted(input: AgentMessage[], output: Message[]) {
 		this.active?.converted(input, output);
 	}
-	prepareSend() {
+	prepareSend(auditable: () => boolean) {
 		const trace = this.active;
 		if (!trace) return;
 		return {
@@ -388,9 +391,13 @@ export class RequestProvenance {
 				trace.delivery?.observe(this.snapshot.proofs, successful);
 				if (!successful) return this.clearCutoff();
 				this.issued = new WeakRef(message);
+				this.auditable = auditable;
 				this.current.add(this.snapshot);
 			},
 		};
+	}
+	canDeliver(message: AssistantMessage) {
+		return this.issued?.deref() === message && this.auditable?.() === true;
 	}
 	forIssue(message: AssistantMessage) {
 		return this.issued?.deref() === message ? this.snapshot : undefined;

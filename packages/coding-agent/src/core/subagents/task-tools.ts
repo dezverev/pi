@@ -47,6 +47,7 @@ export interface TaskToolHost {
 	hooks: DetachedHooks;
 	/** Undefined outside an authorized long-lived parent run. */
 	currentRun(): string | undefined;
+	canDeliver(assistant: Assistant): boolean;
 	/** Resolve by native registration identity AND current callable selection, never by name alone. */
 	callableNative(name: string, candidate?: ReadonlySet<string>): boolean;
 }
@@ -165,6 +166,7 @@ export class TaskTools {
 	/** Latest task batch only. Delivery candidates do not acknowledge reports. */
 	lastBatch?: TaskBatchSummary;
 	private pending: Delivery[] = [];
+	private pendingRequest?: object;
 	private readonly visible = new Map<string, Delivery>();
 	private progress = 0;
 	private seenProgress = 0;
@@ -409,17 +411,21 @@ export class TaskTools {
 		for (const [id, evidence] of this.visible) if (!survives(evidence)) this.visible.delete(id);
 	}
 
-	/** Consume candidates once. Later history or a failed response cannot issue a new proof. */
-	watch(projection: SessionProjection): DeliveryWatch | undefined {
+	/** Re-project through routing/compaction, but never replay candidates on a different request. */
+	watch(projection: SessionProjection, request: object): DeliveryWatch | undefined {
+		if (this.pendingRequest && this.pendingRequest !== request) this.pending = [];
 		this.project(projection);
 		if (!this.trackingEvidence) return;
-		const candidates = this.pending;
-		this.pending = [];
+		this.pendingRequest = request;
 		const previous = [...this.visible.values()];
 		const { manager } = this.host;
 		return {
-			targets: [...previous, ...candidates],
+			targets: [...previous, ...this.pending],
 			observe: (proofs, successful) => {
+				if (this.pendingRequest !== request) return;
+				const candidates = this.pending;
+				this.pending = [];
+				this.pendingRequest = undefined;
 				const byEntry = new Map(proofs.map((p) => [p.entryId, p]));
 				const proven = (d: Delivery) => {
 					const p = byEntry.get(d.entryId);
@@ -581,6 +587,10 @@ export class TaskTools {
 		return dispatch.reserveManualSidetask(task, id, hooks, signal);
 	}
 
+	private requireDelivery(outer: BatchCall) {
+		if (!this.host.canDeliver(outer.assistant)) throw new Error("Required tasks need an auditable delivery path");
+	}
+
 	private authorize(outer: BatchCall, name: Name, role?: string) {
 		if (this.host.currentRun() !== outer.runId || !this.host.callableNative(name) || (role && !this.canLaunch(role)))
 			throw new Error("Task permission denied");
@@ -611,6 +621,7 @@ export class TaskTools {
 		if (name === "task_start") {
 			const { role, request, required = true } = original as Static<typeof schemas.task_start>;
 			this.authorize(outer, name, role);
+			if (required) this.requireDelivery(outer);
 			if (!required && role === "implementationsubagent") throw new Error("Implementation must be required");
 			if (this.launches >= 32) throw new Error("Task launch limit reached");
 			const ticket = dispatch.reserve(role, request, outer.assistant, callId, hooks, required, signal);
@@ -737,6 +748,7 @@ export class TaskTools {
 		};
 		this.lastBatch = summary;
 		this.pending = [];
+		this.pendingRequest = undefined;
 		const entries = new Map(projection?.entries.map((entry) => [entry.sourceEntry.id, entry.messages]));
 		const assistant = assistantEntryId ? entries.get(assistantEntryId)?.[0] : undefined;
 		for (const [outerId, key] of batch) {
@@ -816,6 +828,7 @@ export class TaskTools {
 			const current = this.host.manager.status(id);
 			if (!current) throw new Error("Task unavailable");
 			this.authorize(outer, op.name, op.ticket ? current.role : undefined);
+			if (op.ticket && current.required) this.requireDelivery(outer);
 			op.ticket?.commit();
 			if (op.ticket && current.required && outer.runId === this.run) this.required.set(id, { reminded: false });
 			op.ticket = undefined;

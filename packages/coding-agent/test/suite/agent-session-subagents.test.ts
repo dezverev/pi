@@ -3009,6 +3009,98 @@ describe("built-in subagents", () => {
 		},
 	);
 
+	test.each(["prepare", "converter", "payload", "commit", "optional"] as const)(
+		"checks the issuing request before required worker effects: %s",
+		async (kind) => {
+			let targets = 0;
+			const run = await taskSession([
+				(pi) => {
+					if (kind === "payload" || kind === "optional")
+						pi.on("before_provider_request", async () => ({ payload: {} }));
+					pi.on("tool_call", async (event) => {
+						// Restoring the SDK path before admission cannot retroactively audit this request.
+						if (event.toolName === "task_start") {
+							agent.prepareRequest = prepareRequest;
+							agent.convertToLlm = convertToLlm;
+						}
+						if (event.toolName === "readsubagent") {
+							targets++;
+							return { block: true };
+						}
+					});
+					pi.on("tool_result", async (event) => {
+						if (kind === "commit" && event.toolName === "task_start") wrapConverter();
+					});
+				},
+			]);
+			const { session } = run;
+			const { agent } = session;
+			const { prepareRequest, convertToLlm } = agent;
+			function wrapConverter() {
+				agent.convertToLlm = (messages) => convertToLlm(messages);
+			}
+			if (kind === "converter") wrapConverter();
+			if (kind === "prepare") agent.prepareRequest = (request, signal) => prepareRequest!(request, signal);
+			const manager = session.subagentTaskManager!;
+			const reserve = vi.spyOn(manager, "reserve");
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_start", kind === "optional" ? optionalLaunch : launch)], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("done"),
+			]);
+			await session.prompt("delegate");
+			await manager.drain();
+			expect(reserve).toHaveBeenCalledTimes(kind === "optional" || kind === "commit" ? 1 : 0);
+			expect(manager.list()).toHaveLength(kind === "optional" ? 1 : 0);
+			expect(targets).toBe(kind === "optional" ? 1 : 0);
+			if (kind !== "optional" && kind !== "commit")
+				expect(JSON.stringify(session.messages)).toContain("auditable delivery path");
+		},
+	);
+
+	test.each([false, true])("rechecks delivery across virtual threshold preparation (edited: %s)", async (edited) => {
+		const { session, setResponses } = await taskSession();
+		const ticket = inboxTicket(session, "ready");
+		ticket.commit();
+		await session.subagentTaskManager!.drain();
+		const tools = taskTools(session);
+		const physical = session.agent.state.model;
+		session.agent.state.model = { ...physical, api: "pi-virtual" };
+		const route = vi
+			.spyOn(session.modelRuntime, "resolveModel")
+			.mockResolvedValue({ model: physical, thinkingLevel: "off" });
+		const boundary = session as unknown as {
+			_exceedsCompactionThreshold(): boolean;
+			_runAutoCompaction(): Promise<boolean>;
+		};
+		vi.spyOn(boundary, "_exceedsCompactionThreshold").mockImplementation(() => !!tools.lastBatch?.deliveries.length);
+		const compact = vi.spyOn(boundary, "_runAutoCompaction").mockImplementation(async () => {
+			const d = tools.lastBatch!.deliveries[0];
+			session.sessionManager.appendCompaction("summary", d.assistantEntryId, 100);
+			if (edited) session.sessionManager.appendContextEdit(d.entryId, null);
+			return false;
+		});
+		let sent = false;
+		setResponses([
+			fauxAssistantMessage([fauxToolCall("task_result", { id: ticket.id }, { id: "retrieve" })], {
+				stopReason: "toolUse",
+			}),
+			(ctx) => {
+				sent = ctx.messages.some(
+					(m) =>
+						m.role === "toolResult" && m.toolCallId === "retrieve" && contentText(m.content).includes(ticket.id),
+				);
+				return fauxAssistantMessage("answer");
+			},
+		]);
+		await session.prompt("retrieve");
+		expect(route).toHaveBeenCalledTimes(2);
+		expect(compact).toHaveBeenCalledOnce();
+		expect(sent).toBe(!edited);
+		expect(tools.acknowledgmentCount).toBe(edited ? 0 : 1);
+	});
+
 	test("acknowledges multiple surviving reports once only after actual responses", async () => {
 		let redact = false;
 		const run = await taskSession([
