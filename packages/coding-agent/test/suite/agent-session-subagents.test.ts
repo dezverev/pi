@@ -22,7 +22,7 @@ import type { ExtensionUIContext, InlineExtension } from "../../src/core/extensi
 import { KeybindingsManager } from "../../src/core/keybindings.ts";
 import { ModelRuntime } from "../../src/core/model-runtime.ts";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
-import { createAgentSession } from "../../src/core/sdk.ts";
+import { AgentSessionRuntime, createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../src/core/slash-commands.ts";
@@ -1452,7 +1452,12 @@ describe("built-in subagents", () => {
 	const taskNames = ["task_start", "task_status", "task_wait", "task_cancel", "task_result"];
 	const launch = { role: "readsubagent", request: { question: "original" } };
 	const optionalLaunch = { ...launch, required: false };
-	function taskSession(extensions: InlineExtension[] = [], tools = [...taskNames, "readsubagent"]) {
+	function taskSession(
+		extensions: InlineExtension[] = [],
+		tools = [...taskNames, "readsubagent"],
+		persist = false,
+		sessionManager?: SessionManager,
+	) {
 		const factory = vi
 			.spyOn(AgentSession.prototype as unknown as { _backgroundToolsEnabled(): boolean }, "_backgroundToolsEnabled")
 			.mockReturnValue(true);
@@ -1460,6 +1465,8 @@ describe("built-in subagents", () => {
 			subagentHost: "interactive",
 			tools,
 			extensions,
+			persist,
+			sessionManager,
 			settingsManager: SettingsManager.inMemory({
 				subagentExecutionMode: "managed",
 				subagentTasks: { backgroundExecution: true },
@@ -1877,7 +1884,7 @@ describe("built-in subagents", () => {
 		},
 	);
 
-	test("a terminating poll cancels and drains required work without waiting for optional siblings", async () => {
+	test.each([false, true])("a terminating poll drains required work (abort during drain: %s)", async (abort) => {
 		const release = Promise.withResolvers<void>();
 		const cancelled = Promise.withResolvers<void>();
 		const optional = Promise.withResolvers<void>();
@@ -1914,9 +1921,20 @@ describe("built-in subagents", () => {
 			await cancelled.promise;
 			expect(session.isIdle).toBe(false);
 			expect(session.subagentTaskManager!.list().find((t) => t.required)?.state).toBe("draining");
+			const cancelling = abort ? session.abort() : undefined;
+			if (abort) expect(session.subagentTaskManager!.list().find((t) => !t.required)?.state).toBe("draining");
 			release.resolve();
-			await running;
-			expect(session.subagentTaskManager!.list().find((t) => !t.required)?.state).toBe("running");
+			if (abort) {
+				await vi.waitFor(() =>
+					expect(session.subagentTaskManager!.list().find((t) => t.required)?.state).toBe("cancelled"),
+				);
+				expect(session.isIdle).toBe(false);
+				optional.resolve();
+			}
+			await Promise.all([running, cancelling]);
+			expect(session.subagentTaskManager!.list().find((t) => !t.required)?.state).toBe(
+				abort ? "cancelled" : "running",
+			);
 		} finally {
 			release.resolve();
 			optional.resolve();
@@ -1927,7 +1945,7 @@ describe("built-in subagents", () => {
 				.subagentTaskManager!.list()
 				.map((t) => t.state)
 				.sort(),
-		).toEqual(["cancelled", "failed"]);
+		).toEqual(["cancelled", abort ? "cancelled" : "failed"]);
 		expect(taskTools(session).notVerifiedReason).toBe("terminated");
 		expect(requests).toHaveBeenCalledTimes(2);
 	});
@@ -2164,6 +2182,244 @@ describe("built-in subagents", () => {
 			expect(sends[2]).not.toContain(stale.id);
 		} finally {
 			transport.unregister();
+		}
+	});
+
+	test("abort reaches a committed worker during startup without waiting for the parent transport", async () => {
+		const run = await taskSession();
+		const { session } = run;
+		const manager = session.subagentTaskManager!;
+		const started = Promise.withResolvers<void>();
+		const parentSending = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const workerSend = vi.fn();
+		const bind = AgentSession.prototype.bindExtensions;
+		const startup = vi.spyOn(AgentSession.prototype, "bindExtensions").mockImplementation(async function (
+			this: AgentSession,
+			options,
+		) {
+			if (this.subagentHost === "worker") {
+				vi.spyOn(this.modelRuntime, "streamSimple").mockImplementation(workerSend);
+				started.resolve();
+				await release.promise;
+			}
+			await bind.call(this, options);
+		});
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("task_start", optionalLaunch)], { stopReason: "toolUse" }),
+			async () => {
+				parentSending.resolve();
+				await release.promise;
+				return fauxAssistantMessage("late");
+			},
+		]);
+		const prompt = session.prompt("launch");
+		try {
+			await Promise.all([started.promise, parentSending.promise]);
+			const abort = session.abort();
+			expect(manager.list()[0].state).toBe("draining");
+			expect(session.isIdle).toBe(false);
+			release.resolve();
+			await Promise.all([abort, prompt]);
+			expect(workerSend).not.toHaveBeenCalled();
+			expect(manager.list()[0]).toMatchObject({ state: "cancelled", activeChildren: 0 });
+		} finally {
+			release.resolve();
+			startup.mockRestore();
+		}
+	});
+
+	function taskRuntime(session: AgentSession) {
+		const services = ({ modelRuntime, settingsManager, resourceLoader }: AgentSession) => ({
+			cwd: root,
+			agentDir,
+			modelRuntime,
+			settingsManager,
+			resourceLoader,
+			diagnostics: [],
+		});
+		return new AgentSessionRuntime(session, services(session), async ({ sessionManager }) => {
+			const { session: next } = await taskSession([], undefined, false, sessionManager);
+			return {
+				session: next,
+				services: services(next),
+				diagnostics: [],
+				extensionsResult: next.resourceLoader.getExtensions(),
+			};
+		});
+	}
+
+	test.each(["reload", "branch", "resume", "fork"])(
+		"fences committed optional work before %s and retires its report",
+		async (action) => {
+			const release = Promise.withResolvers<void>();
+			const before = vi.fn();
+			const run = await taskSession(
+				[
+					(pi) => {
+						pi.on("tool_call", async (event) => {
+							if (event.toolName === "readsubagent") await release.promise;
+						});
+						pi.on("session_before_fork", before);
+						pi.on("session_before_switch", before);
+						pi.on("session_before_tree", before);
+						pi.on("session_shutdown", before);
+					},
+				],
+				undefined,
+				true,
+			);
+			const { session } = run;
+			const runtime = taskRuntime(session);
+			const notify = vi.fn();
+			await session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+			const manager = session.subagentTaskManager!;
+			const warnings: string[][] = [];
+			session.subscribe((e) => {
+				if (e.type === "task_reports_discarding") warnings.push(e.ids.filter((id) => !!manager.status(id)));
+			});
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_start", optionalLaunch)], { stopReason: "toolUse" }),
+				fauxAssistantMessage("idle"),
+				fauxAssistantMessage("report"),
+			]);
+			await session.prompt("launch");
+			await session.waitForIdle();
+			const file = session.sessionFile!;
+			const leaf = session.sessionManager.getLeafId()!;
+			const target = session.sessionManager
+				.getBranch()
+				.find((e) => e.type === "message" && e.message.role === "user")!.id;
+			const [task] = manager.list();
+			try {
+				expect(session.isIdle).toBe(true);
+				expect(task.state).toBe("running");
+				await expect(runtime.newSession()).rejects.toThrow(/busy/);
+				await expect(runtime.importFromJsonl(file)).rejects.toThrow(/busy/);
+				await expect(runtime.switchSession(file)).rejects.toThrow(/busy/);
+				await expect(runtime.fork(leaf, { position: "at" })).rejects.toThrow(/busy/);
+				await expect(session.navigateTree(target)).rejects.toThrow(/busy/);
+				await expect(session.reload({ beforeTeardown: before })).rejects.toThrow(/busy/);
+				expect(before).not.toHaveBeenCalled();
+				expect(warnings).toEqual([]);
+				expect(session.sessionManager.getLeafId()).toBe(leaf);
+			} finally {
+				release.resolve();
+				await manager.drain();
+			}
+			expect(manager.status(task.id)?.state).toBe("completed");
+			const receipts = () =>
+				SessionManager.open(file)
+					.getEntries()
+					.filter((e) => e.type === "usage");
+			expect(receipts()).toHaveLength(1);
+			if (action === "reload") await session.reload();
+			else if (action === "branch") await session.navigateTree(target);
+			else if (action === "resume") await runtime.switchSession(file);
+			else await runtime.fork(leaf, { position: "at" });
+			expect(warnings).toEqual([[task.id]]);
+			expect(notify).toHaveBeenCalledWith(expect.stringContaining("uncollected"), "warning");
+			expect(manager.list()).toEqual([]);
+			expect(runtime.session.subagentTaskManager!.list()).toEqual([]);
+			expect(runtime.session.subagentTaskManager).not.toBe(manager);
+			if (action !== "reload") {
+				run.setResponses([
+					fauxAssistantMessage([fauxToolCall("task_result", { id: task.id })], { stopReason: "toolUse" }),
+					fauxAssistantMessage("unavailable"),
+				]);
+				await runtime.session.prompt("read the historical receipt");
+				const result = getToolResult({ ...run, session: runtime.session }, "task_result");
+				expect(result.isError).toBe(true);
+				expect(contentText(result.content)).toContain("ended runtime");
+				expect(runtime.session.subagentTaskManager!.list()).toEqual([]);
+			}
+			expect(notices(runtime.session)).toEqual([]);
+			expect(receipts()).toHaveLength(1);
+		},
+	);
+
+	test.each(["abort", "quit", "dispose"])("drains a real scout and shutdown receipt on %s", async (action) => {
+		const directory = profile("readsubagent", "scout");
+		mkdirSync(join(directory, "extensions"));
+		writeFileSync(
+			join(directory, "extensions", "usage.ts"),
+			`export default pi => pi.on("session_shutdown", () => pi.appendUsage({
+			kind: "external", provider: "shutdown", model: "metered", usage: {
+				input: 10, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 30,
+				cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, total: 3 },
+			},
+		}));`,
+		);
+		const startWorker = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const shutdown = vi.fn();
+		const run = await taskSession(
+			[
+				(pi) => {
+					pi.on("tool_call", async (event) => {
+						if (event.toolName === "readsubagent") await startWorker.promise;
+					});
+					pi.on("session_shutdown", shutdown);
+				},
+			],
+			undefined,
+			action === "quit",
+		);
+		const { session } = run;
+		const runtime = taskRuntime(session);
+		const manager = session.subagentTaskManager!;
+		const invalidate = vi.fn();
+		runtime.setBeforeSessionInvalidate(invalidate);
+		const usage = vi.spyOn(session.sessionManager, "appendUsage");
+		const required = action === "abort";
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("task_start", required ? launch : optionalLaunch)], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("parent stop"),
+			fauxAssistantMessage([fauxToolCall("ls", {})], { stopReason: "toolUse" }),
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return fauxAssistantMessage("late");
+			},
+		]);
+		const prompt = session.prompt("launch");
+		if (required) await vi.waitFor(() => expect(session.isStreaming && manager.busy).toBe(true));
+		else await prompt;
+		startWorker.resolve();
+		await entered.promise;
+		if (action === "dispose") session.dispose();
+		const done = required
+			? session.abort()
+			: action === "quit"
+				? Promise.all([runtime.dispose(), runtime.dispose()])
+				: session.shutdown();
+		try {
+			expect(manager.list()[0].state).toBe("draining");
+			if (!required) expect(() => inboxTicket(session, "late")).toThrow();
+			expect(shutdown).not.toHaveBeenCalled();
+			expect(invalidate).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
+			await Promise.all([prompt, done]);
+		}
+		expect(usage).toHaveBeenCalledTimes(2);
+		const entries = session.sessionManager.getEntries().filter((e) => e.type === "usage");
+		expect(entries.map((e) => e.model).sort()).toEqual(["metered", "scout"]);
+		expect(manager.busy).toBe(false);
+		if (required) expect(manager.list()[0].state).toBe("cancelled");
+		else expect(manager.list()).toEqual([]);
+		if (action === "quit") {
+			expect(shutdown).toHaveBeenCalledOnce();
+			expect(usage).toHaveBeenCalledBefore(shutdown);
+			expect(invalidate).toHaveBeenCalledOnce();
+			expect(
+				SessionManager.open(session.sessionFile!)
+					.getEntries()
+					.filter((e) => e.type === "usage"),
+			).toHaveLength(2);
 		}
 	});
 
@@ -2442,6 +2698,74 @@ describe("built-in subagents", () => {
 		expect(tools.verificationEvidence(ids[1])).toBeDefined();
 	});
 
+	test("only idle user inspection permits a lost implementation to be corrected on fresh user input", async () => {
+		const { session, setResponses } = await taskSession();
+		const manager = session.subagentTaskManager!;
+		const dispatch = (session as unknown as { _foreground: ForegroundDispatch })._foreground;
+		let serial = 0;
+		const reserve = () =>
+			manager.reserve({
+				owner: manager.owner,
+				runId: dispatch.currentRunId,
+				turnId: "turn",
+				callId: `piece${serial++}`,
+				role: "implementationsubagent",
+				title: "test",
+				model: "test",
+				thinking: "off",
+				cwd: root,
+				recheck: () => {},
+				execute: async () => ({ state: "completed", value: "x".repeat(1024 * 1024) }),
+			});
+		const ticket = reserve();
+		ticket.commit();
+		await manager.drain();
+		const confirm = (failureAcknowledged = true, artifactsInspected = true) =>
+			session.confirmImplementationRecovery(ticket.id, { failureAcknowledged, artifactsInspected });
+		expect(() => confirm(false)).toThrow(/acknowledgment/);
+		expect(() => confirm(true, false)).toThrow(/inspection/);
+		let busyError: unknown;
+		setResponses([
+			() => {
+				try {
+					confirm();
+				} catch (error) {
+					busyError = error;
+				}
+				return fauxAssistantMessage("busy");
+			},
+		]);
+		await session.prompt("ordinary prompt");
+		expect(String(busyError)).toContain("idle");
+		expect(manager.status(ticket.id)?.artifactsInspected).toBeUndefined();
+		confirm();
+		confirm();
+		expect(reserve).toThrow(/fenced/);
+		const attempts: string[] = [];
+		for (const source of ["extension", "rpc", "interactive"] as const) {
+			setResponses([
+				() => {
+					try {
+						reserve().rollback();
+						attempts.push(source);
+					} catch (error) {
+						attempts.push(String(error));
+					}
+					return fauxAssistantMessage("done");
+				},
+			]);
+			await session.prompt("correct", { source });
+			expect(reserve).toThrow(/fenced/);
+		}
+		expect(attempts).toEqual([expect.stringContaining("fenced"), "rpc", "interactive"]);
+		expect(manager.status(ticket.id)).toMatchObject({
+			state: "failed",
+			acknowledged: false,
+			artifactsInspected: true,
+		});
+		expect(taskTools(session).acknowledgmentCount).toBe(0);
+	});
+
 	test("implementation fence survives retrieval, same-batch calls and length until a fresh acknowledged report", async () => {
 		const attempts: string[] = [];
 		const run = await taskSession([
@@ -2479,6 +2803,9 @@ describe("built-in subagents", () => {
 		ticket.commit();
 		await manager.drain();
 		expect(manager.status(ticket.id)?.state).toBe("completed");
+		expect(() =>
+			run.session.confirmImplementationRecovery(ticket.id, { failureAcknowledged: true, artifactsInspected: true }),
+		).toThrow(/Irrecoverable/);
 		for (const stopReason of ["length", "toolUse"] as const) {
 			run.setResponses([
 				fauxAssistantMessage([fauxToolCall("task_result", { id: ticket.id })], { stopReason: "toolUse" }),
@@ -2801,6 +3128,189 @@ describe("built-in subagents", () => {
 		30000,
 	);
 
+	test.each([false, true])(
+		"protects provisional and terminal required delivery (codemode only: %s)",
+		async (nested) => {
+			profile("readsubagent", "scout");
+			const reserved = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let register!: (name: string, hide?: string[]) => void;
+			const names = [...taskNames, "readsubagent", ...(nested ? ["codemode"] : [])];
+			const run = await taskSession(
+				[
+					...(nested ? [createCodemodeExtension({ mode: "only" })] : []),
+					(pi) => {
+						register = (name, hide) =>
+							pi.registerTool({
+								name,
+								label: name,
+								description: name,
+								parameters: Type.Object({}),
+								prepareLoadout: () => ({ hiddenDeclarations: hide }),
+								execute: async () => ({ content: [], details: {} }),
+							});
+						pi.on("tool_result", async (event) => {
+							if (event.toolName === "task_start") {
+								reserved.resolve();
+								await release.promise;
+							}
+						});
+					},
+				],
+				[...names, "hider", "safe"],
+			);
+			const { session } = run;
+			const manager = session.subagentTaskManager!;
+			const prepare = session.agent.prepareNextTurnWithContext!;
+			session.agent.prepareNextTurnWithContext = async (...args) => {
+				await manager.drain();
+				return prepare(...args);
+			};
+			const ask = (name: string, args: typeof launch | { id: string }) =>
+				fauxAssistantMessage(
+					[
+						nested
+							? fauxToolCall("codemode", {
+									code: `return (await tools.${name}(${JSON.stringify(args)})).deliveryToken`,
+								})
+							: fauxToolCall(name, args),
+					],
+					{ stopReason: "toolUse" },
+				);
+			const terminal = Promise.withResolvers<void>();
+			const retrieve = Promise.withResolvers<void>();
+			run.setResponses([
+				ask("task_start", launch),
+				fauxAssistantMessage("worker"),
+				async () => {
+					terminal.resolve();
+					await retrieve.promise;
+					return ask("task_result", { id: manager.list()[0].id });
+				},
+				fauxAssistantMessage("done"),
+			]);
+			const prompt = session.prompt("required");
+			await reserved.promise;
+			try {
+				expect(manager.list()[0].state).toBe("reserved");
+				const before = session.agent.state.tools;
+				const leaf = session.sessionManager.getLeafId();
+				const definition = session.getToolDefinition("task_result");
+				for (const control of taskNames.slice(1)) {
+					expect(() => session.setActiveToolsByName(names.filter((n) => n !== control))).toThrow(
+						/required task delivery/,
+					);
+				}
+				expect(() => register("task_result")).toThrow(/required task delivery/);
+				expect(() => register("hider", ["task_result", "codemode"])).toThrow(/required task delivery/);
+				expect(session.agent.state.tools).toBe(before);
+				expect(session.sessionManager.getLeafId()).toBe(leaf);
+				expect(session.getToolDefinition("task_result")).toBe(definition);
+				expect(session.getToolDefinition("hider")).toBeUndefined();
+				register("safe");
+				expect(session.getToolDefinition("safe")).toBeDefined();
+			} finally {
+				release.resolve();
+			}
+			await terminal.promise;
+			try {
+				expect(manager.list()[0].state).toBe("completed");
+				expect(() => session.setActiveToolsByName([])).toThrow(/required task delivery/);
+				session.setActiveToolsByName(names.filter((n) => n !== "readsubagent"));
+				expect(session.getCallableToolNames()).not.toContain("task_start");
+			} finally {
+				retrieve.resolve();
+			}
+			await prompt;
+			expect(manager.list()[0].acknowledged).toBe(true);
+			session.setActiveToolsByName([]);
+			expect(session.getActiveToolNames()).toEqual([]);
+		},
+	);
+
+	test("optional running worker remains inspectable and cancellable without model tools", async () => {
+		profile("readsubagent", "scout");
+		const startWorker = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const run = await taskSession([
+			(pi) => {
+				pi.on("tool_call", async (event) => {
+					if (event.toolName === "readsubagent") await startWorker.promise;
+				});
+			},
+		]);
+		const { session } = run;
+		const manager = session.subagentTaskManager!;
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("task_start", optionalLaunch)], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return fauxAssistantMessage("late");
+			},
+		]);
+		await session.prompt("optional");
+		startWorker.resolve();
+		await entered.promise;
+		try {
+			session.setActiveToolsByName(taskNames);
+			expect(session.getCallableToolNames()).not.toContain("task_start");
+			session.setActiveToolsByName([]);
+			const [task] = manager.list();
+			expect(task.state).toBe("running");
+			manager.cancel(task.id);
+			expect(manager.status(task.id)?.state).toBe("draining");
+		} finally {
+			release.resolve();
+			await manager.drain();
+		}
+		expect(manager.list()[0].state).toBe("cancelled");
+		expect(session.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(1);
+	});
+
+	test.each([false, true])(
+		"suppresses launcher until the candidate controls are reachable (codemode: %s)",
+		async (nested) => {
+			const names = [...taskNames, "readsubagent", ...(nested ? ["codemode"] : [])];
+			const run = await taskSession(
+				[
+					...(nested ? [createCodemodeExtension({ mode: "only" })] : []),
+					(pi) =>
+						pi.registerTool({
+							name: "hide",
+							label: "hide",
+							description: "hide",
+							parameters: Type.Object({}),
+							prepareLoadout: () => ({ hiddenDeclarations: ["task_result", "codemode"] }),
+							execute: async () => ({ content: [], details: {} }),
+						}),
+				],
+				[...names, "hide"],
+			);
+			const { session } = run;
+			const requests = parentRequests(session);
+			run.setResponses([
+				fauxAssistantMessage("hidden"),
+				fauxAssistantMessage("missing"),
+				fauxAssistantMessage("restored"),
+			]);
+			expect(session.getCallableToolNames()).not.toContain("task_start");
+			await session.prompt("hidden");
+			session.setActiveToolsByName(names.filter((n) => n !== "task_cancel"));
+			expect(session.getCallableToolNames()).not.toContain("task_start");
+			await session.prompt("missing");
+			session.setActiveToolsByName(names);
+			expect(session.getCallableToolNames()).toContain("task_start");
+			await session.prompt("restored");
+			const catalogs = requests.mock.calls.map(([, context]) => JSON.stringify(getCurrentTools(context.messages)));
+			expect(catalogs[0]).not.toContain("task_start");
+			expect(catalogs[1]).not.toContain("task_start");
+			expect(catalogs[2]).toContain("task_start");
+		},
+	);
+
 	test("codemode omits task_start guidance and schema without an eligible target", async () => {
 		const run = await taskSession([createCodemodeExtension({ mode: "only" })], [...taskNames, "codemode"]);
 		const result = await script(run, "return ALL_TOOLS.map(tool => tool.name)", "catalog");
@@ -2991,7 +3501,13 @@ describe("built-in subagents", () => {
 		expect(existsSync(join(root, IMPLEMENTATION_DOC_ROOT, "ledgers"))).toBe(false);
 		ticket.commit();
 		await manager.drain();
-		expect(manager.list()).toMatchObject([{ state: "failed", required: true, childCount: 1 }]);
+		expect(manager.list()).toMatchObject([{ state: "failed", required: true, childCount: 1, reportLost: true }]);
+		run.session.confirmImplementationRecovery(ticket.id, { failureAcknowledged: true, artifactsInspected: true });
+		expect(manager.status(ticket.id)).toMatchObject({
+			state: "failed",
+			acknowledged: false,
+			artifactsInspected: true,
+		});
 		expect(manager.result(ticket.id).value).toEqual({
 			content: [{ type: "text", text: "redacted" }],
 			gates: { status: "blocked", handoffAccepted: false },

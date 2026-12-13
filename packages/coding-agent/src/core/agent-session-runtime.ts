@@ -73,6 +73,7 @@ function extractUserMessageText(content: string | Array<{ type: string; text?: s
  * caller. The caller is responsible for user-facing error handling.
  */
 export class AgentSessionRuntime {
+	private managedQuit?: Promise<void>;
 	private rebindSession?: (session: AgentSession) => Promise<void>;
 	private beforeSessionInvalidate?: () => void;
 	private _session: AgentSession;
@@ -184,7 +185,7 @@ export class AgentSessionRuntime {
 		// Settle any active response first so the aborted turn (including tool
 		// results) is persisted to the outgoing session before it is replaced.
 		const { session, services } = this;
-		if (reason === "quit" && session.subagentTaskManager) await session.drainForShutdown();
+		if (session.subagentTaskManager) await session.drainForShutdown();
 		else await session.abort();
 		try {
 			await emitSessionShutdownEvent(session.extensionRunner, {
@@ -192,7 +193,7 @@ export class AgentSessionRuntime {
 				reason,
 				...(reason === "quit" ? {} : { targetSessionFile }),
 			});
-			if (session.subagentTaskManager) await services.modelRuntime.settleCredentialWrites();
+			if (session.subagentTaskManager) await session.settleShutdownCredentials();
 			this.beforeSessionInvalidate?.();
 		} finally {
 			await session.shutdown();
@@ -462,8 +463,13 @@ export class AgentSessionRuntime {
 	 * refresh may already have spent the old single-use refresh token, so exiting before the new one
 	 * is saved would lose the login (#11692).
 	 */
-	async dispose(): Promise<void> {
-		await this.teardownCurrent("quit");
+	dispose(): Promise<void> {
+		if (!this.session.subagentTaskManager) return this.teardownCurrent("quit");
+		if (this.managedQuit) return this.managedQuit;
+		const done = Promise.withResolvers<void>();
+		this.managedQuit = done.promise;
+		void this.teardownCurrent("quit").then(done.resolve, done.reject);
+		return done.promise;
 	}
 }
 

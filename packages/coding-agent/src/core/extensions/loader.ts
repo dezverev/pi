@@ -19,6 +19,7 @@ import { execCommand } from "../exec.ts";
 import { type McpServerConfig, McpServerRegistry, validateMcpServerConfig } from "../mcp-servers.ts";
 import { readPiManifest } from "../pi-manifest.ts";
 import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../source-info.ts";
+import { TaskLoadoutError } from "../subagents/native-loadout.ts";
 import { time } from "../timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
 import type {
@@ -304,11 +305,20 @@ function createExtensionAPI(
 					`Tool "${tool.name}" registered by extension "${extension.path}" must define an object parameter schema.`,
 				);
 			}
+			const previous = extension.tools.get(tool.name);
 			extension.tools.set(tool.name, {
 				definition: tool,
 				sourceInfo: extension.sourceInfo,
 			});
-			runtime.refreshTools();
+			try {
+				runtime.refreshTools();
+			} catch (error) {
+				if (error instanceof TaskLoadoutError) {
+					if (previous) extension.tools.set(tool.name, previous);
+					else extension.tools.delete(tool.name);
+				}
+				throw error;
+			}
 		},
 
 		registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void {

@@ -447,10 +447,9 @@ describe("AgentSessionRuntime characterization", () => {
 		cleanup.resolve();
 		await done;
 		expect(receipt).toHaveBeenCalledOnce();
-		if (method === "runtime") {
-			expect(receipt).toHaveBeenCalledBefore(settle);
-			expect(settle).toHaveBeenCalledBefore(invalidate);
-		}
+		expect(settle).toHaveBeenCalledOnce();
+		expect(receipt).toHaveBeenCalledBefore(settle);
+		if (method === "runtime") expect(settle).toHaveBeenCalledBefore(invalidate);
 		await expect(task.completion).rejects.toThrow(/cancelled/);
 		session.sessionManager.resetLeaf();
 	});

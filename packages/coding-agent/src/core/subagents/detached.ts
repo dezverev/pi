@@ -62,6 +62,7 @@ function canonicalResult(native: TaskResult<Result>, filtered: Result): TaskResu
 	};
 	return {
 		state: failed ? "failed" : state,
+		reportLost: intact ? undefined : true,
 		reason: reason ?? (!intact ? "verification_filtered" : filtered.isError ? "filter_error" : undefined),
 		value: { content, isError: Boolean(failed), gates, structuredContent: intact ? structured : undefined },
 		evidencePaths: intact && details?.documentPath ? [details.documentPath, details.ledgerPath] : undefined,
@@ -116,7 +117,7 @@ export function reserveTarget(
 					native = await execute(context, token, ctx);
 				} catch {
 					// No result filter has authorized worker exception text for retention.
-					return { state: "failed", reason: "target_exception", value: null };
+					return { state: "failed", reason: "target_exception", value: null, reportLost: true };
 				}
 				try {
 					const filtered = await filter(

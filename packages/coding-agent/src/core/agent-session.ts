@@ -159,7 +159,7 @@ import {
 	subagentArgumentHint,
 	subagentName,
 } from "./subagents/names.ts";
-import { NativeLoadout } from "./subagents/native-loadout.ts";
+import { NativeLoadout, TaskLoadoutError } from "./subagents/native-loadout.ts";
 import {
 	configureSubagentModel,
 	configureSubagentThinking,
@@ -250,6 +250,7 @@ type TaskStateEvent = Readonly<
 /** Session-specific events that extend the core AgentEvent */
 export type AgentSessionEvent =
 	| TaskStateEvent
+	| { type: "task_reports_discarding"; owner: string; ids: string[]; message: string }
 	| WithParentToolCallId<Exclude<AgentEvent, { type: "agent_end" }>>
 	| {
 			type: "agent_end";
@@ -498,6 +499,7 @@ export class AgentSession {
 
 	private _foreground?: ForegroundDispatch;
 	private _taskTools?: TaskTools;
+	private _taskLaunchAvailable = false;
 	private _settlementPark?: AbortController;
 	private _taskTargetCollisions?: Set<string>;
 	private _taskBatches?: WeakMap<object, Map<string, { nested: boolean; closed: boolean }>>;
@@ -516,6 +518,28 @@ export class AgentSession {
 		return this._taskManager;
 	}
 	private _reloadState: "ready" | "reloading" | "restart-required" = "ready";
+
+	/** Trusted user controls only. Never expose as a model tool or treat as delivery. */
+	confirmImplementationRecovery(
+		id: string,
+		confirmation: { failureAcknowledged: boolean; artifactsInspected: boolean },
+	): void {
+		if (confirmation?.failureAcknowledged !== true || confirmation.artifactsInspected !== true)
+			throw new Error("Explicit failure acknowledgment and artifact inspection required");
+		this._assertRuntimeReady();
+		if (
+			!this.isIdle ||
+			this._promptPreflightCount ||
+			this._queueInputsInFlight ||
+			this._goalController ||
+			this._isEmittingAgentSettled ||
+			this.pendingMessageCount ||
+			this.isBashRunning
+		)
+			throw new Error("Implementation recovery requires an idle parent");
+		if (!this._taskManager) throw new Error("Managed session required");
+		this._taskManager.confirmImplementationInspection(id);
+	}
 
 	get subagentHost(): SubagentHost {
 		return this._subagentHost;
@@ -611,7 +635,7 @@ export class AgentSession {
 	 */
 	private _pendingToolNames = new Set<string>();
 	private readonly _nativeLoadout = new NativeLoadout();
-	private readonly _nativeCollisions = new Set<string>();
+	private _nativeCollisions = new Set<string>();
 	private _usesDefaultTools: boolean;
 	private _defaultToolModifiers: string[];
 	private readonly _excludedToolNames?: readonly string[];
@@ -753,6 +777,23 @@ export class AgentSession {
 			this._emit(event, true);
 		});
 		return manager;
+	}
+
+	private _warnBeforeDiscard(): void {
+		const manager = this._taskManager;
+		if (!manager) return;
+		const ids = manager
+			.list()
+			.filter((task) => task.detached && task.endedAt !== undefined && !task.acknowledged)
+			.map((task) => task.id);
+		if (!ids.length) return;
+		const message = `Discarding ${ids.length} uncollected task report(s). Handles from this runtime will no longer work.`;
+		this._emit({ type: "task_reports_discarding", owner: manager.owner.namespace, ids, message }, true);
+		try {
+			this._extensionUIContext?.notify(message, "warning");
+		} catch {
+			// A disconnected UI must not prevent cleanup.
+		}
 	}
 
 	private _clearTaskInbox(): void {
@@ -2010,7 +2051,7 @@ export class AgentSession {
 				})
 			: undefined;
 		this._requestProvenance?.invalidate();
-		const tasks = this._taskManager?.shutdown();
+		const tasks = this._taskManager?.shutdown(() => this._warnBeforeDiscard());
 		const warming = this._cacheWarmer?.drain();
 		this._abortForDisposal();
 		void Promise.all([preflight, tasks, warming, this.waitForIdle(), this.agent.waitForIdle()]).then(
@@ -2018,6 +2059,15 @@ export class AgentSession {
 			done.reject,
 		);
 		return done.promise;
+	}
+
+	private _credentialDrain?: Promise<void>;
+
+	/** @internal Shared by direct SDK shutdown and runtime shutdown after extension hooks. */
+	settleShutdownCredentials(): Promise<void> {
+		if (!this._shutdownDrain) throw new Error("Session is not shutting down");
+		this._credentialDrain ??= this._modelRuntime.settleCredentialWrites();
+		return this._credentialDrain;
 	}
 
 	/** Keep usage sinks and movement lease until owned work finishes cleanup. */
@@ -2028,9 +2078,13 @@ export class AgentSession {
 		const drain = this._movementLease ? this.drainForShutdown() : Promise.resolve();
 		if (!this._movementLease && !this._disposed) this._abortForDisposal();
 		void drain
-			.then(() => {
-				this._disposeResources();
-				this._movementLease?.release();
+			.then(async () => {
+				try {
+					if (this._movementLease) await this.settleShutdownCredentials();
+				} finally {
+					this._disposeResources();
+					this._movementLease?.release();
+				}
 			})
 			.then(done.resolve, done.reject);
 		return done.promise;
@@ -2267,8 +2321,10 @@ export class AgentSession {
 	 * Tools callable through `ctx.executeTool()`: the active `direct` tools and every registered
 	 * `codemode` or `deferred` tool.
 	 */
-	private _getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
+	private _getCallableTools(candidate?: ReadonlySet<string>): AgentTool[] {
+		const active = candidate ?? new Set(this.getActiveToolNames());
 		const tools = [...this._toolRegistry.values()].filter((tool) => {
+			if (!candidate && this._taskTools && tool.name === "task_start" && !this._taskLaunchAvailable) return false;
 			const exposure = this._getToolExposure(tool.name);
 			return exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(tool.name));
 		});
@@ -2336,6 +2392,22 @@ export class AgentSession {
 				const description = descriptions.get(tool.name);
 				return description === undefined ? tool : { ...tool, description };
 			});
+		}
+		if (this._taskTools) {
+			// Evaluate the final projection, including declarations hidden by other hooks.
+			// Only the native codemode executor can export a hidden result to the parent.
+			const active = new Set(declared.map(({ name }) => name));
+			const executor = this.getToolDefinition("codemode")?.execute;
+			const indirect = active.has("codemode") && !hidden.has("codemode") && executor && isCodemodeExecutor(executor);
+			const reachable = (name: string) => active.has(name) && (!hidden.has(name) || indirect);
+			const controls = this._taskTools.definitions.every(({ name }) => name === "task_start" || reachable(name));
+			if (!controls && this._isAgentRunActive && this._taskTools.needsDeliveryControls) {
+				throw new TaskLoadoutError(
+					"Cannot remove controls needed for required task delivery. Wait or abort the run.",
+				);
+			}
+			if (!controls) hidden.add("task_start");
+			this._taskLaunchAvailable = controls && !!reachable("task_start");
 		}
 		this._hiddenDeclarations = hidden;
 		this.agent.state.tools = declared;
@@ -2590,7 +2662,12 @@ export class AgentSession {
 	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void, goal?: GoalRun): Promise<void> {
+	private async _startRun(
+		trigger: BeforeAgentStartTrigger,
+		onStarted?: () => void,
+		goal?: GoalRun,
+		userDirected = false,
+	): Promise<void> {
 		this._assertRuntimeReady();
 		this._assertNoManualSidetask();
 		this._foreground?.startRun(!!goal);
@@ -2623,6 +2700,7 @@ export class AgentSession {
 		this._pendingToolNames.clear();
 		const tasks = this._taskTools;
 		let answer = false;
+		if (userDirected) this._taskManager?.setRecoveryRun(this._foreground?.currentRunId);
 		try {
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
@@ -2686,6 +2764,7 @@ export class AgentSession {
 			if (this._taskTools?.guarded) this._taskTools.notVerifiedReason ??= "error";
 			throw error;
 		} finally {
+			this._taskManager?.setRecoveryRun(undefined);
 			if (this._pendingTaskTurn) this._rollbackPendingTaskTurn();
 			this._deferredTaskTurn = undefined;
 			if (this._taskTools?.guarded && (this._agentRunAbortRequested || this._taskTools.notVerifiedReason)) {
@@ -2693,6 +2772,9 @@ export class AgentSession {
 				const aborted = this._agentRunAbortRequested || this._taskTools.notVerifiedReason === "aborted";
 				if (aborted || this._taskTools.notVerifiedReason !== "goal_off")
 					await this._taskManager!.cancelAndDrainRun(this._foreground!.currentRunId, aborted);
+				// Abort can arrive while an exceptional stop drains required tasks only.
+				if (!aborted && this._agentRunAbortRequested)
+					await this._taskManager!.cancelAndDrainRun(this._foreground!.currentRunId, true);
 			}
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = undefined;
@@ -3060,7 +3142,12 @@ export class AgentSession {
 			return;
 		}
 		const goal = goalSignal && trigger.messageType === "user" ? { signal: goalSignal } : undefined;
-		await this._startRun(trigger, () => options?.preflightResult?.("started"), goal);
+		await this._startRun(
+			trigger,
+			() => options?.preflightResult?.("started"),
+			goal,
+			trigger.messageType === "user" && options?.source !== "extension",
+		);
 	}
 
 	private _trackGoalInput<T>(input: Promise<T>): Promise<T> {
@@ -3795,15 +3882,20 @@ export class AgentSession {
 		this._settlementPark?.abort();
 		this._manualSidetask?.abort();
 		this._goalController?.abort();
-		if (this._isAgentRunActive) {
-			this._agentRunAbortRequested = true;
-		}
+		// Don't wait for a blocked parent request or a required-only drain to unwind
+		// before signalling this run's children. Older optional runs remain independent.
+		if (this._isAgentRunActive) this._agentRunAbortRequested = true;
+		const children =
+			this._isAgentRunActive && this._taskTools
+				? this._taskManager!.cancelAndDrainRun(this._foreground!.currentRunId, true)
+				: undefined;
 		this.abortRetry();
 		this.abortCompaction();
 		this.abortBranchSummary();
 		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
 		this.agent.abort();
 		await this.waitForIdle();
+		if (children) await children;
 	}
 
 	async waitForIdle(): Promise<void> {
@@ -4880,6 +4972,31 @@ export class AgentSession {
 	}
 
 	private _refreshToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
+		if (!this._isAgentRunActive || !this._taskTools?.needsDeliveryControls) {
+			this._buildToolRegistry(options);
+			return;
+		}
+
+		// Late registration can alter exposure, native identity and pending selections together.
+		// Restore the previous registry on veto, before the extension can retry registration.
+		const previous = {
+			_toolRegistry: this._toolRegistry,
+			_toolDefinitions: this._toolDefinitions,
+			_toolPromptSnippets: this._toolPromptSnippets,
+			_toolPromptGuidelines: this._toolPromptGuidelines,
+			_pendingToolNames: new Set(this._pendingToolNames),
+			_nativeCollisions: new Set(this._nativeCollisions),
+			_taskTargetCollisions: this._taskTargetCollisions && new Set(this._taskTargetCollisions),
+		};
+		try {
+			this._buildToolRegistry(options);
+		} catch (error) {
+			if (error instanceof TaskLoadoutError) Object.assign(this, previous);
+			throw error;
+		}
+	}
+
+	private _buildToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
 		// Tools that were already activated on registration. A tool whose exposure changes to
 		// `direct` or `model-only` (for example from `hidden`) is activated like a new tool.
 		const previousActivatedOnRegistration = new Set(
@@ -5027,21 +5144,15 @@ export class AgentSession {
 	private _createTaskTools(): TaskTools | undefined {
 		const dispatch = this._foreground;
 		const manager = this._taskManager;
-		if (
-			!dispatch ||
-			!manager ||
-			!this._backgroundToolsEnabled() ||
-			!["interactive", "rpc", "sdk-long-lived"].includes(this._subagentHost)
-		)
-			return;
+		if (!dispatch || !manager || !["interactive", "rpc", "sdk-long-lived"].includes(this._subagentHost)) return;
 		const registration = this._baseToolDefinitions;
 		const current = () => registration === this._baseToolDefinitions && manager === this._taskManager;
-		const callableNative = (name: string) =>
+		const callableNative = (name: string, candidate?: ReadonlySet<string>) =>
 			current() &&
 			!this._taskTargetCollisions?.has(name) &&
 			registration.has(name) &&
 			this.getToolDefinition(name) === registration.get(name) &&
-			this.getCallableToolNames().includes(name);
+			(candidate ? candidate.has(name) : this.getCallableToolNames().includes(name));
 		const { TaskTools } = loadManaged();
 		return new TaskTools({
 			manager,
@@ -5096,7 +5207,9 @@ export class AgentSession {
 		candidate: SubagentExecutionSnapshot,
 		environment: () => ChildEnvironment,
 	): ToolDefinition[] {
-		this._taskTools = candidate.tasks.backgroundExecution ? this._createTaskTools() : undefined;
+		// Branch movement rebinds already activated controls without re-evaluating feature activation.
+		this._taskTools =
+			candidate.tasks.backgroundExecution && this._backgroundToolsEnabled() ? this._createTaskTools() : undefined;
 		this._taskBatches = this._taskTools ? new WeakMap() : undefined;
 		const controls: ToolDefinition[] =
 			this._taskTools?.definitions.map(
@@ -5327,6 +5440,8 @@ export class AgentSession {
 				this._movementLease = this.sessionManager.acquireMovementLease(this._projectionChanged);
 			try {
 				if (this._movementLease) await this._cacheWarmer?.drain();
+				this._assertOpen();
+				this._warnBeforeDiscard();
 				this._assertOpen();
 				gate?.release(true);
 				this._requestProvenance?.invalidate();
@@ -5728,6 +5843,8 @@ export class AgentSession {
 			label,
 		};
 
+		if (this._taskTools && (this.isStreaming || this._promptPreflightCount))
+			throw new Error("Task owner busy. Wait for the current response before navigating.");
 		const gate = this.beginOwnerTransition();
 		const abortController = new AbortController();
 		this._branchSummaryAbortController = abortController;
@@ -5818,6 +5935,8 @@ export class AgentSession {
 			}
 
 			if (gate) await gate.drain();
+			this._assertOpen();
+			this._warnBeforeDiscard();
 			this._assertOpen();
 			const movement = this._movementLease ?? this.sessionManager;
 			// Switch leaf (with or without summary)

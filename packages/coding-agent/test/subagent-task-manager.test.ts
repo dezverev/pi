@@ -163,6 +163,44 @@ describe("generation and admission", () => {
 		next?.release();
 	});
 
+	it("does not infer irrecoverability from a failed state, reason or retrieval", async () => {
+		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+		const id = launch({
+			role: impl,
+			execute: async () => ({ state: "failed", reason: "result_too_large", value: "intact report" }),
+		});
+		expect(() => manager.confirmImplementationInspection(id)).toThrow(/Irrecoverable/);
+		await manager.drain();
+		expect(manager.result(id).value).toBe("intact report");
+		expect(() => manager.confirmImplementationInspection(id)).toThrow(/Irrecoverable/);
+		manager.setRecoveryRun("fresh");
+		expect(() => launch({ role: impl, runId: "fresh" })).toThrow(/fenced/);
+	});
+
+	it("keeps the lost handoff and rejected run after idempotent artifact inspection", async () => {
+		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+		const id = launch({ role: impl, execute: async () => ({ state: "completed", value: "x".repeat(1024 * 1024) }) });
+		await manager.drain();
+		const failure = manager.result(id);
+		expect(failure).toMatchObject({ state: "failed", reason: "result_too_large", value: { handoffAccepted: false } });
+		manager.confirmImplementationInspection(id);
+		manager.confirmImplementationInspection(id);
+		manager.setRecoveryRun("run");
+		expect(() => launch({ role: impl })).toThrow(/fenced/);
+		expect(() => launch({ role: impl, runId: "other" })).toThrow(/fenced/);
+		manager.setRecoveryRun("fresh");
+		launch({ role: impl, runId: "fresh" });
+		await manager.drain();
+		expect(manager.result(id)).toEqual(failure);
+		expect(manager.status(id)).toMatchObject({
+			state: "failed",
+			acknowledged: false,
+			artifactsInspected: true,
+			possiblePartialEdits: true,
+		});
+		expect(() => launch({ role: impl, runId: "fresh" })).toThrow(/fenced/);
+	});
+
 	it("never queues implementations and requires delivery plus fresh run after rejection", async () => {
 		const release = vi.fn();
 		const token = Symbol();

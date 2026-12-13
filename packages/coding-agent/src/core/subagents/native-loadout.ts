@@ -5,6 +5,8 @@ import { applyToolModifiers, DEFAULT_TOOL_NAMES, type SettingsManager } from "..
 const ENTRY = "native-task-tool-selection";
 const controls = new Set(["sidetask", "task_start", "task_status", "task_wait", "task_result", "task_cancel"]);
 
+export class TaskLoadoutError extends Error {}
+
 interface Selection {
 	name: string;
 	extension: boolean;

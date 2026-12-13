@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
-import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -664,6 +664,64 @@ describe("RPC shutdown triggers", () => {
 			process.off("SIGTERM", existing);
 			process.off("SIGHUP", existing);
 			process.stdin.off("end", existing);
+		}
+	});
+
+	it.each(["eof", "signal"] as const)("awaits managed detached cleanup before RPC exit on %s", async (trigger) => {
+		const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+		vi.spyOn(process.stdin, "pause").mockImplementation(() => process.stdin);
+		const host = await startRpcMode({ withAuth: false, responseDelayMs: 0, sidetask: true });
+		const { session } = host.runtimeHost;
+		const { modelRuntime, settingsManager, resourceLoader } = session;
+		const cwd = session.sessionManager.getCwd();
+		const runtime = new AgentSessionRuntime(
+			session,
+			{ cwd, agentDir: cwd, modelRuntime, settingsManager, resourceLoader, diagnostics: [] },
+			async () => {
+				throw new Error("Unexpected replacement");
+			},
+		);
+		vi.mocked(host.runtimeHost.dispose).mockImplementation(() => runtime.dispose());
+		const manager = session.subagentTaskManager!;
+		const started = Promise.withResolvers<AbortSignal>();
+		const release = Promise.withResolvers<void>();
+		const settled = vi.spyOn(modelRuntime, "settleCredentialWrites");
+		try {
+			const ticket = manager.reserve(
+				{
+					owner: manager.owner,
+					role: "readsubagent",
+					runId: "run",
+					callId: "call",
+					turnId: "turn",
+					title: "held",
+					model: "fixture",
+					thinking: "off",
+					cwd,
+					recheck: () => {},
+					execute: async ({ signal }) => {
+						started.resolve(signal);
+						await release.promise;
+						return { state: "completed", value: null };
+					},
+				},
+				false,
+			);
+			ticket.commit();
+			const signal = await started.promise;
+			host[trigger]();
+			expect(signal.aborted).toBe(true);
+			expect(manager.status(ticket.id)?.state).toBe("draining");
+			expect(exit).not.toHaveBeenCalled();
+			expect(settled).not.toHaveBeenCalled();
+			release.resolve();
+			await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(trigger === "signal" ? 143 : 0));
+			expect(settled).toHaveBeenCalledBefore(exit);
+			expect(manager.list()).toEqual([]);
+		} finally {
+			release.resolve();
+			await runtime.dispose();
+			await host.cleanup();
 		}
 	});
 

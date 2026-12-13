@@ -64,6 +64,8 @@ export interface TaskStatus extends Omit<TaskIdentity, "cwd"> {
 	detached: boolean;
 	required: boolean;
 	acknowledged: boolean;
+	reportLost?: true;
+	artifactsInspected?: true;
 	launchFailed?: true;
 	createdAt: number;
 	queuedAt?: number;
@@ -95,6 +97,8 @@ export interface TaskResult<T> {
 	state: "completed" | "blocked" | "failed";
 	/** Foreground adapters may keep a native failure as evidence when stop wins. */
 	retainFailureOnStop?: boolean;
+	/** The native report was irreversibly withheld, not just a failed verdict. */
+	reportLost?: true;
 	value: T;
 	reason?: string;
 	evidencePaths?: string[];
@@ -187,6 +191,7 @@ export class SubagentTaskManager {
 	private readonly recent = new Map<string, TaskStatus>();
 	private readonly issued = new Set<string>();
 	private readonly rejectedRuns = new Set<string>();
+	private recoveryRun?: string;
 	private readonly queue: Live[] = [];
 	private readonly observers = new Set<(event: TaskStatus) => void>();
 	private readonly wake = new Set<() => void>();
@@ -216,7 +221,8 @@ export class SubagentTaskManager {
 
 	/** The host holds this across preflight. On success invalidate the old generation. */
 	fence(): (invalidate?: boolean) => void {
-		if (this.busy || this.closed || this.fenced) throw new Error("Task owner busy");
+		if (this.busy || this.closed || this.fenced)
+			throw new Error("Task owner busy. Wait for tasks to finish or cancel them and await drain before switching.");
 		this.fenced = true;
 		let held = true;
 		return (invalidate = false) => {
@@ -276,6 +282,27 @@ export class SubagentTaskManager {
 		const entry = this.results.get(id);
 		if (!entry) throw new Error(this.live.has(id) ? "Task not ready" : "Task expired or unavailable");
 		return JSON.parse(entry.json);
+	}
+
+	/** Trusted host only. This is neither delivery nor acceptance; retain the failed result. */
+	confirmImplementationInspection(id: string): void {
+		const status = this.results.get(id)?.status;
+		if (
+			this.closed ||
+			this.fenced ||
+			status?.role !== implementation ||
+			status.state !== "failed" ||
+			!status.reportLost
+		)
+			throw new Error("Irrecoverable failed implementation required");
+		if (status.artifactsInspected) return;
+		if (status.acknowledged) throw new Error("Task already acknowledged");
+		status.artifactsInspected = true;
+	}
+
+	/** Only a fresh, user-originated parent prompt may use an inspection exception. */
+	setRecoveryRun(runId: string | undefined): void {
+		this.recoveryRun = runId;
 	}
 
 	/** Trusted delivery layer only; retrieval by itself never releases a fence. */
@@ -423,7 +450,12 @@ export class SubagentTaskManager {
 				this.queue.length ||
 				this.rejectedRuns.has(runId) ||
 				[...this.live.values()].some((other) => other.lease) ||
-				retained.some((entry) => entry.status.role === role && !entry.status.acknowledged)
+				retained.some(
+					({ status }) =>
+						status.role === role &&
+						!status.acknowledged &&
+						!(status.artifactsInspected && this.recoveryRun === runId),
+				)
 			) {
 				throw new Error("Implementation busy or fenced");
 			}
@@ -616,7 +648,9 @@ export class SubagentTaskManager {
 			status.reason =
 				job.stop === "timeout" && status.startedAt === undefined ? "queue_timeout" : (job.stop ?? code);
 			if (status.detached) {
-				let json = canonical(job.stop ? { ...result, state: status.state, reason: status.reason } : result);
+				const { reportLost, ...report } = result;
+				let json = canonical(job.stop ? { ...report, state: status.state, reason: status.reason } : report);
+				if (status.role === implementation && (!json || reportLost)) status.reportLost = true;
 				if (!json) {
 					status.state = "failed";
 					status.reason = "result_too_large";
@@ -762,10 +796,14 @@ export class SubagentTaskManager {
 		this.rejectedRuns.clear();
 	}
 
-	async shutdown(): Promise<void> {
+	async shutdown(beforeDiscard?: () => void): Promise<void> {
 		this.closed = true;
 		for (const job of [...this.live.values()]) this.stop(job, "cancelled");
 		await this.drain();
-		this.close();
+		try {
+			beforeDiscard?.();
+		} finally {
+			this.close();
+		}
 	}
 }

@@ -48,7 +48,7 @@ export interface TaskToolHost {
 	/** Undefined outside an authorized long-lived parent run. */
 	currentRun(): string | undefined;
 	/** Resolve by native registration identity AND current callable selection, never by name alone. */
-	callableNative(name: string): boolean;
+	callableNative(name: string, candidate?: ReadonlySet<string>): boolean;
 }
 
 export interface TaskOperation {
@@ -204,6 +204,16 @@ export class TaskTools {
 
 	get hasRequirements() {
 		return this.required.size > 0;
+	}
+
+	/** A reservation can already be visible to synchronous observers before commit. */
+	get needsDeliveryControls() {
+		return (
+			!this.allReportsVisible ||
+			this.host.manager
+				.list()
+				.some((task) => task.runId === this.run && task.detached && task.required && !task.acknowledged)
+		);
 	}
 
 	get allReportsVisible() {
@@ -450,9 +460,15 @@ export class TaskTools {
 			prepareLoadout:
 				name !== "task_start"
 					? undefined
-					: () => {
-							const roles = [...SUBAGENT_NAMES, "sidetask"].filter((role) => host.callableNative(role));
-							if (!roles.length || Object.keys(schemas).some((control) => !host.callableNative(control)))
+					: ({ callable }) => {
+							const candidate = new Set(callable.map((tool) => tool.name));
+							const roles = [...SUBAGENT_NAMES, "sidetask"].filter((role) =>
+								host.callableNative(role, candidate),
+							);
+							if (
+								!roles.length ||
+								Object.keys(schemas).some((control) => !host.callableNative(control, candidate))
+							)
 								return { hiddenDeclarations: [name] };
 							return {
 								descriptions: { task_start: `${descriptions.task_start} Eligible roles: ${roles.join(", ")}.` },
@@ -602,7 +618,7 @@ export class TaskTools {
 		}
 		operation.ids = [id];
 		const current = manager.status(id);
-		if (!current) throw new Error("Task expired or unavailable");
+		if (!current) throw new Error("Task expired or unavailable. Handles from an ended runtime cannot be resumed.");
 		if (name === "task_result")
 			return response({ id, role: current.role, required: current.required, ...manager.result(id) }, operation);
 		if (name === "task_cancel") {

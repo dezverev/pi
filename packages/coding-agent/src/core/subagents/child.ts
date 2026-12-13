@@ -430,6 +430,7 @@ async function executeChild(
 			inheritedStream:
 				research && task.selected
 					? (model, context, options) => {
+							signal.throwIfAborted();
 							checkSession();
 							if (model.provider !== provider || model.id !== id || (options?.reasoning ?? "off") !== expected)
 								throw new Error("Selected worker profile changed");
@@ -454,6 +455,7 @@ async function executeChild(
 		if (cleanup) {
 			if (!research || !task.selected)
 				modelRuntime.guardWorkerRequests((request, thinking) => {
+					signal.throwIfAborted();
 					checkSession();
 					if (request.provider !== provider || request.id !== id || thinking !== expected)
 						throw new Error(`${task.name} request profile changed after admission`);
