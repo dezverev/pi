@@ -15,13 +15,24 @@ export const HTTP_IDLE_TIMEOUT_CHOICES = [
 
 const originalGlobalFetch = globalThis.fetch;
 const undiciFetch = undici.fetch as typeof globalThis.fetch;
+// Bun exposes its native transport as undici.fetch, but neither installs it as
+// global fetch nor uses the Undici dispatcher to select a proxy.
+const bun = (globalThis as { Bun?: { fetch: typeof globalThis.fetch } }).Bun;
+const nativeBun = !!process.versions.bun && !undici.install && bun?.fetch === undiciFetch;
 let installedGlobalFetch: typeof globalThis.fetch | undefined;
 let transport = Object.freeze({ fetch: undiciFetch, dispatcher: undici.getGlobalDispatcher() });
 
 /** Never call an ambient fetch wrapper, even if installed before SDK import.
  * Pin both the global identity and dispatcher across the issuing and inherited sends. */
 export function verifiedHttpTransport() {
-	const expected = installedGlobalFetch === undefined ? originalGlobalFetch : undiciFetch;
+	if (nativeBun) {
+		if (bun?.fetch !== undiciFetch) return undefined;
+		// Bun does not enumerate all dynamically added environment keys.
+		for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]) {
+			if (process.env[key] || process.env[key.toLowerCase()]) return undefined;
+		}
+	}
+	const expected = nativeBun || installedGlobalFetch === undefined ? originalGlobalFetch : undiciFetch;
 	return globalThis.fetch === expected && undici.getGlobalDispatcher() === transport.dispatcher
 		? transport
 		: undefined;
@@ -120,6 +131,7 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 	if (shouldInstallGlobals) {
 		undici.install?.();
 		installedGlobalFetch = globalThis.fetch;
-		if (installedGlobalFetch === undiciFetch) transport = Object.freeze({ fetch: undiciFetch, dispatcher });
+		if (nativeBun || installedGlobalFetch === undiciFetch)
+			transport = Object.freeze({ fetch: undiciFetch, dispatcher });
 	}
 }
