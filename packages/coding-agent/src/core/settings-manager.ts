@@ -2,9 +2,10 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
 import type { ScrollViewScrollbar, TerminalCapabilities, WheelScrollLines } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
+import { isDeepStrictEqual } from "util";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
@@ -63,6 +64,41 @@ const DEFAULT_COMPACTION_TOKEN_SETTINGS: Required<CompactionModelOverride> = {
 
 function isMergeableObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+type SubagentPreferences = Pick<Settings, "subagentExecutionMode" | "subagentTasks">;
+
+export interface SubagentExecutionSnapshot {
+	readonly mode: NonNullable<Settings["subagentExecutionMode"]>;
+	readonly tasks: Readonly<Required<NonNullable<Settings["subagentTasks"]>>>;
+}
+
+function subagentSnapshot(settings: SubagentPreferences): SubagentExecutionSnapshot {
+	const { subagentExecutionMode: mode = SETTINGS_DEFAULTS.subagentExecutionMode, subagentTasks: tasks = {} } =
+		settings;
+	if (mode !== "legacy" && mode !== "managed") {
+		throw new Error("Invalid subagentExecutionMode: expected legacy or managed");
+	}
+	if (!isMergeableObject(tasks)) {
+		throw new Error("Invalid subagentTasks: expected an object");
+	}
+	for (const [key, value] of Object.entries(tasks)) {
+		if (key === "maxConcurrentTasks") {
+			if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 16) {
+				throw new Error("Invalid subagentTasks.maxConcurrentTasks: expected an integer from 1 to 16");
+			}
+		} else if (!Object.hasOwn(SETTINGS_DEFAULTS.subagentTasks, key) || typeof value !== "boolean") {
+			throw new Error(`Invalid subagentTasks.${key}: expected a supported boolean preference`);
+		}
+	}
+	return Object.freeze({ mode, tasks: Object.freeze({ ...SETTINGS_DEFAULTS.subagentTasks, ...tasks }) });
+}
+
+function parseGlobalSettings(content: string | undefined): Settings {
+	if (content === undefined) return {};
+	const parsed: unknown = JSON.parse(stripBom(content));
+	if (!isMergeableObject(parsed)) throw new Error("Expected a global settings object");
+	return parsed;
 }
 
 function deepMergeObjects(base: Record<string, unknown>, overrides: Record<string, unknown>): Record<string, unknown> {
@@ -144,7 +180,8 @@ function resolveDefaultTools(entries: string[], defaults: readonly string[]): st
 
 /** Deep merge settings: project/overrides take precedence, nested objects merge recursively */
 function deepMergeSettings(base: Settings, overrides: Settings): Settings {
-	const merged = deepMergeObjects(base as Record<string, unknown>, overrides as Record<string, unknown>) as Settings;
+	const { subagentExecutionMode: _mode, subagentTasks: _tasks, ...allowed } = overrides;
+	const merged = deepMergeObjects(base as Record<string, unknown>, allowed) as Settings;
 	const defaultTools = mergeDefaultTools(base.defaultTools, overrides.defaultTools);
 	return defaultTools === undefined ? merged : { ...merged, defaultTools };
 }
@@ -231,7 +268,8 @@ export class FileSettingsStorage implements SettingsStorage {
 		let release: (() => void) | undefined;
 		try {
 			// Only create directory and lock if file exists or we need to write
-			const fileExists = existsSync(path);
+			// Unlike existsSync, do not mistake a permissions error for missing global settings.
+			const fileExists = scope === "global" ? !!statSync(path, { throwIfNoEntry: false }) : existsSync(path);
 			if (fileExists) {
 				release = this.acquireLockSyncWithRetry(path);
 			}
@@ -287,6 +325,7 @@ export class SettingsManager {
 	private writeQueue: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
 	private settingsPaths: SettingsPaths;
+	readonly startupSubagentExecution: SubagentExecutionSnapshot;
 
 	private constructor(
 		storage: SettingsStorage,
@@ -306,6 +345,12 @@ export class SettingsManager {
 		this.projectSettingsLoadError = projectLoadError;
 		this.errors = [...initialErrors];
 		this.settingsPaths = settingsPaths;
+		try {
+			this.startupSubagentExecution = subagentSnapshot(initialGlobal);
+		} catch (error) {
+			this.recordError("global", error);
+			this.startupSubagentExecution = subagentSnapshot({});
+		}
 		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
 	}
 
@@ -377,11 +422,10 @@ export class SettingsManager {
 			return undefined;
 		});
 
-		if (!content) {
-			return {};
+		if (scope === "global") {
+			return SettingsManager.migrateSettings(parseGlobalSettings(content) as Record<string, unknown>);
 		}
-		const settings = JSON.parse(stripBom(content));
-		return SettingsManager.migrateSettings(settings);
+		return content ? SettingsManager.migrateSettings(JSON.parse(stripBom(content))) : {};
 	}
 
 	private static tryLoadFromStorage(
@@ -668,6 +712,56 @@ export class SettingsManager {
 		update(projectSettings);
 		this.markProjectModified(field);
 		this.saveProjectSettings(projectSettings);
+	}
+
+	/** Read a candidate without refreshing mutable settings or falling back to cached values. */
+	async preflightSubagentExecution(): Promise<SubagentExecutionSnapshot> {
+		await this.flush();
+		try {
+			return subagentSnapshot(SettingsManager.loadFromStorage(this.storage, "global"));
+		} catch (error) {
+			this.recordError("global", error);
+			throw new Error("Cannot reload global subagent settings", { cause: error });
+		}
+	}
+
+	/** Serialize with ordinary saves, but reject the caller on failure instead of only recording it. */
+	async saveSubagentExecution(patch: SubagentPreferences): Promise<SubagentExecutionSnapshot> {
+		const { subagentExecutionMode, subagentTasks } = structuredClone(patch);
+		subagentSnapshot({ subagentExecutionMode, subagentTasks });
+		const save = this.writeQueue.then(() => {
+			let expected: SubagentPreferences = {};
+			this.storage.withLock("global", (content) => {
+				const current = parseGlobalSettings(content);
+				if (subagentExecutionMode !== undefined) current.subagentExecutionMode = subagentExecutionMode;
+				if (subagentTasks !== undefined) {
+					if (current.subagentTasks !== undefined && !isMergeableObject(current.subagentTasks)) {
+						throw new Error("Invalid subagentTasks: expected an object");
+					}
+					current.subagentTasks = { ...current.subagentTasks, ...subagentTasks };
+				}
+				subagentSnapshot(current);
+				expected = current;
+				return JSON.stringify(current, null, 2);
+			});
+			const saved = SettingsManager.loadFromStorage(this.storage, "global");
+			if (
+				saved.subagentExecutionMode !== expected.subagentExecutionMode ||
+				!isDeepStrictEqual(saved.subagentTasks, expected.subagentTasks)
+			) {
+				throw new Error("Global subagent settings save could not be verified");
+			}
+			for (const layer of [this.globalSettings, this.settings]) {
+				layer.subagentExecutionMode = saved.subagentExecutionMode;
+				layer.subagentTasks = saved.subagentTasks;
+			}
+			return subagentSnapshot(saved);
+		});
+		this.writeQueue = save.then(
+			() => {},
+			(error) => this.recordError("global", error),
+		);
+		return save;
 	}
 
 	async flush(): Promise<void> {

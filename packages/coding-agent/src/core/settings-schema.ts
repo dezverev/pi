@@ -373,6 +373,31 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.useImplementationSubagent,
 			}),
 		),
+		subagentExecutionMode: Type.Optional(
+			Type.Union([Type.Literal("legacy"), Type.Literal("managed")], {
+				description: "Subagent execution mode. Agent-directory setting only.",
+				default: SETTINGS_DEFAULTS.subagentExecutionMode,
+			}),
+		),
+		subagentTasks: Type.Optional(
+			Type.Object(
+				{
+					sidetask: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.subagentTasks.sidetask })),
+					backgroundExecution: Type.Optional(
+						Type.Boolean({ default: SETTINGS_DEFAULTS.subagentTasks.backgroundExecution }),
+					),
+					maxConcurrentTasks: Type.Optional(
+						Type.Integer({
+							minimum: 1,
+							maximum: 16,
+							default: SETTINGS_DEFAULTS.subagentTasks.maxConcurrentTasks,
+						}),
+					),
+					contextForking: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.subagentTasks.contextForking })),
+				},
+				{ description: "Managed task preferences. Agent-directory setting only.", additionalProperties: false },
+			),
+		),
 		implementationGuidance: Type.Optional(
 			Type.Union([Type.Literal("low"), Type.Literal("medium"), Type.Literal("high")], {
 				description: "Implementation detail guidance for the parent. Agent-directory setting only.",

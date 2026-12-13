@@ -411,6 +411,114 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("subagent execution authority", () => {
+		const path = join(agentDir, "settings.json");
+		const defaults = {
+			mode: "legacy",
+			tasks: { sidetask: false, backgroundExecution: false, maxConcurrentTasks: 3, contextForking: false },
+		};
+		const managed = {
+			subagentExecutionMode: "managed",
+			subagentTasks: { sidetask: true, backgroundExecution: true, maxConcurrentTasks: 16, contextForking: true },
+		} as const;
+
+		it("ignores trusted project and override preferences without writing defaults during upgrades", async () => {
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify(managed));
+			const manager = SettingsManager.create(projectDir, agentDir, { projectTrusted: true });
+			expect(manager.getProjectSettings()).toEqual(managed);
+			manager.applyOverrides(managed);
+			expect(manager.getSettings()).toEqual({});
+			expect(manager.startupSubagentExecution).toEqual(defaults);
+			expect(await manager.preflightSubagentExecution()).toEqual(defaults);
+			expect(manager.drainErrors()).toEqual([]);
+			expect(existsSync(path)).toBe(false);
+			manager.setLastChangelogVersion("1.0.0");
+			await manager.flush();
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ lastChangelogVersion: "1.0.0" });
+		});
+
+		it("freezes startup and fresh candidates independently and preserves dormant and external values", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			const pending = manager.saveSubagentExecution(managed);
+			const candidate = await manager.preflightSubagentExecution();
+			expect(candidate).toEqual({ mode: "managed", tasks: managed.subagentTasks });
+			expect(await pending).toEqual(candidate);
+			for (const snapshot of [manager.startupSubagentExecution, candidate]) {
+				expect(Object.isFrozen(snapshot)).toBe(true);
+				expect(Object.isFrozen(snapshot.tasks)).toBe(true);
+			}
+			writeFileSync(path, JSON.stringify({ ...managed, theme: "dark" }));
+			await manager.saveSubagentExecution({ subagentTasks: { maxConcurrentTasks: 1 } });
+			await manager.saveSubagentExecution({ subagentExecutionMode: "legacy" });
+			const tasks = { ...managed.subagentTasks, maxConcurrentTasks: 1 };
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+				theme: "dark",
+				subagentExecutionMode: "legacy",
+				subagentTasks: tasks,
+			});
+			await manager.reload();
+			expect(manager.startupSubagentExecution).toEqual(defaults);
+			expect(candidate.tasks.maxConcurrentTasks).toBe(16);
+			expect(SettingsManager.create(projectDir, agentDir).startupSubagentExecution).toEqual({
+				mode: "legacy",
+				tasks,
+			});
+			writeFileSync(path, JSON.stringify({ subagentExecutionMode: "managed" }));
+			expect(await manager.preflightSubagentExecution()).toEqual({ ...defaults, mode: "managed" });
+			expect(manager.getGlobalSettings().subagentExecutionMode).toBe("legacy");
+		});
+
+		it("diagnoses invalid cold settings and never reuses cached values on failed preflight", async () => {
+			writeFileSync(path, JSON.stringify(managed));
+			const live = SettingsManager.create(projectDir, agentDir);
+			const invalidTasks = [
+				null,
+				[],
+				true,
+				{ sidetask: 1 },
+				{ backgroundExecution: "yes" },
+				{ contextForking: null },
+				{ unknown: true },
+				...[0, 17, 1.5, "3", null].map((maxConcurrentTasks) => ({ maxConcurrentTasks })),
+			];
+			for (const content of [
+				"",
+				"{",
+				"null",
+				"[]",
+				"true",
+				'{"subagentExecutionMode":"auto"}',
+				'{"subagentExecutionMode":null}',
+				...invalidTasks.map((subagentTasks) => JSON.stringify({ ...managed, subagentTasks })),
+			]) {
+				writeFileSync(path, content);
+				const cold = SettingsManager.create(projectDir, agentDir);
+				expect(cold.startupSubagentExecution).toEqual(defaults);
+				expect(cold.drainErrors()).toEqual([{ scope: "global", path, error: expect.any(Error) }]);
+				await expect(live.preflightSubagentExecution()).rejects.toThrow(/global subagent settings/);
+				expect(live.startupSubagentExecution.mode).toBe("managed");
+			}
+		});
+
+		it("rejects unreadable storage, thrown writes and silently dropped writes including explicit defaults", async () => {
+			let failure = "read";
+			const manager = SettingsManager.fromStorage({
+				withLock(scope, fn) {
+					if (scope === "global" && failure === "read") throw new Error("unreadable");
+					if (fn(undefined) !== undefined && failure === "write") throw new Error("write failed");
+				},
+			});
+			expect(manager.startupSubagentExecution).toEqual(defaults);
+			await expect(manager.preflightSubagentExecution()).rejects.toThrow(/global subagent settings/);
+			failure = "write";
+			await expect(manager.saveSubagentExecution(managed)).rejects.toThrow("write failed");
+			failure = "drop";
+			await expect(manager.saveSubagentExecution({ subagentExecutionMode: "legacy" })).rejects.toThrow(/verified/);
+			expect(manager.getGlobalSettings()).toEqual({});
+			expect(manager.drainErrors()).toHaveLength(4);
+		});
+	});
+
 	describe("implementationGuidance", () => {
 		it("defaults to medium and ignores project settings", () => {
 			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ implementationGuidance: "high" }));

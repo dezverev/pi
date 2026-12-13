@@ -36,6 +36,13 @@ export const SETTINGS_DEFAULTS = {
 	useReadSubagent: true,
 	useVettingAgents: true,
 	useImplementationSubagent: true,
+	subagentExecutionMode: "legacy",
+	subagentTasks: {
+		sidetask: false,
+		backgroundExecution: false,
+		maxConcurrentTasks: 3,
+		contextForking: false,
+	},
 	implementationGuidance: "medium",
 	allowImplementationDebugging: false,
 	terminal: {
