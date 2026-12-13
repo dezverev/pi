@@ -84,6 +84,7 @@ interface BatchCall {
 	nested: boolean;
 	outerId: string;
 	operations: Map<string, Operation>;
+	candidate?: Operation | false;
 	selected?: Operation;
 }
 
@@ -544,6 +545,14 @@ export class TaskTools {
 		)
 			throw new Error("Invalid task call");
 		const operation: Operation = { name: name as Name, callId, ids: [] };
+		if (outer.nested && (name === "task_start" || name === "task_result")) {
+			if (outer.candidate !== undefined) {
+				outer.candidate = false;
+				outer.selected = undefined;
+				throw new Error("Only one task export per script");
+			}
+			outer.candidate = operation;
+		}
 		outer.operations.set(callId, operation);
 		const original = structuredClone(toolCall.arguments);
 		if (!isDeepStrictEqual(original, args) || !Value.Check(schemas[operation.name], original))
@@ -584,6 +593,7 @@ export class TaskTools {
 			outer.operations.get(callId) !== issue.operation ||
 			issue.operation.callId !== callId ||
 			issue.operation.name !== name ||
+			(outer.nested && (name === "task_start" || name === "task_result") && outer.candidate !== issue.operation) ||
 			issue.call.id !== callId ||
 			issue.call.name !== name ||
 			!isDeepStrictEqual(issue.original, issue.call.arguments) ||
@@ -683,8 +693,8 @@ export class TaskTools {
 	exportToken(key: object, value: unknown, maxChars = Infinity) {
 		const outer = this.calls.get(key);
 		if (!outer?.nested || outer.selected || typeof value !== "string") return;
-		const op = [...outer.operations.values()].find((op) => op.filtered && op.block?.deliveryToken === value);
-		if (!op?.block) return;
+		const op = outer.candidate;
+		if (!op || !op.filtered || op.block?.deliveryToken !== value) return;
 		if (op.block.text.length > maxChars) throw new Error("Task export exceeds the script output budget");
 		outer.selected = op;
 		return { type: "text" as const, text: op.block.text };

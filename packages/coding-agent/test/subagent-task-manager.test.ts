@@ -201,6 +201,54 @@ describe("generation and admission", () => {
 		expect(() => launch({ role: impl, runId: "fresh" })).toThrow(/fenced/);
 	});
 
+	it("pins acknowledged lost reports under retention pressure until inspection", async () => {
+		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+		const id = launch({ role: impl, execute: async () => ({ state: "failed", reportLost: true, value: null }) });
+		await manager.drain();
+		manager.acknowledge(id);
+		for (let i = 1; i < 32; i++) launch();
+		await manager.drain();
+		expect(() => launch()).toThrow(/retention full/);
+		expect(manager.status(id)).toMatchObject({ acknowledged: true, reportLost: true });
+		manager.confirmImplementationInspection(id);
+		launch();
+		await manager.drain();
+		expect(manager.status(id)).toBeUndefined();
+		const next = () => manager.foreground(request({ role: impl, runId: "fresh" }));
+		expect(next).toThrow(/fenced/);
+		manager.setRecoveryRun("fresh");
+		await next().completion;
+	});
+
+	it("withholds a late successful native implementation after cancellation", async () => {
+		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+		const held = gate();
+		const id = launch({
+			role: impl,
+			async execute() {
+				await held.wait;
+				return {
+					state: "completed",
+					value: {
+						gates: { handoffAccepted: true },
+						structuredContent: { handoffAccepted: true },
+						content: [{ type: "text", text: "handoffAccepted=true" }],
+					},
+				};
+			},
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		manager.cancel(id);
+		held.release();
+		await manager.drain();
+		expect(manager.result(id)).toMatchObject({ state: "cancelled", value: { handoffAccepted: false } });
+		expect(JSON.stringify(manager.result(id))).not.toContain("true");
+		manager.acknowledge(id);
+		manager.setRecoveryRun("fresh");
+		expect(() => launch({ role: impl, runId: "fresh" })).toThrow(/fenced/);
+		manager.confirmImplementationInspection(id);
+	});
+
 	it("never queues implementations and requires delivery plus fresh run after rejection", async () => {
 		const release = vi.fn();
 		const token = Symbol();

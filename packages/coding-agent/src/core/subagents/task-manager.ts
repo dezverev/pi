@@ -232,6 +232,18 @@ export interface TaskResult<T> {
 	evidencePaths?: string[];
 }
 
+function positiveHandoff(value: unknown): boolean {
+	const accepted = (item: unknown) =>
+		!!item && typeof item === "object" && "handoffAccepted" in item && item.handoffAccepted === true;
+	return (
+		!!value &&
+		typeof value === "object" &&
+		(accepted(value) ||
+			("gates" in value && accepted(value.gates)) ||
+			("structuredContent" in value && accepted(value.structuredContent)))
+	);
+}
+
 export interface ImplementationLease {
 	transfer(context: TaskContext): symbol;
 	release(): void;
@@ -321,6 +333,8 @@ export class SubagentTaskManager {
 	private readonly issued = new Set<string>();
 	private readonly rejectedRuns = new Set<string>();
 	private recoveryRun?: string;
+	// Inspection permits user-directed recovery only, even after the envelope is evicted.
+	private inspectedLoss = false;
 	private readonly queue: Live[] = [];
 	private readonly observers = new Set<(event: TaskStatus) => void>();
 	private readonly wake = new Set<() => void>();
@@ -448,12 +462,12 @@ export class SubagentTaskManager {
 			this.closed ||
 			this.fenced ||
 			status?.role !== implementation ||
-			status.state !== "failed" ||
+			(status.state !== "failed" && status.state !== "cancelled") ||
 			!status.reportLost
 		)
 			throw new Error("Irrecoverable failed implementation required");
 		if (status.artifactsInspected) return;
-		if (status.acknowledged) throw new Error("Task already acknowledged");
+		this.inspectedLoss = true;
 		status.artifactsInspected = true;
 	}
 
@@ -544,7 +558,10 @@ export class SubagentTaskManager {
 		const retained = [...this.results.values()];
 		let evict: Retained | undefined;
 		if (detached && retained.length + [...this.live.values()].filter((job) => job.status.detached).length >= slots) {
-			evict = retained.find(({ status }) => !status.required || status.acknowledged);
+			evict = retained.find(
+				({ status }) =>
+					!status.required || (status.acknowledged && (!status.reportLost || status.artifactsInspected)),
+			);
 			if (!evict) throw new Error("Task retention full");
 		}
 		const id = randomUUID();
@@ -606,12 +623,11 @@ export class SubagentTaskManager {
 				this.free <= 0 ||
 				this.queue.length ||
 				this.rejectedRuns.has(runId) ||
+				(this.inspectedLoss && this.recoveryRun !== runId) ||
 				[...this.live.values()].some((other) => other.lease) ||
 				retained.some(
 					({ status }) =>
-						status.role === role &&
-						!status.acknowledged &&
-						!(status.artifactsInspected && this.recoveryRun === runId),
+						status.role === role && (status.reportLost ? !status.artifactsInspected : !status.acknowledged),
 				)
 			) {
 				throw new Error("Implementation busy or fenced");
@@ -837,8 +853,24 @@ export class SubagentTaskManager {
 				job.stop === "timeout" && status.startedAt === undefined ? "queue_timeout" : (job.stop ?? code);
 			if (status.detached) {
 				const { reportLost, ...report } = result;
-				let json = canonical(job.stop ? { ...report, state: status.state, reason: status.reason } : report);
+				if (status.role === implementation && reportLost && status.state !== "cancelled") status.state = "failed";
+				let json = canonical(
+					job.stop || status.state !== report.state
+						? { ...report, state: status.state, reason: status.reason }
+						: report,
+				);
 				if (status.role === implementation && (!json || reportLost)) status.reportLost = true;
+				// A late native success includes affirmative verification in both text and structured fields.
+				// Never retain that report as evidence of a failed or cancelled implementation.
+				if (
+					json &&
+					status.role === implementation &&
+					status.state !== "completed" &&
+					positiveHandoff(report.value)
+				) {
+					status.reportLost = true;
+					json = JSON.stringify({ state: status.state, reason: status.reason, value: { handoffAccepted: false } });
+				}
 				if (!json) {
 					status.state = "failed";
 					status.reason = "result_too_large";

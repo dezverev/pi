@@ -226,10 +226,14 @@ describe("generation task controls", () => {
 			other = {};
 		tools.open(key, assistant, "outer", true);
 		tools.open(other, assistant, "other", true);
-		const a = await invoke("task_start", start, key);
+		const a = await invoke("task_start", start, other);
+		await expect(invoke("task_start", start, other)).rejects.toThrow(/Only one/);
+		expect(tools.operations(other)).toHaveLength(1);
+		expect(tools.exportToken(other, a.data.deliveryToken)).toBeUndefined();
+		expect(() => tools.commit(other, "other", a.result)).toThrow(/receipt/);
 		const b = await invoke("task_start", start, key);
 		await invoke("task_status", {}, key);
-		expect(tools.operations(key).map((op) => op.name)).toEqual(["task_start", "task_start", "task_status"]);
+		expect(tools.operations(key).map((op) => op.name)).toEqual(["task_start", "task_status"]);
 		expect(tools.exportToken(other, b.data.deliveryToken)).toBeUndefined();
 		expect(tools.exportToken(key, [b.data.deliveryToken])).toBeUndefined();
 		const block = tools.exportToken(key, b.data.deliveryToken)!;
@@ -238,6 +242,17 @@ describe("generation task controls", () => {
 		expect(tools.commit(key, "outer", { content: [block] })).toMatchObject({ callId: b.id, id: b.data.id });
 		expect(manager.status(a.data.id)).toBeUndefined();
 		await manager.drain();
+	});
+
+	it("invalidates a pending launch when a retrieval races its hook", async () => {
+		const { tools, assistant, prepare, manager } = fixture();
+		const key = {};
+		tools.open(key, assistant, "outer", true);
+		const pending = prepare("task_start", start, key);
+		expect(() => prepare("task_result", { id: "other" }, key)).toThrow(/Only one/);
+		await expect(pending.execute()).rejects.toThrow(/Unauthorized/);
+		expect(manager.list()).toEqual([]);
+		tools.rollback(key);
 	});
 
 	it("never exports filtered or discarded nested evidence and rejects stale parent calls", async () => {
@@ -251,8 +266,12 @@ describe("generation task controls", () => {
 		tools.after(key, filtered.id, { content: [] });
 		const token = JSON.parse(JSON.stringify(result.structuredContent)).deliveryToken;
 		expect(tools.exportToken(key, token)).toBeUndefined();
-		const unexported = await invoke("task_result", { id }, key);
-		expect(() => tools.commit(key, "script", unexported.result)).toThrow(/receipt/);
+		await expect(invoke("task_result", { id }, key)).rejects.toThrow(/Only one/);
+		expect(() => tools.commit(key, "script", result)).toThrow(/receipt/);
+		const discarded = {};
+		tools.open(discarded, assistant, "discarded", true);
+		const unexported = await invoke("task_result", { id }, discarded);
+		expect(() => tools.commit(discarded, "discarded", unexported.result)).toThrow(/receipt/);
 		const another = {};
 		tools.open(another, assistant, "other", true);
 		expect(tools.exportToken(another, unexported.data.deliveryToken)).toBeUndefined();

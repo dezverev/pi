@@ -201,21 +201,25 @@ it("drills down by ID and cancels independently with feedback", async () => {
 	expect(host.showError).toHaveBeenCalledWith(expect.stringContaining("unavailable"));
 });
 
-it("requires visible explicit artifact confirmation and leaves delivery unacknowledged", async () => {
-	const { launch, open, manager } = await setup();
-	const id = launch(
-		async () => ({ state: "failed", reportLost: true, reason: "verification_filtered", value: null }),
-		"implementationsubagent",
-	);
-	await manager.drain();
-	const view = await open(`/tasks ${id}`);
-	expect(view.render(100).join(" ")).toContain("verification_filtered");
-	view.handleInput("x");
-	view.render(1);
-	view.handleInput("x");
-	expect(manager.inspect(id)?.artifactsInspected).toBeUndefined();
-	expect(view.render(100).join(" ")).toContain("inspected the artifacts");
-	view.handleInput("x");
-	expect(view.render(100).join(" ")).toContain("handoff not accepted");
-	expect(manager.inspect(id)).toMatchObject({ artifactsInspected: true, acknowledged: false });
-});
+it.each([true, false])(
+	"requires visible explicit artifact confirmation regardless of delivery: %s",
+	async (acknowledged) => {
+		const { launch, open, manager } = await setup();
+		const id = launch(
+			async () => ({ state: "failed", reportLost: true, reason: "verification_filtered", value: null }),
+			"implementationsubagent",
+		);
+		await manager.drain();
+		if (acknowledged) manager.acknowledge(id);
+		const view = await open(`/tasks ${id}`);
+		expect(view.render(100).join(" ")).toContain("verification_filtered");
+		view.handleInput("x");
+		view.render(1);
+		view.handleInput("x");
+		expect(manager.inspect(id)?.artifactsInspected).toBeUndefined();
+		expect(view.render(100).join(" ")).toContain("inspected the artifacts");
+		view.handleInput("x");
+		expect(view.render(100).join(" ")).toContain("handoff not accepted");
+		expect(manager.inspect(id)).toMatchObject({ artifactsInspected: true, acknowledged });
+	},
+);

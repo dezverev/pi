@@ -510,7 +510,7 @@ export class AgentSession {
 	private _taskLaunchAvailable = false;
 	private _settlementPark?: AbortController;
 	private _taskTargetCollisions?: Set<string>;
-	private _taskBatches?: WeakMap<object, Map<string, { nested: boolean; closed: boolean }>>;
+	private _taskBatches?: WeakMap<object, Map<string, { nested: boolean; authorized: boolean; closed: boolean }>>;
 	private _pendingTaskTurn?: AssistantMessage;
 	private _deferredTaskTurn?: AssistantMessage;
 	private _movementLease?: SessionMovementLease;
@@ -1063,12 +1063,13 @@ export class AgentSession {
 		const executor = toolCall.name === "codemode" && this.getToolDefinition(toolCall.name)?.execute;
 		const nested = parentId === undefined && !!executor && isCodemodeExecutor(executor);
 		if (!control && !nested) return false;
-		const batch = batches.get(assistantMessage) ?? new Map<string, { nested: boolean; closed: boolean }>();
+		const batch =
+			batches.get(assistantMessage) ?? new Map<string, { nested: boolean; authorized: boolean; closed: boolean }>();
 		batches.set(assistantMessage, batch);
 		this._pendingTaskTurn = assistantMessage;
 		if (parentId !== undefined) {
 			const key = batch.get(parentId);
-			if (!key?.nested || key.closed) throw new Error("Unsupported nested task call");
+			if (!key?.nested || !key.authorized || key.closed) throw new Error("Unsupported nested task call");
 			tools.issue(key, context);
 		} else {
 			if (
@@ -1077,12 +1078,16 @@ export class AgentSession {
 					1
 			)
 				throw new Error("Duplicate task boundary");
-			const key = { nested, closed: false };
+			const key = { nested, authorized: false, closed: false };
 			tools.open(key, assistantMessage, toolCall.id, nested);
 			batch.set(toolCall.id, key);
 			if (nested && context.args && typeof context.args === "object") {
+				const original = toolCall.arguments.code;
 				bindTaskTransport(context.args, {
 					outerId: toolCall.id,
+					bindSource: (source) => {
+						key.authorized = source === original && toolCall.arguments.code === original;
+					},
 					read: (id) => tools.scriptValue(key, id),
 					exportToken: (value, budget) => (key.closed ? undefined : tools.exportToken(key, value, budget)),
 				});
@@ -3087,6 +3092,7 @@ export class AgentSession {
 			return;
 		}
 		if (command === "subagents") {
+			if (options?.source === "extension") throw new Error("Extensions cannot invoke native /subagents commands.");
 			if (
 				options?.expandPromptTemplates === false ||
 				this.subagentHost === "worker" ||

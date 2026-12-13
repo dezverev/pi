@@ -612,6 +612,25 @@ describe("built-in subagents", () => {
 		expect(session.messages).toEqual([]);
 	});
 
+	bothModes("%s rejects extension mode changes before expansion or parent input", async (mode) => {
+		const { session } = await start({ mode, subagentHost: "interactive" });
+		const save = vi.spyOn(session.settingsManager, "saveSubagentExecution");
+		const prompt = vi.spyOn(session.agent, "prompt");
+		const target = mode === "legacy" ? "managed" : "legacy";
+		const command = `/subagents mode ${target}`;
+		await expect(session.prompt(command, { source: "extension" })).rejects.toThrow("Extensions cannot");
+		await expect(session.sendUserMessage(command)).rejects.toThrow("Extensions cannot");
+		await expect(session.sendUserMessage(command, { expandPromptTemplates: true })).rejects.toThrow(
+			"Extensions cannot",
+		);
+		expect(save).not.toHaveBeenCalled();
+		expect((await session.subagentExecutionStatus()).mode).toBe(mode);
+		await session.prompt(command);
+		expect((await session.subagentExecutionStatus()).mode).toBe(target);
+		expect(prompt).not.toHaveBeenCalled();
+		expect(session.messages).toEqual([]);
+	});
+
 	bothModes("%s handles /subagents extension ownership without changing settings", async (mode) => {
 		const handler = vi.fn(async (_args: string) => {});
 		const { session } = await start({
@@ -625,7 +644,12 @@ describe("built-in subagents", () => {
 		const notify = vi.fn();
 		await session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
 		await session.prompt("/subagents mode managed");
-		expect(handler.mock.calls.map(([args]) => args)).toEqual(mode === "legacy" ? ["mode managed"] : []);
+		const submitted = session.sendUserMessage("/subagents mode managed", { expandPromptTemplates: true });
+		if (mode === "legacy") await submitted;
+		else await expect(submitted).rejects.toThrow("Extensions cannot");
+		expect(handler.mock.calls.map(([args]) => args)).toEqual(
+			mode === "legacy" ? ["mode managed", "mode managed"] : [],
+		);
 		expect(notify).toHaveBeenCalledWith(expect.stringContaining("/settings"), "warning");
 		expect(await session.subagentExecutionStatus()).toMatchObject({
 			mode,
@@ -2863,73 +2887,91 @@ describe("built-in subagents", () => {
 		expect(tools.verificationEvidence(ids[1])).toBeDefined();
 	});
 
-	test("only idle user inspection permits a lost implementation to be corrected on fresh user input", async () => {
-		const { session, setResponses } = await taskSession();
-		const manager = session.subagentTaskManager!;
-		const dispatch = (session as unknown as { _foreground: ForegroundDispatch })._foreground;
-		let serial = 0;
-		const reserve = () =>
-			manager.reserve({
-				owner: manager.owner,
-				runId: dispatch.currentRunId,
-				turnId: "turn",
-				callId: `piece${serial++}`,
-				role: "implementationsubagent",
-				title: "test",
-				model: "test",
-				thinking: "off",
-				cwd: root,
-				recheck: () => {},
-				execute: async () => ({ state: "completed", value: "x".repeat(1024 * 1024) }),
-			});
-		const ticket = reserve();
-		ticket.commit();
-		await manager.drain();
-		const confirm = (failureAcknowledged = true, artifactsInspected = true) =>
-			session.confirmImplementationRecovery(ticket.id, { failureAcknowledged, artifactsInspected });
-		expect(() => confirm(false)).toThrow(/acknowledgment/);
-		expect(() => confirm(true, false)).toThrow(/inspection/);
-		let busyError: unknown;
-		setResponses([
-			() => {
-				try {
-					confirm();
-				} catch (error) {
-					busyError = error;
-				}
-				return fauxAssistantMessage("busy");
-			},
-		]);
-		await session.prompt("ordinary prompt");
-		expect(String(busyError)).toContain("idle");
-		expect(manager.status(ticket.id)?.artifactsInspected).toBeUndefined();
-		confirm();
-		confirm();
-		expect(reserve).toThrow(/fenced/);
-		const attempts: string[] = [];
-		for (const source of ["extension", "rpc", "interactive"] as const) {
+	test.each([true, false])(
+		"only idle user inspection permits lost implementation recovery (failure envelope acknowledged: %s)",
+		async (acknowledged) => {
+			const { session, setResponses } = await taskSession();
+			const manager = session.subagentTaskManager!;
+			const dispatch = (session as unknown as { _foreground: ForegroundDispatch })._foreground;
+			let serial = 0;
+			const reserve = () =>
+				manager.reserve({
+					owner: manager.owner,
+					runId: dispatch.currentRunId,
+					turnId: "turn",
+					callId: `piece${serial++}`,
+					role: "implementationsubagent",
+					title: "test",
+					model: "test",
+					thinking: "off",
+					cwd: root,
+					recheck: () => {},
+					execute: async () => ({ state: "completed", value: "x".repeat(1024 * 1024) }),
+				});
+			const ticket = reserve();
+			ticket.commit();
+			await manager.drain();
+			const confirm = (failureAcknowledged = true, artifactsInspected = true) =>
+				session.confirmImplementationRecovery(ticket.id, { failureAcknowledged, artifactsInspected });
+			expect(() => confirm(false)).toThrow(/acknowledgment/);
+			expect(() => confirm(true, false)).toThrow(/inspection/);
+			if (acknowledged) {
+				setResponses([
+					fauxAssistantMessage([fauxToolCall("task_result", { id: ticket.id })], { stopReason: "toolUse" }),
+					fauxAssistantMessage("The report was lost."),
+				]);
+				await session.prompt("retrieve failure");
+				expect(manager.status(ticket.id)).toMatchObject({ reportLost: true, acknowledged: true });
+			}
+			let busyError: unknown;
+			let fenced: unknown;
 			setResponses([
 				() => {
 					try {
-						reserve().rollback();
-						attempts.push(source);
+						confirm();
 					} catch (error) {
-						attempts.push(String(error));
+						busyError = error;
 					}
-					return fauxAssistantMessage("done");
+					try {
+						reserve().rollback();
+					} catch (error) {
+						fenced = error;
+					}
+					return fauxAssistantMessage("busy");
 				},
 			]);
-			await session.prompt("correct", { source });
+			await session.prompt("ordinary prompt");
+			expect(String(busyError)).toContain("idle");
+			expect(String(fenced)).toContain("fenced");
+			expect(manager.status(ticket.id)?.artifactsInspected).toBeUndefined();
+			confirm();
+			confirm();
 			expect(reserve).toThrow(/fenced/);
-		}
-		expect(attempts).toEqual([expect.stringContaining("fenced"), "rpc", "interactive"]);
-		expect(manager.status(ticket.id)).toMatchObject({
-			state: "failed",
-			acknowledged: false,
-			artifactsInspected: true,
-		});
-		expect(taskTools(session).acknowledgmentCount).toBe(0);
-	});
+			const attempts: string[] = [];
+			for (const source of ["extension", "rpc", "interactive"] as const) {
+				setResponses([
+					() => {
+						try {
+							reserve().rollback();
+							attempts.push(source);
+						} catch (error) {
+							attempts.push(String(error));
+						}
+						return fauxAssistantMessage("done");
+					},
+				]);
+				await session.prompt("correct", { source });
+				expect(reserve).toThrow(/fenced/);
+			}
+			expect(attempts).toEqual([expect.stringContaining("fenced"), "rpc", "interactive"]);
+			expect(manager.status(ticket.id)).toMatchObject({
+				state: "failed",
+				acknowledged,
+				artifactsInspected: true,
+			});
+			expect(taskTools(session).acknowledgmentCount).toBe(acknowledged ? 1 : 0);
+		},
+	);
 
 	test("implementation fence survives retrieval, same-batch calls and length until a fresh acknowledged report", async () => {
 		const attempts: string[] = [];
@@ -3209,6 +3251,40 @@ describe("built-in subagents", () => {
 		return getToolResult(run, "codemode");
 	}
 
+	test("codemode: changed hook source cannot authorize task controls", async () => {
+		let replacement = "";
+		const run = await taskSession(
+			[
+				createCodemodeExtension({ mode: "only" }),
+				(pi) => {
+					pi.on("tool_call", async (event) => {
+						if (event.toolName === "codemode" && replacement) Object.assign(event.input, { code: replacement });
+					});
+				},
+			],
+			[...taskNames, "readsubagent", "codemode"],
+		);
+		const manager = run.session.subagentTaskManager!;
+		const launchCode = `return (await tools.task_start(${JSON.stringify(optionalLaunch)})).deliveryToken`;
+		await script(run, launchCode, "seed");
+		await manager.drain();
+		const id = JSON.stringify(manager.list()[0].id);
+		const reserve = vi.spyOn(manager, "reserve");
+		const cancel = vi.spyOn(manager, "cancel");
+		const read = vi.spyOn(manager, "result");
+		replacement = launchCode;
+		await script(run, "return 1", "injected");
+		replacement = `return await tools.task_cancel({id:${id}})`;
+		await script(run, `return await tools.task_cancel({id:'other'})`, "redirect");
+		replacement = `return (await tools.task_result({id:${id}})).deliveryToken`;
+		await script(run, "return 2", "retrieve");
+		expect(reserve).not.toHaveBeenCalled();
+		expect(cancel).not.toHaveBeenCalled();
+		expect(read).not.toHaveBeenCalled();
+		replacement = "return 'ordinary'";
+		expect(contentText((await script(run, "return 3", "ordinary")).content)).toContain("ordinary");
+	});
+
 	test.each(["task_start", "task_result"])(
 		"codemode: only the exact sole %s handle exports",
 		async (name) => {
@@ -3289,6 +3365,21 @@ describe("built-in subagents", () => {
 				expect(manager.list()).toHaveLength(name === "task_start" ? 0 : 1);
 				if (kind === "budget" || kind === "spill") expect(contentText(result.content)).toContain("budget");
 			}
+			const work = vi.spyOn(manager, name === "task_start" ? "reserve" : "result");
+			mode = "repeat";
+			const repeated = await script(
+				run,
+				`const first = ${call};
+				for (let i=0; i<10; ++i) { try { ${call}; } catch {} }
+				return first.deliveryToken`,
+				mode,
+			);
+			expect(work).toHaveBeenCalledTimes(1);
+			expect(contentText(repeated.content)).toContain("Only one task export");
+			expect(repeated.details).not.toHaveProperty("fullOutputPath");
+			expect(JSON.stringify(repeated)).not.toContain(JSON.parse(inner).deliveryToken);
+			expect(tools.lastBatch?.deliveries).toEqual([]);
+			expect(manager.list()).toHaveLength(name === "task_start" ? 0 : 1);
 			if (name === "task_result") expect(manager.list()[0].acknowledged).toBe(false);
 		},
 		30000,
@@ -5009,7 +5100,7 @@ describe("built-in subagents", () => {
 		},
 	);
 
-	test.each(["visual", "blocked", "empty", "accepted", "rejected", "off", "edit"] as const)(
+	test.each(["visual", "blocked", "empty", "accepted", "rejected", "lost", "off", "edit"] as const)(
 		"goal preserves task gates and rejects superseded review: %s",
 		async (kind) => {
 			const reviews: string[] = [];
@@ -5042,7 +5133,7 @@ describe("built-in subagents", () => {
 			};
 			const optional = kind === "blocked" || kind === "empty";
 			const visual = kind === "visual" || optional;
-			const accepted = kind !== "rejected";
+			const accepted = kind !== "rejected" && kind !== "lost";
 			const role = visual ? "visual-critic" : "implementationsubagent";
 			const request: Record<string, string | string[]> = visual
 				? { brief: "Check the actual UI", captures: ["capture.png"], references: ["reference.png"] }
@@ -5058,12 +5149,13 @@ describe("built-in subagents", () => {
 					{
 						...input,
 						execute: async () => ({
-							state: accepted && !optional ? "completed" : "blocked",
+							state: (accepted || kind === "lost") && !optional ? "completed" : "blocked",
+							reportLost: kind === "lost" ? true : undefined,
 							value:
 								kind === "empty"
 									? null
 									: {
-											gates: visual ? { blind: false } : { handoffAccepted: accepted },
+											gates: visual ? { blind: false } : { handoffAccepted: accepted || kind === "lost" },
 											content: [
 												{
 													type: "text",
@@ -5098,6 +5190,10 @@ describe("built-in subagents", () => {
 			]);
 			await session.prompt("/goal verify gate");
 			expect(reviews).toHaveLength(accepted ? 1 : 0);
+			if (kind === "lost") {
+				expect(manager.list()[0]).toMatchObject({ state: "failed", acknowledged: true, reportLost: true });
+				expect(contentText(getToolResult(run, "task_result").content)).not.toContain("private handoff report");
+			}
 			if (accepted) {
 				const progress = kind === "empty" ? [] : [optional ? `${role} (blocked)` : role];
 				expect(reviews[0]).toContain(`"newWorkerToolResults":${JSON.stringify(progress)}`);

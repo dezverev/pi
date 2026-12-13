@@ -48,10 +48,9 @@ function action(task: TaskInspection) {
 	if (task.endedAt === undefined && task.state !== "draining") return "cancel";
 	if (
 		task.role === "implementationsubagent" &&
-		task.state === "failed" &&
+		(task.state === "failed" || task.state === "cancelled") &&
 		task.reportLost &&
-		!task.artifactsInspected &&
-		!task.acknowledged
+		!task.artifactsInspected
 	)
 		return "recover";
 	return undefined;

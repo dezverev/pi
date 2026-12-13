@@ -3,6 +3,7 @@ const executors = new WeakSet<object>();
 
 interface TaskTransport {
 	outerId: string;
+	bindSource(source: string): void;
 	read(callId: string): unknown;
 	exportToken(value: string, budget: number): { type: "text"; text: string } | undefined;
 }

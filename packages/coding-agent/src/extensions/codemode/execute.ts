@@ -499,7 +499,9 @@ export async function executeCodemode(
 	options: CodemodeToolOptions = {},
 ): Promise<AgentToolResult<CodemodeToolDetails>> {
 	const startedAt = performance.now();
-	const { code, options: sourceOptions } = parseCodemodeSource(input.code);
+	// Authorize the exact source parsed below, never a second read of mutable hook input.
+	const source = input.code;
+	const { code, options: sourceOptions } = parseCodemodeSource(source);
 	const calls: CodemodeNestedCall[] = [];
 	// Usage of the script's `models.*` calls. Nested tool calls report theirs through the session.
 	let modelUsage: Usage | undefined;
@@ -518,7 +520,9 @@ export async function executeCodemode(
 	publish();
 
 	const transport = takeTaskTransport(input, toolCallId);
+	transport?.bindSource(source);
 	let touchedTask = false;
+	let ambiguousExport = false;
 	const callable = ctx ? getCodemodeCallableTools(ctx.tools) : [];
 	// ALL_TOOLS entries carry the declaration.
 	const guidelines = options.getToolGuidelines?.();
@@ -532,6 +536,10 @@ export async function executeCodemode(
 			transport && (tool.name === "task_start" || tool.name === "task_result") ? "deliveryToken" : undefined,
 		execute: async (args, { signal: callSignal }) => {
 			const task = transport && (tool.name === "task_start" || tool.name === "task_result");
+			if (task && touchedTask) {
+				ambiguousExport = true;
+				throw new Error("Only one task export per script");
+			}
 			if (task) touchedTask = true;
 			const record: CodemodeNestedCall = {
 				id: `${toolCallId}/?`,
@@ -655,6 +663,8 @@ export async function executeCodemode(
 		...(modelUsage ? { usage: modelUsage } : {}),
 		isError: true,
 	});
+	// Even a caught second attempt invalidates the first token.
+	if (ambiguousExport) return taskFailure("Only one task export per script");
 	// Never spill a hidden report, even if the script printed it or failed after retrieval.
 	if (
 		touchedTask &&
