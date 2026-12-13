@@ -112,6 +112,8 @@ export interface CreateAgentSessionOptions {
 	/** Defaults to foreground SDK. Use sdk-long-lived only with awaited host teardown. */
 	subagentHost?: SubagentHost;
 	workerTaskContext?: TaskContext;
+	/** @internal Limit registration itself to native text-only research tools. */
+	sidetaskWorker?: boolean;
 	/** Session start event metadata for extension runtime startup. */
 	sessionStartEvent?: SessionStartEvent;
 }
@@ -500,6 +502,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		sessionStartEvent: options.sessionStartEvent,
 		subagentHost: options.subagentHost,
 		workerTaskContext: options.workerTaskContext,
+		baseToolsOverride:
+			options.subagentHost === "worker" && options.sidetaskWorker
+				? Object.fromEntries(
+						createReadOnlyTools(cwd, { read: { textOnly: true } }).map((tool) => [tool.name, tool]),
+					)
+				: undefined,
 	});
 
 	const extensionsResult = resourceLoader.getExtensions();

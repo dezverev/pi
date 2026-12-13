@@ -98,6 +98,8 @@ async function* readLocalFileChunks(path: string, { signal }: { signal?: AbortSi
 }
 
 export interface ReadToolOptions {
+	/** Restricted workers must reject images before reading attachment bytes. */
+	textOnly?: boolean;
 	/** Whether to auto-resize images. Default: true */
 	autoResizeImages?: boolean;
 	/** Fallback resize profile when the execution context has no model metadata. */
@@ -249,7 +251,9 @@ export function createReadToolDefinition(
 	return {
 		name: "read",
 		label: "read",
-		description: `Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+		description: options?.textOnly
+			? "Read a text file, optionally selecting a range of lines. Images are disabled."
+			: `Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
 		promptSnippet: readToolSystemPromptContribution.snippet,
 		promptGuidelines: [...readToolSystemPromptContribution.guidelines],
 		parameters: readSchema,
@@ -287,6 +291,7 @@ export function createReadToolDefinition(
 							let details: ReadToolDetails | undefined;
 							const nonVisionImageNote = getNonVisionImageNote(ctx?.model);
 							if (mimeType) {
+								if (options?.textOnly) throw new Error("Image reading is disabled.");
 								// Read image as binary.
 								const buffer = await ops.readFile(absolutePath);
 								const processed = await processImage(buffer, mimeType, {
@@ -320,6 +325,8 @@ export function createReadToolDefinition(
 											)
 										: selectLinesFromBuffer(await ops.readFile(absolutePath), startLine, limit);
 								if (aborted) return;
+								if (options?.textOnly && truncation.content.includes("\0"))
+									throw new Error("Binary reading is disabled.");
 								// Check if offset is out of bounds.
 								if (startLine >= totalFileLines) {
 									throw new Error(`Offset ${offset} is beyond end of file (${totalFileLines} lines total)`);

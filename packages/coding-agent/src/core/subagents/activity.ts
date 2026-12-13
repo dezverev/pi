@@ -4,7 +4,7 @@ import { estimateTokens } from "../compaction/index.ts";
 import type { AppendUsageHandler, UsageRecord } from "../extensions/index.ts";
 import type { SessionEntry } from "../session-manager.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals, getEntryUsage, type UsageTotals } from "../usage-totals.ts";
-import type { SubagentName } from "./names.ts";
+import type { SubagentProfileName } from "./names.ts";
 
 export interface ChildToolCall {
 	id: string;
@@ -31,7 +31,7 @@ export interface ChildActivity {
 /** Pass the child's incurred usage to its immediate parent without adding it to model context. */
 export function recordChildUsage(
 	entries: SessionEntry[],
-	name: SubagentName,
+	name: SubagentProfileName,
 	appendUsage: AppendUsageHandler,
 	managed?: { totals?: UsageTotals; incomplete: boolean },
 ): void {

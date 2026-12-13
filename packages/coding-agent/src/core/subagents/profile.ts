@@ -253,6 +253,12 @@ function sidetaskResources(agentDir: string, instructions?: string): ResourceLoa
 	};
 }
 
+export function sidetaskTools(settings: SettingsManager) {
+	checkProfileErrors(settings);
+	const ceiling = ["read", "grep", "find", "ls"];
+	return ceiling.filter(createToolNameMatcher(settings.getDefaultTools(ceiling) ?? ceiling));
+}
+
 async function loadSidetaskServices(options: SidetaskProfileOptions, settingsManager: SettingsManager) {
 	options.signal?.throwIfAborted();
 	checkProfileErrors(settingsManager);
@@ -261,13 +267,11 @@ async function loadSidetaskServices(options: SidetaskProfileOptions, settingsMan
 	const modelRuntime = await createRoleRuntime(options);
 	options.signal?.throwIfAborted();
 	checkProfileErrors(settingsManager, [modelRuntime.getError()]);
-	const ceiling = ["read", "grep", "find", "ls"];
-	const selected = createToolNameMatcher(settingsManager.getDefaultTools(ceiling) ?? ceiling);
 	// Pass a non-persistent allowlist, not the role's package, shell or discovery settings.
 	const restricted = SettingsManager.inMemory(
 		{
 			images: { blockImages: true },
-			defaultTools: ceiling.filter(selected),
+			defaultTools: sidetaskTools(settingsManager),
 			defaultThinkingLevel: settingsManager.getDefaultThinkingLevel(),
 			modelThinkingLevels: settingsManager.getAllModelThinkingLevels(),
 		},
@@ -282,11 +286,10 @@ type SidetaskSelectionOptions = SidetaskProfileOptions & {
 	parentThinking: ThinkingLevel;
 };
 
-/** The role tool ceiling still needs intersection with the parent's native callable set at dispatch. */
-export async function loadSidetaskProfile(options: SidetaskSelectionOptions) {
-	const settings = createSubagentSettings(options);
+/** Synchronous admission snapshot. Do not acquire credentials or a runtime until dispatch. */
+export function sidetaskSelection(options: SidetaskSelectionOptions, settings = createSubagentSettings(options)) {
+	const tools = sidetaskTools(settings);
 	const project = readProjectSubagentModel(options.cwd, options.name);
-	const services = await loadSidetaskServices(options, settings);
 	const provider = settings.getDefaultProvider();
 	const id = settings.getDefaultModel();
 	const source = project ? "project" : provider !== undefined || id !== undefined ? "global" : "parent";
@@ -300,6 +303,21 @@ export async function loadSidetaskProfile(options: SidetaskSelectionOptions) {
 		(source === "global"
 			? { provider, model: id }
 			: { provider: options.parentModel?.provider, model: options.parentModel?.id });
+	const effort =
+		(reference.provider && reference.model
+			? settings.getModelThinkingLevel(reference.provider, reference.model)
+			: undefined) ??
+		settings.getDefaultThinkingLevel() ??
+		options.parentThinking;
+	if (!THINKING_LEVEL_OPTIONS.includes(effort)) throw new Error(`sidetask: invalid thinking level "${effort}".`);
+	return { reference, source, effort, tools };
+}
+
+/** The role tool ceiling still needs intersection with the parent's native callable set at dispatch. */
+export async function loadSidetaskProfile(options: SidetaskSelectionOptions) {
+	const settings = createSubagentSettings(options);
+	const { reference, source, effort } = sidetaskSelection(options, settings);
+	const services = await loadSidetaskServices(options, settings);
 	const model = services.modelRuntime
 		.getAvailableSnapshot()
 		.find((candidate) => candidate.provider === reference.provider && candidate.id === reference.model);
@@ -312,11 +330,6 @@ export async function loadSidetaskProfile(options: SidetaskSelectionOptions) {
 			`sidetask: unavailable or unresolved ${source} model ${reference.provider ?? "(missing provider)"}/${reference.model ?? "(missing model)"}. ${remedy}`,
 		);
 	}
-	const effort =
-		settings.getModelThinkingLevel(model.provider, model.id) ??
-		settings.getDefaultThinkingLevel() ??
-		options.parentThinking;
-	if (!THINKING_LEVEL_OPTIONS.includes(effort)) throw new Error(`sidetask: invalid thinking level "${effort}".`);
 	return { ...services, source, model, thinkingLevel: clampThinkingLevel(model, effort) };
 }
 

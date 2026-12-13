@@ -471,3 +471,23 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:757c14f6-a0b7-46e0-9b1d-a0dc468b7bc2:final:97% -->
 2026-12-13 05:27:33 UTC — Completed restricted profile recovery. Post-format `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/sidetask-profile.test.ts` from `packages/coding-agent` passed 3/3 (inheritance, overrides/reset, clamping, restricted resources, discovery denial and invalid routes). Root `npm run check` passed with no fixes across 1,472 files, both typechecks and browser smoke. Only test isolation, formatting above and ledger changed; no dispatch or repository `.zzpi` changes, no project suite rerun. No deviations, remaining work or blockers for this piece.
+
+## 2a — Explicit sidetask execution
+
+<!-- implementationsubagent-confidence:62195784-a515-47d6-9d3b-aa37d370a975:initial:90% -->
+2026-12-13 05:29 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Managed child cleanup and SDK base override support a restricted runner; OS temp faux requests and root check provide focused proof. No root registration or blockers.
+
+<!-- implementationsubagent-confidence:62195784-a515-47d6-9d3b-aa37d370a975:milestone-1:88% -->
+2026-12-13 05:31 UTC — `packages/coding-agent/src/core/{subagents/{activity,child,profile},sdk,tools/read}.ts`: added admission and dispatch intersection, managed worker setup, text-only native tools and role receipt support. Next exercise real child requests, accounting, profile drift and interruption.
+
+<!-- implementationsubagent-confidence:62195784-a515-47d6-9d3b-aa37d370a975:milestone-2:91% -->
+2026-12-13 05:33 UTC — Added `packages/coding-agent/test/sidetask-worker.test.ts`. Three supplied/changed suites passed 16/16 with HF_TOKEN unset, including faux tool/image requests, empty tool list, loop and sticky accounting. Root check next.
+
+<!-- implementationsubagent-confidence:62195784-a515-47d6-9d3b-aa37d370a975:milestone-3:92% -->
+2026-12-13 05:34 UTC — Root `env -u HF_TOKEN npm run check` passed, formatting five files. Simplify setup result handling, add forced forbidden calls and managed interruption checks, then repeat validation.
+
+<!-- implementationsubagent-confidence:62195784-a515-47d6-9d3b-aa37d370a975:milestone-4:93% -->
+2026-12-13 05:35 UTC — Simplified worker setup. Focused tests now 18/18, including setup timeout, nested admission denial and eight unauthorized calls returned as errors in the next actual request. Repeat root and post-format focused checks.
+
+<!-- implementationsubagent-confidence:62195784-a515-47d6-9d3b-aa37d370a975:final:94% -->
+2026-12-13 05:35 UTC — Completed explicit execution. Root `env -u HF_TOKEN npm run check` passed (formatted two files); from `packages/coding-agent`, `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/sidetask.test.ts test/sidetask-profile.test.ts test/sidetask-worker.test.ts` passed 18/18. Actual faux requests verify role constraints, model/effort, tool ceiling, image refusal, loop, receipts and no persistent history; native identity sets supplied by test host. Five core files, worker test and ledger above only. No deviations or blockers. Root registration and host identity plumbing remain 2c; no live provider checks.

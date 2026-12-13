@@ -19,10 +19,17 @@ import type { SettingsManager } from "../settings-manager.ts";
 import { type ChildActivity, createChildActivity, recordChildUsage } from "./activity.ts";
 import { getImplementationInstructions } from "./implementation-prompt.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
-import { createSubagentSettings, getSubagentModels, loadSubagentProfile } from "./profile.ts";
+import {
+	createSubagentSettings,
+	getSubagentModels,
+	loadSidetaskProfile,
+	loadSubagentProfile,
+	sidetaskSelection,
+} from "./profile.ts";
 import { readProjectSubagentModel } from "./project-model.ts";
 
 import type { RustSymbols } from "./rust-symbols.ts";
+import type { SidetaskRunner } from "./sidetask.ts";
 import type { TaskContext } from "./task-manager.ts";
 
 export interface ChildEnvironment {
@@ -86,13 +93,114 @@ const ROLE_TOOLS: Record<SubagentName, readonly string[]> = {
 	"visual-critic": [],
 };
 
+type SidetaskAuthority = Pick<Parameters<typeof loadSidetaskProfile>[0], "parentModel" | "parentThinking"> & {
+	enabled: boolean;
+	/** Host checks native definition identity and callability, not merely the active names. */
+	nativeCallable: ReadonlySet<string>;
+};
+
+type ResearchTask = {
+	name: "sidetask";
+	prompt: string;
+	cwd?: never;
+	images?: never;
+	load: (
+		signal: AbortSignal,
+		onRuntimeCreated: (runtime: ModelRuntime) => void,
+	) => Promise<{
+		services: Awaited<ReturnType<typeof loadSidetaskProfile>>;
+		tools: string[];
+		canDebug: false;
+		rustTool: undefined;
+	}>;
+};
+
+/** Capture permissions synchronously before enqueueing. Bind the runner to the manager's root context at dispatch. */
+export function admitSidetask(
+	environment: ChildEnvironment,
+	authority: () => SidetaskAuthority,
+): (context: TaskContext) => SidetaskRunner {
+	if (environment.taskContext) throw new Error("Nested sidetask is not allowed");
+	const root = { ...environment, persist: false, blockImages: true, blockToolImages: true, allowReadSubagent: false };
+	const current = () => {
+		const { enabled, nativeCallable, parentModel, parentThinking } = authority();
+		if (!enabled) throw new Error("Sidetask is disabled or not callable");
+		return {
+			name: "sidetask" as const,
+			cwd: root.cwd,
+			parentAgentDir: root.agentDir,
+			parentModel,
+			parentThinking,
+			nativeCallable,
+		};
+	};
+	const first = current();
+	const { reference, effort, tools } = sidetaskSelection(first);
+	const ceiling = new Set(tools.filter((name) => first.nativeCallable.has(name)));
+	return (context) =>
+		async ({ instructions, prompt }, signal, onProgress) => {
+			const task: ResearchTask = {
+				name: "sidetask",
+				prompt,
+				async load(workerSignal, onRuntimeCreated) {
+					const dispatch = current();
+					const allowed = new Set([...ceiling].filter((name) => dispatch.nativeCallable.has(name)));
+					const services = await loadSidetaskProfile({
+						...dispatch,
+						instructions,
+						signal: workerSignal,
+						onRuntimeCreated,
+					});
+					const { model, thinkingLevel, settingsManager } = services;
+					if (
+						model.provider !== reference.provider ||
+						model.id !== reference.model ||
+						thinkingLevel !== clampThinkingLevel(model, effort)
+					)
+						throw new Error("sidetask profile changed after admission");
+					const latest = current();
+					return {
+						services,
+						canDebug: false,
+						rustTool: undefined,
+						tools: (settingsManager.getDefaultTools() ?? []).filter(
+							(name) => allowed.has(name) && latest.nativeCallable.has(name),
+						),
+					};
+				},
+			};
+			return runWorker(
+				task,
+				{
+					...root,
+					taskContext: context,
+					checkProfile: (model, thinking) => context.selectProfile?.(model, thinking),
+				},
+				signal,
+				onProgress,
+			);
+		};
+}
+
 export async function runChildAgent(
 	task: ChildTask,
 	environment: ChildEnvironment,
 	parentSignal?: AbortSignal,
 	onProgress?: (activity: ChildActivity) => void,
 ): Promise<ChildResult> {
-	if (!environment.taskContext) return executeChild(task, environment, parentSignal, onProgress);
+	return runWorker(task, environment, parentSignal, onProgress);
+}
+
+async function runWorker(
+	task: ChildTask | ResearchTask,
+	environment: ChildEnvironment,
+	parentSignal?: AbortSignal,
+	onProgress?: (activity: ChildActivity) => void,
+): Promise<ChildResult> {
+	if (!environment.taskContext) {
+		if (task.name === "sidetask") throw new Error("Sidetask requires managed execution");
+		return executeChild(task, environment, parentSignal, onProgress);
+	}
 	return environment.taskContext.child(task.name, async (context) => {
 		const signal = parentSignal ? AbortSignal.any([parentSignal, context.signal]) : context.signal;
 		const cleanup: WorkerCleanup = {};
@@ -159,8 +267,53 @@ interface WorkerCleanup {
 	dispose?: () => void;
 }
 
-async function executeChild(
+async function loadSpecialist(
 	task: ChildTask,
+	environment: ChildEnvironment,
+	cwd: string,
+	signal: AbortSignal,
+	onRuntimeCreated?: (runtime: ModelRuntime) => void,
+) {
+	const profile = { name: task.name, cwd, parentAgentDir: environment.agentDir, signal };
+	const settingsManager = createSubagentSettings(profile);
+	const isImplementation = task.name === "implementationsubagent";
+	const allowDebugging = isImplementation && environment.allowImplementationDebugging === true;
+	const rustTool = task.name === "readsubagent" ? environment.rustSymbols.toolFor(cwd) : undefined;
+	const defaults = [...ROLE_TOOLS[task.name]];
+	if (rustTool) defaults.push(rustTool.name);
+	if (allowDebugging) defaults.push("debuggersubagent");
+	const tools = settingsManager.getDefaultTools(defaults) ?? defaults;
+	// Modifiers resolve exact names first. A remaining wildcard must not undo an explicit removal.
+	const canDebug =
+		allowDebugging &&
+		!createToolNameMatcher(environment.excludedTools ?? [])("debuggersubagent") &&
+		(tools.includes("debuggersubagent") ||
+			(createToolNameMatcher(tools)("debuggersubagent") &&
+				!settingsManager.getSettings().defaultTools?.includes("-debuggersubagent")));
+	const instructions = isImplementation ? getImplementationInstructions(canDebug) : task.instructions;
+	const services = await loadSubagentProfile(
+		{
+			...profile,
+			instructions,
+			queuedRuntime: environment.takeQueuedRuntime?.(),
+			onRuntimeCreated,
+		},
+		settingsManager,
+	);
+	const { modelRuntime } = services;
+	if (environment.blockToolImages) settingsManager.applyOverrides({ images: { blockImages: true } });
+	const model = selectModel(
+		task.name,
+		getSubagentModels(task.name, modelRuntime),
+		settingsManager,
+		readProjectModel(environment.cwd, task.name),
+		environment.model,
+	);
+	return { services: { ...services, model }, tools, canDebug, rustTool };
+}
+
+async function executeChild(
+	task: ChildTask | ResearchTask,
 	environment: ChildEnvironment,
 	parentSignal?: AbortSignal,
 	onProgress?: (activity: ChildActivity) => void,
@@ -177,47 +330,21 @@ async function executeChild(
 		signal.throwIfAborted();
 		const cwd = resolve(environment.cwd, task.cwd ?? ".");
 		if (!(await stat(cwd)).isDirectory()) throw new Error(`Not a directory: ${cwd}`);
-		const profile = { name: task.name, cwd, parentAgentDir: environment.agentDir, signal };
-		const settingsManager = createSubagentSettings(profile);
+		const track = (runtime: ModelRuntime) => {
+			if (cleanup) cleanup.flush = () => runtime.settleCredentialWrites();
+		};
 		const isImplementation = task.name === "implementationsubagent";
-		const allowDebugging = isImplementation && environment.allowImplementationDebugging === true;
-		const rustTool = task.name === "readsubagent" ? environment.rustSymbols.toolFor(cwd) : undefined;
-		const defaults = [...ROLE_TOOLS[task.name]];
-		if (rustTool) defaults.push(rustTool.name);
-		if (allowDebugging) defaults.push("debuggersubagent");
-		const tools = settingsManager.getDefaultTools(defaults) ?? defaults;
-		// Modifiers resolve exact names first. A remaining wildcard must not undo an explicit removal.
-		const canDebug =
-			allowDebugging &&
-			!createToolNameMatcher(environment.excludedTools ?? [])("debuggersubagent") &&
-			(tools.includes("debuggersubagent") ||
-				(createToolNameMatcher(tools)("debuggersubagent") &&
-					!settingsManager.getSettings().defaultTools?.includes("-debuggersubagent")));
-		const instructions = isImplementation ? getImplementationInstructions(canDebug) : task.instructions;
-		const services = await loadSubagentProfile(
-			{
-				...profile,
-				instructions,
-				queuedRuntime: environment.takeQueuedRuntime?.(),
-				onRuntimeCreated: cleanup
-					? (runtime) => {
-							cleanup.flush = () => runtime.settleCredentialWrites();
-						}
-					: undefined,
-			},
-			settingsManager,
-		);
-		const { agentDir, modelRuntime } = services;
-		if (environment.blockToolImages) settingsManager.applyOverrides({ images: { blockImages: true } });
-		const model = selectModel(
-			task.name,
-			getSubagentModels(task.name, modelRuntime),
-			settingsManager,
-			readProjectModel(environment.cwd, task.name),
-			environment.model,
-		);
+		const research = task.name === "sidetask";
+		const { services, tools, canDebug, rustTool } = research
+			? await task.load(signal, track)
+			: await loadSpecialist(task, environment, cwd, signal, cleanup ? track : undefined);
+		const { agentDir, modelRuntime, settingsManager, model } = services;
 		const reference = `${model.provider}/${model.id}`;
-		const expected = cleanup ? workerThinking(model, settingsManager) : undefined;
+		const expected = cleanup
+			? "thinkingLevel" in services
+				? services.thinkingLevel
+				: workerThinking(model, settingsManager)
+			: undefined;
 		if (expected) environment.checkProfile?.(reference, expected);
 		activity.selectModel(reference);
 		onProgress?.(activity.snapshot());
@@ -239,7 +366,10 @@ async function executeChild(
 		// Ordinary Pi allowlists implicitly retain deferred MCP tools. These role defaults must not
 		// expose them without explicit selection. Keep explicit tool_search loadouts intact.
 		if (
-			((services.scoutBatching && tools.includes("codemode")) || isImplementation || isDebugger) &&
+			(("scoutBatching" in services && services.scoutBatching && tools.includes("codemode")) ||
+				isImplementation ||
+				isDebugger ||
+				research) &&
 			!tools.includes("tool_search") &&
 			!tools.some((name) => name.startsWith("mcp__"))
 		) {
@@ -262,6 +392,7 @@ async function executeChild(
 		const { provider, id } = model;
 		const { session } = await createAgentSession({
 			subagentHost: "worker",
+			sidetaskWorker: research,
 			workerTaskContext: environment.taskContext,
 			...services,
 			subagentAgentDir: environment.agentDir,
