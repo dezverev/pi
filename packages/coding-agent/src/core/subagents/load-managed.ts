@@ -1,0 +1,42 @@
+import { createRequire } from "node:module";
+import { isBunBinary, isBundledNode } from "../../config.ts";
+import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
+import { selectModel, workerThinking } from "./child.ts";
+import type * as Managed from "./foreground.ts";
+import { subagentName } from "./names.ts";
+import { createRoleRuntime, createSubagentSettings, getSubagentModels, profileFile } from "./profile.ts";
+import { readProjectSubagentModel } from "./project-model.ts";
+import { createSubagentTools } from "./tools.ts";
+
+// Keep the require literal for esbuild and Bun to embed, but don't initialize either
+// managed module until a managed generation is constructed. Node can require ESM
+// synchronously in both the strip-only source tree and the unbundled JS distribution.
+export function loadManaged(): typeof Managed {
+	if (isBundledNode || isBunBinary) return require("./foreground.js");
+	const load = createRequire(import.meta.url);
+	return load(import.meta.url.endsWith(".ts") ? "./foreground.ts" : "./foreground.js");
+}
+
+// Always run roles through the host graph, even when a source loader and native
+// require use different module caches. In particular there is only one role lock.
+function foregroundServices() {
+	return {
+		DEFAULT_THINKING_LEVEL,
+		selectModel,
+		workerThinking,
+		subagentName,
+		createRoleRuntime,
+		createSubagentSettings,
+		getSubagentModels,
+		profileFile,
+		readProjectSubagentModel,
+		createSubagentTools,
+	};
+}
+
+export type ForegroundServices = ReturnType<typeof foregroundServices>;
+
+export function createForegroundDispatch(): Managed.ForegroundDispatch {
+	const { ForegroundDispatch } = loadManaged();
+	return new ForegroundDispatch(foregroundServices());
+}

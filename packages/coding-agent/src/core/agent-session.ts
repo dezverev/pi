@@ -147,13 +147,14 @@ import {
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
 import type { ChildEnvironment } from "./subagents/child.ts";
-import { ForegroundDispatch } from "./subagents/foreground.ts";
+import type { ForegroundDispatch } from "./subagents/foreground.ts";
 import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goal.ts";
 import { reserveImplementation } from "./subagents/implementation.ts";
+import { createForegroundDispatch, loadManaged } from "./subagents/load-managed.ts";
 import { parseSubagentCommand, subagentArgumentHint, subagentName } from "./subagents/names.ts";
 import { configureSubagentModel, configureSubagentThinking, describeSubagentProfile } from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
-import { SubagentTaskManager, type TaskContext } from "./subagents/task-manager.ts";
+import type { SubagentTaskManager, TaskContext } from "./subagents/task-manager.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
 	buildSystemPrompt,
@@ -640,6 +641,7 @@ export class AgentSession {
 	}
 
 	private _newTaskManager(snapshot: SubagentExecutionSnapshot): SubagentTaskManager {
+		const { SubagentTaskManager } = loadManaged();
 		return new SubagentTaskManager(
 			this.sessionId,
 			++this._ownerEpoch,
@@ -4317,7 +4319,7 @@ export class AgentSession {
 		if (!this._baseToolsOverride) {
 			const allowImplementationDebugging =
 				this._isAllowedTool("implementationsubagent") && this.settingsManager.getAllowImplementationDebugging();
-			this._foreground = this._taskManager ? new ForegroundDispatch() : undefined;
+			this._foreground = this._taskManager ? createForegroundDispatch() : undefined;
 			const environment = (): ChildEnvironment => ({
 				agentDir: this._subagentAgentDir,
 				allowImplementationDebugging,
@@ -4333,9 +4335,11 @@ export class AgentSession {
 				appendUsage: (record) => this._appendUsage(record),
 			});
 			const guidance = this.settingsManager.getImplementationGuidance();
+			// SDK callers can retain execute across reloads. Each build owns a distinct registration map.
+			const registration = this._baseToolDefinitions;
 			for (const tool of createSubagentTools(environment, guidance)) {
 				if (this._unloadedSubagents.has(tool.name)) continue;
-				const definition: ToolDefinition =
+				const dispatch: ToolDefinition =
 					this._foreground?.wrap(tool, environment, guidance, () => ({
 						manager: this._taskManager,
 						leafId: this.sessionManager.getLeafId(),
@@ -4343,7 +4347,15 @@ export class AgentSession {
 							this._toolDefinitions.get(tool.name)?.definition === definition &&
 							this.getCallableToolNames().includes(tool.name),
 					})) ?? tool;
-				this._baseToolDefinitions.set(tool.name, definition);
+				const definition: ToolDefinition = {
+					...dispatch,
+					execute: async (...args) => {
+						this._assertRuntimeReady();
+						if (registration !== this._baseToolDefinitions) throw new Error(`Stale ${tool.name} registration`);
+						return dispatch.execute(...args);
+					},
+				};
+				registration.set(tool.name, definition);
 			}
 		}
 

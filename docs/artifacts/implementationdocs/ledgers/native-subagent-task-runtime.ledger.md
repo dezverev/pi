@@ -380,3 +380,37 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:bf2eeea2-b339-4f93-81f2-c5bafdc42fd3:final:94% -->
 2026-12-13 05:02 UTC — Completed. HF_TOKEN unset: root `npm run check` passed (Biome formatted one file); from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-subagents.test.ts` passed 125, skipped 1. Faux nested calls, reload registration/guidance, hard exclusions and queued revocation verified. Only source, suite and ledger above changed. No deviations, remaining work or blockers.
+
+## Stage 1 review repair — stale SDK specialists
+
+<!-- implementationsubagent-confidence:4ece83c8-b182-40cb-be5c-885c588ec70c:initial:92% -->
+2026-12-13 05:04 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Per-build base registration identity and runtime readiness guard support direct and managed revocation. SDK faux suite supports reload, busy and teardown checks plus root check. No blockers.
+
+<!-- implementationsubagent-confidence:4ece83c8-b182-40cb-be5c-885c588ec70c:milestone-1:91% -->
+2026-12-13 05:04 UTC — `packages/coding-agent/src/core/agent-session.ts` now checks runtime readiness and per-build registration identity before native dispatch. Direct calls use no manager lookup. Next verify retained and fresh SDK calls.
+
+<!-- implementationsubagent-confidence:4ece83c8-b182-40cb-be5c-885c588ec70c:milestone-2:91% -->
+2026-12-13 05:05 UTC — Added both mode directions, pre-teardown, managed busy bypass, fresh report and single receipt, shutdown tests in `packages/coding-agent/test/suite/agent-session-subagents.test.ts`. Ready for focused validation.
+
+<!-- implementationsubagent-confidence:4ece83c8-b182-40cb-be5c-885c588ec70c:milestone-3:94% -->
+2026-12-13 05:05 UTC — Supplied HF_TOKEN-unset SDK suite passed 127, skipped 1, including busy owner, retained references, fresh receipts and legacy digest. Root check next.
+
+<!-- implementationsubagent-confidence:4ece83c8-b182-40cb-be5c-885c588ec70c:final:94% -->
+2026-12-13 05:05 UTC — Completed stale SDK specialist repair. Root `env -u HF_TOKEN npm run check` passed without fixes. From `packages/coding-agent`, `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-subagents.test.ts` passed 127, skipped 1. Both reload directions and shutdown verified with faux scout via shared specialist wrapper, not separate stale probes for each role. Only source, suite and ledger above changed. No deviations, remaining work or blockers.
+
+## Stage 1 — Independent cold fallback
+
+<!-- implementationsubagent-confidence:613967fc-85d1-493e-9961-b0a5b2ae0b16:initial:89% -->
+2026-12-13 05:08 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Two synchronous construction sites, existing bundle flags and injectable role functions support isolated lazy loading. Plan cold SDK module-denial probe, focused suites, root check and offline build. Bun unavailable locally; use literal bundled require with existing binary flag.
+
+<!-- implementationsubagent-confidence:613967fc-85d1-493e-9961-b0a5b2ae0b16:milestone-1:88% -->
+2026-12-13 05:09 UTC — `packages/coding-agent/src/core/{agent-session,subagents/{load-managed,foreground}}.ts` now defer both constructors and inject host role/profile functions. Managed graph has only builtin runtime dependencies. Next add separate-process SDK denial and activation checks.
+
+<!-- implementationsubagent-confidence:613967fc-85d1-493e-9961-b0a5b2ae0b16:milestone-2:91% -->
+2026-12-13 05:10 UTC — Added `packages/coding-agent/test/managed-cold-start.test.ts`. Supplied suites plus new test passed 164, skipped 1. Native Node hook blocked managed loads during legacy SDK startup and observed both on reload. Simplify injected type, then run root checks and built SDK probes.
+
+<!-- implementationsubagent-confidence:613967fc-85d1-493e-9961-b0a5b2ae0b16:milestone-3:92% -->
+2026-12-13 05:11 UTC — Inferred service type. Root `npm run check` passed (Biome formatted three files), `npm run build:offline` passed. Node 22.22.3 SDK probes on both dist/index.js and dist/bundle/index.js passed managed → legacy → managed. Bundle emits guarded init_foreground(); compiled Bun input retains literal require. Repeat suites after formatting and smoke CLI.
+
+<!-- implementationsubagent-confidence:613967fc-85d1-493e-9961-b0a5b2ae0b16:final:92% -->
+2026-12-13 05:11 UTC — Completed independent cold fallback. Final HF_TOKEN-unset Vitest run from `packages/coding-agent` (agent-session-subagents, agent-session-runtime, managed-cold-start) passed 164, skipped 1. Both Node CLIs reported 1.9.1. Managed implementation transfers use the same host reservation and factory. Three source files, one test and ledger above only; no entrypoint, dependency or build changes. No deviations or blockers. Bun path checked statically, not executed; standalone release smoke remains separate.

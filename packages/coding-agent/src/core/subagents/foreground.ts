@@ -2,20 +2,20 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
-import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
 import type { ModelRuntime } from "../model-runtime.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
 import type { ToolDef } from "../tools/index.ts";
-import { type ChildEnvironment, selectModel, workerThinking } from "./child.ts";
-import { type SubagentName, subagentName } from "./names.ts";
-import { createRoleRuntime, createSubagentSettings, getSubagentModels, profileFile } from "./profile.ts";
-import { readProjectSubagentModel } from "./project-model.ts";
+import type { ChildEnvironment } from "./child.ts";
+import type { ForegroundServices } from "./load-managed.ts";
+import type { SubagentName } from "./names.ts";
 import type { SubagentTaskManager } from "./task-manager.ts";
-import { createSubagentTools } from "./tools.ts";
+
+export { SubagentTaskManager } from "./task-manager.ts";
 
 // Bind selection inputs synchronously: admission (including the implementation lock) must
 // precede async profile loading. Don't create another runtime or retain credentials.
-function selection(role: SubagentName, cwd: string, env: ChildEnvironment) {
+function selection(services: ForegroundServices, role: SubagentName, cwd: string, env: ChildEnvironment) {
+	const { createSubagentSettings, readProjectSubagentModel, profileFile, DEFAULT_THINKING_LEVEL } = services;
 	const settings = createSubagentSettings({ name: role, cwd, parentAgentDir: env.agentDir });
 	let project: ReturnType<typeof readProjectSubagentModel>;
 	try {
@@ -70,6 +70,11 @@ export class ForegroundDispatch {
 	private readonly calls = new WeakMap<object, { turnId: string; digest: string }>();
 	private runId: string = randomUUID();
 	private goalId?: string;
+	private readonly services: ForegroundServices;
+
+	constructor(services: ForegroundServices) {
+		this.services = services;
+	}
 
 	startRun(goal: boolean): void {
 		this.runId = randomUUID();
@@ -77,7 +82,7 @@ export class ForegroundDispatch {
 	}
 
 	issue({ assistantMessage, toolCall, args }: BeforeToolCallContext): void {
-		if (!subagentName(toolCall.name) || !args || typeof args !== "object") return;
+		if (!this.services.subagentName(toolCall.name) || !args || typeof args !== "object") return;
 		const turnId = this.turns.get(assistantMessage) ?? randomUUID();
 		this.turns.set(assistantMessage, turnId);
 		this.calls.set(args, { turnId, digest: createHash("sha256").update(JSON.stringify(args)).digest("hex") });
@@ -89,6 +94,16 @@ export class ForegroundDispatch {
 		guidance: ImplementationGuidance | undefined,
 		current: () => { manager: SubagentTaskManager | undefined; leafId: string | null; callable: boolean },
 	): ToolDef {
+		const {
+			subagentName,
+			createSubagentSettings,
+			createRoleRuntime,
+			getSubagentModels,
+			readProjectSubagentModel,
+			selectModel,
+			workerThinking,
+			createSubagentTools,
+		} = this.services;
 		const role = subagentName(tool.name)!;
 		return {
 			...tool,
@@ -102,11 +117,11 @@ export class ForegroundDispatch {
 					throw new Error(`Changed ${role} input after validation`);
 				const env = environment();
 				const cwd = resolve(env.cwd, "cwd" in input && typeof input.cwd === "string" ? input.cwd : ".");
-				const { model, thinking, key } = selection(role, cwd, env);
+				const { model, thinking, key } = selection(this.services, role, cwd, env);
 				const recheck = () => {
 					const now = current();
 					if (manager !== now.manager || !now.callable) throw new Error(`${role} is no longer callable`);
-					if (selection(role, cwd, environment()).key !== key)
+					if (selection(this.services, role, cwd, environment()).key !== key)
 						throw new Error(`${role} profile changed after admission`);
 				};
 				let queuedRuntime: ModelRuntime | undefined;

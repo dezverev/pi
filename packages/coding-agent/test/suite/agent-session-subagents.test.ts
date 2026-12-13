@@ -245,6 +245,47 @@ describe("built-in subagents", () => {
 		expect(session.messages).toEqual([]);
 	});
 
+	bothModes("reload from %s revokes retained SDK specialists before dispatch", async (mode) => {
+		const run = await start({ mode });
+		const { session } = run;
+		const scout = () => session.agent.state.tools.find((tool) => tool.name === "readsubagent")!;
+		const retained = scout();
+		const args = { question: "Locate config" };
+		const next = mode === "legacy" ? "managed" : "legacy";
+		await session.subagentExecutionStatus(next);
+		await session.reload({
+			beforeTeardown: async () => {
+				await expect(retained.execute("transition", args)).rejects.toThrow(/reload/i);
+			},
+		});
+		const transport = registerFauxProvider({ api: run.faux.api, models: run.models });
+		try {
+			const respond = vi.fn(() => fauxAssistantMessage("fresh report"));
+			transport.setResponses([respond]);
+			const usage = vi.spyOn(session.sessionManager, "appendUsage");
+			await expect(retained.execute("stale", args)).rejects.toThrow("Stale readsubagent registration");
+			expect(respond).not.toHaveBeenCalled();
+			expect(usage).not.toHaveBeenCalled();
+			const fresh = scout();
+			const result = fresh.execute("fresh", args);
+			if (next === "managed") {
+				const manager = session.subagentTaskManager!;
+				expect(manager.busy).toBe(true);
+				await expect(retained.execute("bypass", args)).rejects.toThrow("Stale readsubagent registration");
+				expect(manager.list()).toMatchObject([{ callId: "fresh" }]);
+			} else expect(session.subagentTaskManager).toBeUndefined();
+			expect(contentText((await result).content)).toContain("fresh report");
+			const closed = session.shutdown();
+			await expect(fresh.execute("closing", args)).rejects.toThrow("Session closed");
+			await closed;
+			await expect(fresh.execute("closed", args)).rejects.toThrow("Session closed");
+			expect(respond).toHaveBeenCalledTimes(1);
+			expect(usage).toHaveBeenCalledTimes(1);
+		} finally {
+			transport.unregister();
+		}
+	});
+
 	test("busy foreground owner vetoes mode and concurrency saves without cancellation", async () => {
 		const { session } = await start({ mode: "managed" });
 		const notify = vi.fn();
