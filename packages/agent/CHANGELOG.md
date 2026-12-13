@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added tool-batch failure and termination details to `finishTurn`. Hosts can defer input selection while waiting for work and stop a deferred turn without consuming queued input.
+- Added `isolateToolCalls` to protect provider arguments from event listeners and `onInvalidToolCall` to observe rejected calls before execution.
+
 ## [1.9.1] - 2026-12-12
 
 ## [1.9.0] - 2026-12-12

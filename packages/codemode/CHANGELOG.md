@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `opaqueReturnField` for tools that issue a private handle. The host receives the underlying value only when the script returns that exact handle, not when it prints or copies it.
+
 ## [1.9.1] - 2026-12-12
 
 ## [1.9.0] - 2026-12-12

@@ -8,6 +8,10 @@
 - **[Sidetask](docs/subagents.md#sidetask):** In managed mode, opt in via `/settings` and `/reload` for independent read-only assignments. `/sidetask run` uses explicit text. Model calls can share selected dialogue. Separately enable context forking to share a verified request snapshot via `/sidetask fork` or the tool.
 - **[Managed foreground subagents](docs/subagents.md#execution-mode):** Opt in with `/subagents mode managed` and `/reload` to limit concurrent specialist calls per session. Direct execution remains the default.
 
+### Fixed
+
+- Fixed a race where quitting during session replacement could leave a new session running or exit before refreshed credentials were saved.
+
 ## [1.9.1] - 2026-12-12
 
 ### New Features

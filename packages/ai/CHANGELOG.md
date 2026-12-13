@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `isTrustedTextDispatch` and `trustedOpenAICompletions` to the compatibility API so hosts can distinguish known stream implementations from replacements registered under the same API name.
+
 ## [1.9.1] - 2026-12-12
 
 ## [1.9.0] - 2026-12-12
