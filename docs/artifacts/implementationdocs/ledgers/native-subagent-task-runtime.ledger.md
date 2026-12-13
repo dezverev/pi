@@ -995,3 +995,37 @@ Complementary existing tests in the changed suite: live scout model/progress and
 2026-12-13 08:43 UTC — Root check passed; 266 passed, one skipped including first truncated task, explicit end, required cancellation and optional sibling preservation. Separate sibling release for direct drain-isolation proof, then final validation.
 <!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:final:93% -->
 2026-12-13 08:44 UTC — Completed low-level polling guard. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed without fixes; packages/coding-agent Vitest suite/agent-session-{subagents,boundaries,queue} passed 266, one skipped. Optional sibling still running after required drain verified. Real codemode, faux sends and delayed cache-drain barrier, not live replay. Seven source/test files above and ledger only. No deviations or blockers; `TaskTools.notVerifiedReason` available for later settlement. No activation, final-answer or goal-receipt work.
+
+## 3b — Required task settlement
+<!-- implementationsubagent-confidence:c38e7c0d-2dd7-47b2-a625-ded39f47d9f0:initial:88% -->
+2026-12-13 08:46 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing run loop, poll wake, commit and visible proofs support a single settlement gate with real faux request counts and isolated focused validation. Private activation only.
+<!-- implementationsubagent-confidence:c38e7c0d-2dd7-47b2-a625-ded39f47d9f0:milestone-1:87% -->
+2026-12-13 08:48 UTC — `packages/coding-agent/src/core/{agent-session,subagents/task-tools}.ts` track committed IDs through retention, park, remind and gate review/outcome. Next exercise private real-session requests, adapt intentionally cross-run retrieval fixtures to optional launches and verify queue behavior.
+<!-- implementationsubagent-confidence:c38e7c0d-2dd7-47b2-a625-ded39f47d9f0:milestone-2:87% -->
+2026-12-13 08:50 UTC — `packages/coding-agent/test/suite/agent-session-subagents.test.ts` added deferred wake, exact send counts, sticky failure and goal probes. Cross-run fixtures now optional; poll wake tests include ignored reminder. Ready for isolated checks.
+<!-- implementationsubagent-confidence:c38e7c0d-2dd7-47b2-a625-ded39f47d9f0:milestone-3:92% -->
+2026-12-13 08:50 UTC — Isolated supplied Vitest trio 278 passed, one skipped. Root npm run check passed (formatted three). Strengthen blocked/cancelled mixed-result and ignored-reminder checks, then repeat both.
+<!-- implementationsubagent-confidence:c38e7c0d-2dd7-47b2-a625-ded39f47d9f0:milestone-4:91% -->
+2026-12-13 08:51 UTC — Extracted parking loop, denied extension override of unsatisfied obligations and added mixed blocked/cancelled verdicts and transport retry. Rechecking isolated suites and root.
+<!-- implementationsubagent-confidence:c38e7c0d-2dd7-47b2-a625-ded39f47d9f0:milestone-5:92% -->
+2026-12-13 08:52 UTC — Isolated trio 281 passed, one skipped. Root check passed (formatted three); injected worker verdicts plus successful scout and retry counts verified. Add queued review invalidation with later redaction for final evidence.
+<!-- implementationsubagent-confidence:c38e7c0d-2dd7-47b2-a625-ded39f47d9f0:milestone-6:93% -->
+2026-12-13 08:53 UTC — Isolated trio 282 passed, one skipped including steering during review, subsequent redaction and no stale approval. Root check passed (formatted suite). Final post-format repeat.
+<!-- implementationsubagent-confidence:c38e7c0d-2dd7-47b2-a625-ded39f47d9f0:final:93% -->
+2026-12-13 08:53 UTC — Completed required settlement. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; packages/coding-agent Vitest suite/agent-session-{subagents,boundaries,queue} again 282 passed, one optional skip. Real sessions with faux sends, deferred hooks and injected blocked/cancelled worker verdicts verify park, queue, retry, drain, visibility, review and outcome ordering. Two sources, suite and ledger only. No deviations/blockers. Role evidence progress and public activation remain separate.
+
+## 3b — Goal evidence integration
+<!-- implementationsubagent-confidence:b4b8ffaf-1586-4213-9711-8ec6fc713823:initial:88% -->
+2026-12-13 08:55 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing visible proofs, run identity and goal checkpoints support bounded role receipts and review invalidation. Private faux goal fixture and isolated root check available.
+<!-- implementationsubagent-confidence:b4b8ffaf-1586-4213-9711-8ec6fc713823:milestone-1:87% -->
+2026-12-13 08:57 UTC — `packages/coding-agent/src/core/{agent-session,subagents/{goal,task-tools}}.ts` now scope request digests and outer control entries, project exact receipts, invalidate changed review inputs. Next exercise real goals and reviewer prompts.
+<!-- implementationsubagent-confidence:b4b8ffaf-1586-4213-9711-8ec6fc713823:milestone-2:87% -->
+2026-12-13 08:58 UTC — `packages/coding-agent/test/suite/agent-session-subagents.test.ts` new subset 10 passed, discard fixture stopped before review: launch+status then discarded retrieval correctly trips second empty poll (task-tools.ts:304). Seed discarded optional report before goal instead.
+<!-- implementationsubagent-confidence:b4b8ffaf-1586-4213-9711-8ec6fc713823:milestone-3:87% -->
+2026-12-13 08:58 UTC — Adjusted discard fixture. Root check formatted four files; TS2322 at suite:4382 on inferred optional undefined keys in union. Explicitly type fixture JSON record and rerun.
+<!-- implementationsubagent-confidence:b4b8ffaf-1586-4213-9711-8ec6fc713823:milestone-4:91% -->
+2026-12-13 08:59 UTC — Corrected fixture. Full isolated suite 248 passed, one skip. Strengthen changed-request, optional blocked and no-report coverage, then repeat focused and root checks.
+<!-- implementationsubagent-confidence:b4b8ffaf-1586-4213-9711-8ec6fc713823:milestone-5:92% -->
+2026-12-13 09:01 UTC — Empty/cancelled outcomes no longer count as reports. Root check passed (formatted three); isolated suite 251 passed, one skip including request identity and blocked markers. Add explicit optional idle-goal regression before final checks.
+<!-- implementationsubagent-confidence:b4b8ffaf-1586-4213-9711-8ec6fc713823:final:93% -->
+2026-12-13 09:01:50 UTC — Completed goal integration. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted suite); packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-subagents.test.ts` passed 252, one optional skip. Real faux sessions, codemode and injected gate outcomes verify dedup, visibility, review invalidation, off and optional idle, normal goals unchanged. Three core files, suite and ledger above only. No deviations, blockers or remaining work for this piece; activation separate.

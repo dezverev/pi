@@ -256,6 +256,7 @@ export type AgentSessionEvent =
 			messages: AgentMessage[];
 			willRetry: boolean;
 	  }
+	| ReturnType<TaskTools["outcome"]>
 	| { type: "agent_settled"; aborted: boolean }
 	| {
 			type: "queue_update";
@@ -497,6 +498,7 @@ export class AgentSession {
 
 	private _foreground?: ForegroundDispatch;
 	private _taskTools?: TaskTools;
+	private _settlementPark?: AbortController;
 	private _taskTargetCollisions?: Set<string>;
 	private _taskBatches?: WeakMap<object, Map<string, { nested: boolean; closed: boolean }>>;
 	private _pendingTaskTurn?: AssistantMessage;
@@ -1345,6 +1347,24 @@ export class AgentSession {
 		}
 	}
 
+	/** The low-level agent has ended, but the session still owns the run. */
+	private async _parkForSettlement(tasks: TaskTools, goal?: GoalRun): Promise<void> {
+		const park = new AbortController();
+		this._settlementPark = park;
+		try {
+			while (
+				!park.signal.aborted &&
+				!goal?.signal.aborted &&
+				!this.agent.hasQueuedMessages() &&
+				tasks.liveRequired.length
+			) {
+				await this._parkTaskPoll(tasks, park.signal);
+			}
+		} finally {
+			this._settlementPark = undefined;
+		}
+	}
+
 	private _installAgentBoundaryHooks(): void {
 		const previousFinishTurn = this.agent.finishTurn;
 		this.agent.finishTurn = async (turn, signal) => {
@@ -2027,6 +2047,7 @@ export class AgentSession {
 	}
 
 	private _abortForDisposal(): void {
+		this._settlementPark?.abort();
 		this._manualSidetask?.abort();
 		if (this._shutdownDrain) {
 			if (this._isAgentRunActive) this._agentRunAbortRequested = true;
@@ -2600,6 +2621,8 @@ export class AgentSession {
 		// The run records the loadout in the transcript; restored tools that did not register by now
 		// are dropped, so a tool that never registers does not stay pending.
 		this._pendingToolNames.clear();
+		const tasks = this._taskTools;
+		let answer = false;
 		try {
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
@@ -2610,11 +2633,53 @@ export class AgentSession {
 					continue;
 				}
 				if (this._agentRunAbortRequested) break;
-				if (this._taskTools?.notVerifiedReason) break;
-				if (!(await this._runBeforeSettleBoundary())) {
+				if (tasks?.notVerifiedReason) break;
+				if (tasks?.hasRequirements) {
+					if (tasks.liveRequired.length) await this._parkForSettlement(tasks, goal);
+					if (this._agentRunAbortRequested) break;
+					if (this.agent.hasQueuedMessages()) {
+						await this.agent.continue();
+						continue;
+					}
+					if (goal?.signal.aborted) {
+						tasks.notVerifiedReason = "goal_off";
+						break;
+					}
+					const ids = tasks.takeReminder();
+					if (ids.length) {
+						this._appendCustomMessage(
+							{
+								role: "custom",
+								customType: "subagent_task_reminder",
+								display: false,
+								details: undefined,
+								content: `Retrieve required reports with task_result before answering: ${ids.join(", ")}`,
+								timestamp: Date.now(),
+							},
+							true,
+						);
+						if (this._agentRunAbortRequested || goal?.signal.aborted) break;
+						await this.agent.continue();
+						continue;
+					}
+					// A pre-settle extension cannot extend an ignored retrieval reminder.
+					if (!tasks.allReportsVisible) break;
+					answer =
+						response?.stopReason === "stop" &&
+						response.content.some((b) => b.type === "text" && b.text.trim().length > 0);
+				}
+				const extend = await this._runBeforeSettleBoundary();
+				if (
+					tasks?.hasRequirements &&
+					!this.agent.hasQueuedMessages() &&
+					(goal?.signal.aborted || tasks.outcome(false, answer).outcome !== "verified")
+				)
+					break;
+				if (!extend && !(tasks?.hasRequirements && this.agent.hasQueuedMessages())) {
 					if (!goal || !response || !(await this._continueGoal(goal, priorLeaf, response))) break;
 				}
-				if (this._agentRunAbortRequested) break;
+				if (this._agentRunAbortRequested || (goal?.signal.aborted && !this.agent.hasQueuedMessages())) break;
+				answer = false;
 				await this.agent.continue();
 			}
 		} catch (error) {
@@ -2634,6 +2699,13 @@ export class AgentSession {
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
+			if (tasks) {
+				if (goal?.signal.aborted && tasks.guarded) tasks.notVerifiedReason ??= "goal_off";
+				this._emit(
+					tasks.outcome(this._agentRunAbortRequested || tasks.notVerifiedReason === "aborted", answer),
+					true,
+				);
+			}
 			if (goal?.signal === this._goalController?.signal) this._goalController = undefined;
 			await this._emitAgentSettled();
 		}
@@ -2744,16 +2816,24 @@ export class AgentSession {
 		this._extensionUIContext?.notify("Checking the goal with three vetting agents…", "info");
 		const controller = new AbortController();
 		this._goalReviewController = controller;
+		// Reviewer usage receipts can advance the leaf, but new work or edits supersede the decision.
+		const reviewBoundary = this._taskTools?.guarded ? this.sessionManager.getBranch().length : undefined;
 		let decision: Awaited<ReturnType<typeof reviewGoal>> | Error;
 		try {
-			decision = await reviewGoal(goal, this.sessionManager, priorLeaf, {
-				assistantMessage: response,
-				tools: this._getCallableTools(),
-				context: { messages: this.messages, tools: this.agent.state.tools },
-				beforeToolCall: (context) => this._beforeToolCall(context),
-				afterToolCall: (context) => this._afterToolCall(context),
-				signal: AbortSignal.any([goal.signal, controller.signal]),
-			});
+			decision = await reviewGoal(
+				goal,
+				this.sessionManager,
+				priorLeaf,
+				{
+					assistantMessage: response,
+					tools: this._getCallableTools(),
+					context: { messages: this.messages, tools: this.agent.state.tools },
+					beforeToolCall: (context) => this._beforeToolCall(context),
+					afterToolCall: (context) => this._afterToolCall(context),
+					signal: AbortSignal.any([goal.signal, controller.signal]),
+				},
+				this._taskTools,
+			);
 		} catch (error) {
 			decision = error instanceof Error ? error : new Error(String(error));
 		} finally {
@@ -2763,6 +2843,17 @@ export class AgentSession {
 		while (this._goalInputs.size > 0) await Promise.allSettled(this._goalInputs);
 		if (this.agent.hasQueuedMessages()) return true;
 		if (goal.signal.aborted || controller.signal.aborted) return false;
+		if (
+			reviewBoundary !== undefined &&
+			this.sessionManager
+				.getBranch()
+				.slice(reviewBoundary)
+				.some((entry) => entry.type === "context_edit" || entry.type === "compaction" || entry.type === "message")
+		) {
+			this._taskTools!.notVerifiedReason ??= "goal_review_superseded";
+			return false;
+		}
+		if (this._taskTools?.hasRequirements && this._taskTools.outcome(false, true).outcome !== "verified") return false;
 		if (!(decision instanceof Error) && decision.status === "done") {
 			this._extensionUIContext?.notify("Goal complete: all three vetting agents approved.", "info");
 			return false;
@@ -3701,6 +3792,7 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
+		this._settlementPark?.abort();
 		this._manualSidetask?.abort();
 		this._goalController?.abort();
 		if (this._isAgentRunActive) {

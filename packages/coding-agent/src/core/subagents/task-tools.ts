@@ -132,6 +132,19 @@ function intact(result: Projection | undefined, text: string) {
 	);
 }
 
+function goalDigest(value: unknown) {
+	const json = JSON.stringify(value, (_, item) =>
+		item && typeof item === "object" && !Array.isArray(item)
+			? Object.fromEntries(
+					Object.keys(item)
+						.sort()
+						.map((key) => [key, item[key]]),
+				)
+			: item,
+	);
+	return createHash("sha256").update(json).digest("hex");
+}
+
 /** One per generation. The host owns outer-call keys, never the script or model. */
 export class TaskTools {
 	readonly definitions: ToolDef[];
@@ -143,6 +156,11 @@ export class TaskTools {
 	>();
 	private run?: string;
 	private launches = 0;
+	// Retention can evict acknowledged reports before the parent run finishes.
+	private readonly required = new Map<
+		string,
+		{ reminded: boolean; terminal?: Pick<TaskStatus, "state" | "reason"> }
+	>();
 	/** Latest task batch only. Delivery candidates do not acknowledge reports. */
 	lastBatch?: TaskBatchSummary;
 	private pending: Delivery[] = [];
@@ -157,10 +175,16 @@ export class TaskTools {
 	/** Sticky until a fresh parent run, including across retries and agent.continue(). */
 	notVerifiedReason?: string;
 
+	private readonly goalRequests = new Map<string, string>();
+	private readonly controlEntries = new Set<string>();
+
 	beginRun(runId: string) {
+		this.goalRequests.clear();
+		this.controlEntries.clear();
 		this.run = runId;
 		this.lastBatch = undefined;
 		this.launches = 0;
+		this.required.clear();
 		this.notVerifiedReason = undefined;
 		this.usedControls = false;
 		this.evidence.clear();
@@ -176,6 +200,43 @@ export class TaskTools {
 
 	get guarded() {
 		return this.usedControls;
+	}
+
+	get hasRequirements() {
+		return this.required.size > 0;
+	}
+
+	get allReportsVisible() {
+		return [...this.required.keys()].every((id) => this.visible.has(id));
+	}
+
+	/** At most one continuation for each outstanding group. A later launch
+	 * cannot buy another reminder for an ignored or redacted report. */
+	takeReminder() {
+		const missing = [...this.required].filter(([id]) => !this.visible.has(id));
+		if (missing.some(([, item]) => item.reminded || item.terminal)) return [];
+		return missing.map(([id, item]) => {
+			item.reminded = true;
+			return id;
+		});
+	}
+
+	outcome(aborted: boolean, answer: boolean) {
+		const reasons: string[] = [];
+		if (this.notVerifiedReason) reasons.push(this.notVerifiedReason);
+		for (const [id, item] of this.required) {
+			const status = item.terminal ?? this.host.manager.status(id);
+			if (status?.state !== "completed")
+				reasons.push(`${id}: ${status?.state ?? "unavailable"}${status?.reason ? ` (${status.reason})` : ""}`);
+			if (!this.visible.has(id)) reasons.push(`${id}: ${item.terminal ? "evidence_removed" : "unacknowledged"}`);
+		}
+		if (this.hasRequirements && !answer) reasons.push("missing_final_answer");
+		const outcome: "aborted" | "not_verified" | "verified" = aborted
+			? "aborted"
+			: reasons.length
+				? "not_verified"
+				: "verified";
+		return { type: "task_run_outcome" as const, runId: this.run!, outcome, ids: [...this.required.keys()], reasons };
 	}
 
 	get liveRequired() {
@@ -268,6 +329,47 @@ export class TaskTools {
 		return this.visible.get(id);
 	}
 
+	/** Read only the exact acknowledged block, never manager details or a script preview. */
+	goalEvidence(projection: SessionProjection) {
+		this.project(projection);
+		const reports = new Map<
+			string,
+			{
+				signature: string;
+				hasReport: boolean;
+				visual?: string;
+				gate: {
+					role: string;
+					state: string;
+					status?: string;
+					handoffAccepted?: boolean;
+					blind?: boolean;
+					complete?: boolean;
+				};
+			}
+		>();
+		for (const d of this.visible.values()) {
+			const request = this.goalRequests.get(d.id);
+			if (!request || d.runId !== this.run) continue;
+			const result = projection.entries.find((entry) => entry.sourceEntry.id === d.entryId)?.messages[0];
+			const block = result?.role === "toolResult" && result.content[d.block];
+			if (!block || block.type !== "text") continue;
+			const { role, state, reason, value } = JSON.parse(block.text);
+			const text = value?.content?.map((part: { text: string }) => part.text).join("\n");
+			const { status, handoffAccepted, blind, complete } = value?.gates ?? {};
+			const gate = { role, state, status, handoffAccepted, blind, complete };
+			const structured = value?.structuredContent;
+			if (role === "implementationsubagent" && structured) delete structured.confidenceRunId;
+			reports.set(d.entryId, {
+				gate,
+				hasReport: Boolean(text?.trim()) && state !== "cancelled",
+				signature: goalDigest([request, gate, reason, value?.content, structured]),
+				visual: role === "visual-critic" ? text : undefined,
+			});
+		}
+		return { reports, controls: this.controlEntries, names: new Set(this.definitions.map((tool) => tool.name)) };
+	}
+
 	get trackingEvidence() {
 		return this.visible.size > 0 || this.pending.length > 0;
 	}
@@ -312,11 +414,14 @@ export class TaskTools {
 					const p = byEntry.get(d.entryId);
 					return p?.sha256 === d.sha256 && p.block === d.block && p.toolCallId === d.toolCallId;
 				};
-				for (const d of previous) if (!proven(d) || !manager.status(d.id)) this.visible.delete(d.id);
+				for (const d of previous)
+					if (!proven(d) || (!this.required.has(d.id) && !manager.status(d.id))) this.visible.delete(d.id);
 				if (!successful) return;
 				for (const d of candidates) {
 					const status = manager.status(d.id);
 					if (!status || this.host.currentRun() !== d.runId || !proven(d)) continue;
+					const item = this.required.get(d.id);
+					if (item) item.terminal = { state: status.state, reason: status.reason };
 					if (!status.acknowledged) {
 						manager.acknowledge(d.id);
 						this.progress++;
@@ -471,6 +576,7 @@ export class TaskTools {
 			}
 			this.launches++;
 			operation.ticket = ticket;
+			if (current.goalId === outer.runId) this.goalRequests.set(ticket.id, goalDigest(request));
 			operation.ids = [ticket.id];
 			return response({ id: ticket.id, role, state: "reserved", required }, operation);
 		}
@@ -551,6 +657,7 @@ export class TaskTools {
 	persist(key: object, entryId: string, message: ToolResultMessage) {
 		const outer = this.calls.get(key);
 		const op = outer?.selected;
+		if (outer?.operations.size) this.controlEntries.add(entryId);
 		if (
 			outer &&
 			op?.block &&
@@ -659,6 +766,7 @@ export class TaskTools {
 			if (!current) throw new Error("Task unavailable");
 			this.authorize(outer, op.name, op.ticket ? current.role : undefined);
 			op.ticket?.commit();
+			if (op.ticket && current.required && outer.runId === this.run) this.required.set(id, { reminded: false });
 			op.ticket = undefined;
 			return { id, outerId, callId: op.callId, runId: outer.runId, name: op.name, ...op.block };
 		} finally {

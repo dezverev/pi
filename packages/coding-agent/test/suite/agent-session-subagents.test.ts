@@ -1451,6 +1451,7 @@ describe("built-in subagents", () => {
 
 	const taskNames = ["task_start", "task_status", "task_wait", "task_cancel", "task_result"];
 	const launch = { role: "readsubagent", request: { question: "original" } };
+	const optionalLaunch = { ...launch, required: false };
 	function taskSession(extensions: InlineExtension[] = [], tools = [...taskNames, "readsubagent"]) {
 		const factory = vi
 			.spyOn(AgentSession.prototype as unknown as { _backgroundToolsEnabled(): boolean }, "_backgroundToolsEnabled")
@@ -1600,6 +1601,204 @@ describe("built-in subagents", () => {
 		expect(taskTools(run.session).notVerifiedReason).toBe("repeated_empty_task_controls");
 	});
 
+	function settlements(session: AgentSession) {
+		const events: (ReturnType<TaskTools["outcome"]> | "settled")[] = [];
+		session.subscribe((event) => {
+			if (event.type === "task_run_outcome") events.push(event);
+			if (event.type === "agent_settled") events.push("settled");
+		});
+		return events;
+	}
+
+	test.each(["ignore", "steer", "followUp", "abort", "goal off", "optional", "length", "cancel"] as const)(
+		"required settlement after early stop: %s",
+		async (wake) => {
+			const release = Promise.withResolvers<void>();
+			const run = await taskSession(
+				[
+					(pi) => {
+						pi.on("tool_call", async (event, ctx) => {
+							if (event.toolName !== "readsubagent") return;
+							ctx.signal?.addEventListener("abort", () => release.resolve(), { once: true });
+							await release.promise;
+							return { block: true, reason: "blocked by fixture" };
+						});
+					},
+				],
+				[...taskNames, "readsubagent", "vettingagents"],
+			);
+			const { session } = run;
+			const manager = session.subagentTaskManager!;
+			const events = settlements(session);
+			const requests = parentRequests(session);
+			const parked = Promise.withResolvers<void>();
+			const warmer = (session as unknown as { _cacheWarmer: { drain(): Promise<void> } })._cacheWarmer;
+			vi.spyOn(warmer, "drain").mockImplementationOnce(async () => parked.resolve());
+			const user = wake === "steer" || wake === "followUp";
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_start", wake === "optional" ? optionalLaunch : launch)], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("early", { stopReason: wake === "length" ? "length" : "stop" }),
+				...(user
+					? [
+							() => {
+								release.resolve();
+								return fauxAssistantMessage("second early");
+							},
+						]
+					: []),
+				fauxAssistantMessage("ignored reminder"),
+			]);
+			const running = session.prompt(wake === "goal off" ? "/goal work" : "launch");
+			try {
+				if (wake !== "optional" && wake !== "length") {
+					await parked.promise;
+					await new Promise((resolve) => setImmediate(resolve));
+					expect(requests).toHaveBeenCalledTimes(2);
+					expect(events).toEqual([]);
+					expect(session.isIdle).toBe(false);
+					if (user) await session[wake]("priority input");
+					else if (wake === "abort") await session.abort();
+					else if (wake === "goal off") await session.prompt("/goal off");
+					else if (wake === "cancel") manager.cancel(manager.list()[0].id);
+					else release.resolve();
+				}
+				await running;
+				await session.waitForIdle();
+				const [task] = manager.list();
+				expect(manager.busy).toBe(wake === "optional" || wake === "goal off");
+				const reminder = user || wake === "ignore" || wake === "cancel";
+				expect(requests).toHaveBeenCalledTimes(user ? 4 : reminder ? 3 : 2);
+				if (user) {
+					const third = JSON.stringify(requests.mock.calls[2][1].messages);
+					expect(third).toContain("priority input");
+					expect(third).not.toContain("Retrieve required reports");
+				}
+				if (reminder)
+					expect(JSON.stringify(requests.mock.calls.at(-1)![1].messages)).toContain("Retrieve required reports");
+				expect(events).toEqual([
+					expect.objectContaining({
+						runId: task.runId,
+						ids: wake === "optional" ? [] : [task.id],
+						outcome: wake === "abort" ? "aborted" : wake === "optional" ? "verified" : "not_verified",
+					}),
+					"settled",
+				]);
+				if (wake === "cancel" || wake === "abort" || wake === "length") expect(task.state).toBe("cancelled");
+			} finally {
+				release.resolve();
+				await manager.drain();
+			}
+			expect(events).toHaveLength(2);
+		},
+	);
+
+	test.each(["answer", "empty", "failed", "blocked", "cancelled", "redacted", "retry", "stale"] as const)(
+		"requires visible acknowledgment and answer before goal review: %s",
+		async (kind) => {
+			let reviews = 0;
+			const run = await taskSession(
+				[
+					(pi) => {
+						pi.on("tool_call", async (event) => {
+							if (event.toolName === "vettingagents") reviews++;
+							if (event.toolName === "readsubagent" && event.parentToolCallId === "fail")
+								return { block: true, reason: "fixture failure" };
+						});
+						if (kind === "stale")
+							pi.on("tool_result", async (event) => {
+								if (event.toolName === "vettingagents" && reviews === 1)
+									await session.steer("updated goal input");
+							});
+						if (kind === "redacted" || kind === "stale")
+							pi.on("context", async (event) => {
+								if (kind === "stale" && !reviews) return;
+								for (const m of event.messages)
+									if (m.role === "toolResult" && m.toolName === "task_result") m.content = [];
+							});
+					},
+				],
+				[...taskNames, "readsubagent", "vettingagents"],
+			);
+			const { session } = run;
+			const manager = session.subagentTaskManager!;
+			const events = settlements(session);
+			const requests = parentRequests(session);
+			const prepare = session.agent.prepareNextTurnWithContext!;
+			session.agent.prepareNextTurnWithContext = async (...args) => {
+				await manager.drain();
+				return prepare(...args);
+			};
+			const calls = [fauxToolCall("task_start", launch, { id: "ok" })];
+			if (kind === "blocked" || kind === "cancelled") {
+				// Inject a worker verdict at the manager seam, leaving admission, retrieval
+				// and the unrelated successful scout on their normal session paths.
+				const reserve = manager.reserve.bind(manager);
+				vi.spyOn(manager, "reserve").mockImplementationOnce((request, required) =>
+					reserve(
+						{
+							...request,
+							execute: async (ctx) => {
+								if (kind === "cancelled") manager.cancel(ctx.id);
+								return { state: "blocked", value: null, reason: "missing_input" };
+							},
+						},
+						required,
+					),
+				);
+			}
+			if (kind === "failed" || kind === "blocked" || kind === "cancelled")
+				calls.unshift(fauxToolCall("task_start", launch, { id: kind === "failed" ? "fail" : kind }));
+			run.setResponses([
+				fauxAssistantMessage(calls, { stopReason: "toolUse" }),
+				fauxAssistantMessage("worker report"),
+				...(kind === "retry"
+					? [fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" })]
+					: []),
+				fauxAssistantMessage("too early"),
+				() =>
+					fauxAssistantMessage(
+						manager.list().map((t) => fauxToolCall("task_result", { id: t.id })),
+						{ stopReason: "toolUse" },
+					),
+				fauxAssistantMessage(kind === "empty" ? "   " : "finished"),
+				...Array.from({ length: 3 }, () =>
+					fauxAssistantMessage(JSON.stringify({ verdict: "DONE", findings: [], verificationGaps: [] })),
+				),
+				...(kind === "stale" ? [fauxAssistantMessage("revised answer")] : []),
+			]);
+			await session.prompt("/goal verify results");
+			const verified = kind === "answer" || kind === "retry";
+			expect(requests).toHaveBeenCalledTimes(kind === "retry" || kind === "stale" ? 5 : 4);
+			if (kind === "stale")
+				expect(JSON.stringify(requests.mock.calls[4][1].messages)).toContain("updated goal input");
+			if (kind === "retry")
+				expect(JSON.stringify(requests.mock.calls[2][1].messages)).not.toContain("Retrieve required reports");
+			expect(reviews).toBe(verified || kind === "stale" ? 1 : 0);
+			const tasks = manager.list().filter((t) => t.detached);
+			expect(tasks.map((t) => t.acknowledged)).toEqual(calls.map(() => kind !== "redacted"));
+			expect(events).toEqual([
+				expect.objectContaining({
+					outcome: verified ? "verified" : "not_verified",
+					ids: tasks.map((t) => t.id),
+				}),
+				"settled",
+			]);
+			if (!verified)
+				expect(JSON.stringify(events)).toContain(
+					kind === "stale"
+						? "evidence_removed"
+						: kind === "empty"
+							? "missing_final_answer"
+							: kind === "redacted"
+								? "unacknowledged"
+								: `: ${kind}`,
+				);
+			if (calls.length === 2) expect(tasks.map((t) => t.state)).toEqual([kind, "completed"]);
+		},
+	);
+
 	test.each(["complete", "steer", "followUp", "abort", "cancel", "goal off"] as const)(
 		"parks after one live poll, drains cache and wakes on %s",
 		async (wake) => {
@@ -1637,7 +1836,11 @@ describe("built-in subagents", () => {
 								stopReason: "toolUse",
 							})
 						: poll("live"),
-				fauxAssistantMessage("ready"),
+				() => {
+					release.resolve();
+					return fauxAssistantMessage("ready");
+				},
+				fauxAssistantMessage("ignored reminder"),
 			]);
 			const running = session.prompt(wake === "goal off" ? "/goal launch" : "launch");
 			try {
@@ -1659,7 +1862,7 @@ describe("built-in subagents", () => {
 				drained.resolve();
 				await running;
 				await abort;
-				expect(requests).toHaveBeenCalledTimes(wake === "abort" || wake === "goal off" ? 2 : 3);
+				expect(requests).toHaveBeenCalledTimes(wake === "abort" || wake === "goal off" ? 2 : 4);
 				if (wake === "goal off") {
 					expect(taskTools(session).notVerifiedReason).toBe("goal_off");
 					expect(manager.busy).toBe(true);
@@ -1905,7 +2108,7 @@ describe("built-in subagents", () => {
 		const sends: TranscriptContext[] = [];
 		const usage = vi.spyOn(session.sessionManager, "appendUsage");
 		run.setResponses([
-			fauxAssistantMessage([fauxToolCall("task_start", launch)], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("task_start", optionalLaunch)], { stopReason: "toolUse" }),
 			fauxAssistantMessage("private worker report"),
 			(ctx) => {
 				sends.push(ctx);
@@ -2006,7 +2209,9 @@ describe("built-in subagents", () => {
 			const runs = ["intact", "filtered", "filter error"].includes(change);
 			let committed = false;
 			run.setResponses([
-				fauxAssistantMessage([fauxToolCall("task_start", launch, { id: "launch" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxToolCall("task_start", optionalLaunch, { id: "launch" })], {
+					stopReason: "toolUse",
+				}),
 				() => {
 					const receipt = getToolResult(run, "task_start");
 					expect(manager.list()).toMatchObject([{ state: "reserved", childCount: 0 }]);
@@ -2075,7 +2280,9 @@ describe("built-in subagents", () => {
 		const tools = taskTools(session);
 		const commit = vi.spyOn(tools, "commit");
 		run.setResponses([
-			fauxAssistantMessage([fauxToolCall("task_start", launch, { id: "launch" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("task_start", optionalLaunch, { id: "launch" })], {
+				stopReason: "toolUse",
+			}),
 			fauxAssistantMessage("done"),
 			fauxAssistantMessage("done"),
 		]);
@@ -2145,7 +2352,7 @@ describe("built-in subagents", () => {
 			const { session } = run;
 			const manager = session.subagentTaskManager!;
 			run.setResponses([
-				fauxAssistantMessage([fauxToolCall("task_start", launch)], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxToolCall("task_start", optionalLaunch)], { stopReason: "toolUse" }),
 				fauxAssistantMessage("done"),
 				fauxAssistantMessage("done"),
 			]);
@@ -2189,9 +2396,12 @@ describe("built-in subagents", () => {
 		const manager = session.subagentTaskManager!;
 		const tools = taskTools(session);
 		run.setResponses([
-			fauxAssistantMessage([fauxToolCall("task_start", launch), fauxToolCall("task_start", launch)], {
-				stopReason: "toolUse",
-			}),
+			fauxAssistantMessage(
+				[fauxToolCall("task_start", optionalLaunch), fauxToolCall("task_start", optionalLaunch)],
+				{
+					stopReason: "toolUse",
+				},
+			),
 			...Array.from({ length: 3 }, () => fauxAssistantMessage("done")),
 		]);
 		await session.prompt("start");
@@ -2467,7 +2677,7 @@ describe("built-in subagents", () => {
 			],
 			[...taskNames, "readsubagent", "codemode"],
 		);
-		const code = `return (await tools.task_start(${JSON.stringify(launch)})).deliveryToken`;
+		const code = `return (await tools.task_start(${JSON.stringify(optionalLaunch)})).deliveryToken`;
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("codemode", { code }, { id: "outer" })], { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
@@ -2537,7 +2747,7 @@ describe("built-in subagents", () => {
 			);
 			const manager = run.session.subagentTaskManager!;
 			const tools = taskTools(run.session);
-			const startCode = `await tools.task_start(${JSON.stringify(launch)})`;
+			const startCode = `await tools.task_start(${JSON.stringify(optionalLaunch)})`;
 			if (name === "task_result") {
 				await script(run, `return (${startCode}).deliveryToken`, "seed");
 				await manager.drain();
@@ -4018,6 +4228,241 @@ describe("built-in subagents", () => {
 				goal: { progress, evidence, nextAction: step ? { step, repeatsEarlierAttempt } : undefined },
 			}),
 		);
+
+	test.each(["repeat", "equivalent", "changed", "request", "discard", "redact", "foreign"] as const)(
+		"goal credits only new visible role evidence: %s",
+		async (kind) => {
+			const reviews: string[] = [];
+			const run = await taskSession(
+				[
+					createCodemodeExtension(),
+					(pi) => {
+						pi.on("tool_call", async (event) => {
+							if (event.toolName === "vettingagents") reviews.push(String(event.input.task));
+						});
+						if (kind === "redact")
+							pi.on("context", async (event) => {
+								for (const m of event.messages)
+									if (m.role === "toolResult" && m.toolName === "codemode") m.content = [];
+							});
+					},
+				],
+				[...taskNames, "readsubagent", "codemode", "vettingagents"],
+			);
+			const { session } = run;
+			const manager = session.subagentTaskManager!;
+			const prepare = session.agent.prepareNextTurnWithContext!;
+			session.agent.prepareNextTurnWithContext = async (...args) => {
+				await manager.drain();
+				return prepare(...args);
+			};
+			const startTask = (input = optionalLaunch) =>
+				fauxAssistantMessage([fauxToolCall("task_start", input), fauxToolCall("task_status", {})], {
+					stopReason: "toolUse",
+				});
+			const retrieve = () => {
+				const id = manager
+					.list()
+					.filter((t) => t.detached)
+					.at(-1)!.id;
+				const expression = `await tools.task_result({id:${JSON.stringify(id)}})`;
+				const code = kind === "discard" ? `${expression}; return 123` : `return (${expression}).deliveryToken`;
+				return fauxAssistantMessage([fauxToolCall("codemode", { code })], { stopReason: "toolUse" });
+			};
+			const worker = () => fauxAssistantMessage("private worker report");
+			const again = ["repeat", "equivalent", "changed", "request"].includes(kind);
+			const next = () => goalContinue("toolEvidence", "First attempt", "Inspect another source file");
+			const prior = kind === "foreign" || kind === "discard";
+			if (prior) {
+				run.setResponses([startTask(), worker(), fauxAssistantMessage("prior turn")]);
+				await session.prompt("earlier task");
+			}
+			run.setResponses([
+				...(prior ? [] : [startTask(), worker()]),
+				retrieve,
+				fauxAssistantMessage("answer"),
+				...(again
+					? [
+							next(),
+							next(),
+							next(),
+							...(kind === "repeat"
+								? []
+								: [
+										startTask(
+											kind === "request"
+												? { ...optionalLaunch, request: { question: "another question" } }
+												: optionalLaunch,
+										),
+										kind === "changed" ? fauxAssistantMessage("different report") : worker(),
+									]),
+							retrieve,
+							fauxAssistantMessage("next answer"),
+						]
+					: []),
+				goalDone(),
+				goalDone(),
+				goalDone(),
+			]);
+			await session.prompt("/goal check evidence");
+			expect(reviews).toHaveLength(again ? 2 : 1);
+			expect(reviews[0]).toContain(again ? '"newWorkerToolResults":["readsubagent"]' : '"newWorkerToolResults":[]');
+			if (again)
+				expect(reviews[1]).toContain(
+					kind === "changed" || kind === "request"
+						? '"newWorkerToolResults":["readsubagent"]'
+						: '"newWorkerToolResults":[]',
+				);
+			expect(reviews.join("")).not.toMatch(
+				/private worker report|deliveryToken|elapsedMs|task_start|task_status|codemode/,
+			);
+			expect(run.getPendingResponseCount()).toBe(0);
+		},
+	);
+
+	test.each(["visual", "blocked", "empty", "accepted", "rejected", "off", "edit"] as const)(
+		"goal preserves task gates and rejects superseded review: %s",
+		async (kind) => {
+			const reviews: string[] = [];
+			const run = await taskSession(
+				[
+					(pi) => {
+						pi.on("tool_call", async (event) => {
+							if (event.toolName === "vettingagents") reviews.push(String(event.input.task));
+						});
+						pi.on("tool_result", async (event) => {
+							if (event.toolName !== "vettingagents") return;
+							if (kind === "off") await session.prompt("/goal off");
+							if (kind === "edit")
+								session.sessionManager.appendContextEdit(
+									taskTools(session).lastBatch!.deliveries[0].entryId,
+									null,
+								);
+						});
+					},
+				],
+				[...taskNames, "visual-critic", "implementationsubagent", "vettingagents"],
+			);
+			const { session } = run;
+			const events = settlements(session);
+			const manager = session.subagentTaskManager!;
+			const prepare = session.agent.prepareNextTurnWithContext!;
+			session.agent.prepareNextTurnWithContext = async (...args) => {
+				await manager.drain();
+				return prepare(...args);
+			};
+			const optional = kind === "blocked" || kind === "empty";
+			const visual = kind === "visual" || optional;
+			const accepted = kind !== "rejected";
+			const role = visual ? "visual-critic" : "implementationsubagent";
+			const request: Record<string, string | string[]> = visual
+				? { brief: "Check the actual UI", captures: ["capture.png"], references: ["reference.png"] }
+				: {
+						implementationDoc: "docs/artifacts/implementationdocs/test.md",
+						task: "Implement one bounded change",
+						acceptanceCriteria: ["One observable result"],
+						focusedValidation: ["Check result"],
+					};
+			const reserve = manager.reserve.bind(manager);
+			vi.spyOn(manager, "reserve").mockImplementationOnce((input, required) =>
+				reserve(
+					{
+						...input,
+						execute: async () => ({
+							state: accepted && !optional ? "completed" : "blocked",
+							value:
+								kind === "empty"
+									? null
+									: {
+											gates: visual ? { blind: false } : { handoffAccepted: accepted },
+											content: [
+												{
+													type: "text",
+													text: visual
+														? "FAIL · mean 3 / 10\n\nImage inputs:\ncapture.png"
+														: "private handoff report",
+												},
+											],
+											structuredContent: { confidenceRunId: "private marker" },
+										},
+						}),
+					},
+					required,
+				),
+			);
+			const next = () => goalContinue("toolEvidence", "report", "Inspect missing file");
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_start", { role, request, required: !optional })], {
+					stopReason: "toolUse",
+				}),
+				() =>
+					fauxAssistantMessage([fauxToolCall("task_result", { id: manager.list()[0].id })], {
+						stopReason: "toolUse",
+					}),
+				fauxAssistantMessage("answer"),
+				...(!accepted
+					? []
+					: kind === "off" || kind === "edit"
+						? [next(), next(), next()]
+						: [goalDone(), goalDone(), goalDone()]),
+				fauxAssistantMessage("must not run"),
+			]);
+			await session.prompt("/goal verify gate");
+			expect(reviews).toHaveLength(accepted ? 1 : 0);
+			if (accepted) {
+				const progress = kind === "empty" ? [] : [optional ? `${role} (blocked)` : role];
+				expect(reviews[0]).toContain(`"newWorkerToolResults":${JSON.stringify(progress)}`);
+				if (optional) expect(reviews[0]).toContain('"state":"blocked"');
+				if (kind !== "empty") expect(reviews[0]).toContain(visual ? '"blind":false' : '"handoffAccepted":true');
+				expect(reviews[0]).not.toContain("private");
+				if (visual && kind !== "empty") expect(reviews[0]).toMatch(/FAIL · mean 3.*capture.png/);
+			} else expect(contentText(getToolResult(run, "task_result").content)).toContain('"handoffAccepted":false');
+			expect(events[0]).toMatchObject({ outcome: visual || kind === "accepted" ? "verified" : "not_verified" });
+			expect(run.getPendingResponseCount()).toBe(1);
+			expect(session.messages.at(-1)?.role).toBe("assistant");
+		},
+	);
+
+	test("an optional completion cannot restart a settled goal", async () => {
+		const release = Promise.withResolvers<void>();
+		const reviews: string[] = [];
+		const run = await taskSession(
+			[
+				(pi) => {
+					pi.on("tool_call", async (event) => {
+						if (event.toolName === "readsubagent") await release.promise;
+						if (event.toolName === "vettingagents") reviews.push(String(event.input.task));
+					});
+				},
+			],
+			[...taskNames, "readsubagent", "vettingagents"],
+		);
+		const { session } = run;
+		const manager = session.subagentTaskManager!;
+		const requests = parentRequests(session);
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("task_start", optionalLaunch)], { stopReason: "toolUse" }),
+			fauxAssistantMessage("answer"),
+			goalDone(),
+			goalDone(),
+			goalDone(),
+			fauxAssistantMessage("optional outcome"),
+			fauxAssistantMessage("unexpected continuation"),
+		]);
+		try {
+			await session.prompt("/goal verify independent work");
+			expect(manager.busy).toBe(true);
+			expect(session.isIdle).toBe(true);
+		} finally {
+			release.resolve();
+			await manager.drain();
+		}
+		expect(manager.list().find((t) => t.detached)?.state).toBe("completed");
+		expect(reviews).toHaveLength(1);
+		expect(reviews[0]).toContain('"newWorkerToolResults":[]');
+		expect(requests).toHaveBeenCalledTimes(2);
+		expect(run.getPendingResponseCount()).toBe(1);
+	});
 
 	test("continues through a repeated finding when the worker is making material progress", async () => {
 		const run = await start();
