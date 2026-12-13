@@ -543,3 +543,40 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:18f4d161-c0eb-48a1-81f1-6f219e6b4211:final:93% -->
 2026-12-13 05:55 UTC — Completed destination seam. Added post-auth provider identity fence. HF_TOKEN unset: root `npm run check` passed (formatted two files); from `packages/coding-agent`, `node ../../node_modules/vitest/dist/cli.js --run test/inherited-destination.test.ts test/suite/agent-session-subagents.test.ts` 148 passed, 1 skipped. Local built-in OpenAI completions with plain models.json API-key auth only; rejects unsupported sources/transforms. Four sources, loopback test and ledger above only. No blockers, deviations or paid calls. Next piece must use issuing parent runtime’s streamInherited for every inherited call; no role activation here.
+
+## 2b — Selected context worker validation scope
+
+<!-- implementationsubagent-confidence:7119fcc5-e582-446b-89df-eeee5f79182e:initial:79% -->
+2026-12-13 05:56 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Required loopback validation conflicts with worker prohibition on writes outside repository: `packages/coding-agent/test/inherited-destination.test.ts:21,50–60` creates an OS temp directory and writes models.json there. Parent explicitly requires outside-checkout fixtures. No permitted validation path under current instructions.
+
+<!-- implementationsubagent-confidence:7119fcc5-e582-446b-89df-eeee5f79182e:final:79% -->
+2026-12-13 05:56 UTC — Blocked before code edits. Ledger only; no checks run. Require worker scope allowing isolated test-owned OS temp writes. Selected worker implementation and all validation remain pending; no deviations.
+
+## 2b — Selected context worker
+
+<!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:initial:88% -->
+2026-12-13 05:58 UTC — In progress. Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Existing issuer guard, SDK stream and isolated loopback fixture give a bounded worker-only validation path; no registration.
+
+<!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:milestone-1:88% -->
+2026-12-13 05:59 UTC — Corrected duplicate printf checkpoint, confirmed isolated TMPDIR sentinel. No source changes yet.
+
+<!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:milestone-2:86% -->
+2026-12-13 06:01 UTC — `packages/coding-agent/src/core/{model-runtime,sdk,subagents/{child,profile,sidetask,selected-context}}.ts` implement selected-only parent transport, immutable evidence, conservative budgets and wire guard. Next exercise actual loopback turns and refusal paths.
+
+<!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:milestone-3:86% -->
+2026-12-13 06:02 UTC — Disambiguated test edit; added `packages/coding-agent/test/{sidetask,sidetask-selected}.test.ts` bounds, SSE captures, stale and override checks. Ready for supplied checks.
+
+<!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:milestone-4:86% -->
+2026-12-13 06:02 UTC — Focused 18 passed, two new assertions read undefined details on manager completion instead of value. Correct fixture and recheck.
+
+<!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:milestone-5:91% -->
+2026-12-13 06:03 UTC — Fixed completion access. Four focused suites 20/20; root npm run check passed (formatted eight files, one template info). Add subsequent-turn overrun and stale tests, confirm issuer pin and visibility.
+
+<!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:milestone-6:91% -->
+2026-12-13 06:04 UTC — Added early issuer check, restricted SDK stream option, visible size/omission receipt, second-send revocation and budget tests. Rechecking.
+
+<!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:milestone-7:92% -->
+2026-12-13 06:05 UTC — Focused 22/22, root check passed (formatted four). Untracked .zzpi files predate run. Strengthen forged-snapshot refusal, inclusive 16k and hidden-parent assertions before final validation.
+
+<!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:final:93% -->
+2026-12-13 06:06 UTC — Completed selected worker. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted one test); packages/coding-agent Vitest sidetask, sidetask-worker, inherited-destination, sidetask-selected passed 23/23. Loopback verifies quoted evidence on both sends, exclusions, 16k, stale, byte/context refusals and identity. Conservative UTF-8 token estimate plus wire check; no live endpoints. Six core files, two tests above and ledger only. No deviations/blockers. Host registration and edit invalidation remain separate.

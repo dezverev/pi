@@ -772,6 +772,11 @@ export class ModelRuntime implements Models {
 		this.workerGuard = check;
 	}
 
+	/** Check issuance before preparing evidence. The stream rechecks after auth and at fetch. */
+	issuedForInheritance(snapshot: RequestSnapshot): boolean {
+		return destinations.get(snapshot)?.owner === this;
+	}
+
 	/** Worker-only stream seam. Use on the issuing parent runtime, never a role runtime.
 	 * No virtual routing, provider callbacks, or fallback to ordinary dispatch. */
 	streamInherited(
@@ -779,12 +784,13 @@ export class ModelRuntime implements Models {
 		model: Model<Api>,
 		context: Context,
 		options?: ModelsSimpleStreamOptions,
+		checkWire?: (bytes: number, output: unknown) => void,
 	): AssistantMessageEventStream {
 		return lazyStream(
 			model,
 			async () => {
 				if (
-					destinations.get(snapshot)?.owner !== this ||
+					!this.issuedForInheritance(snapshot) ||
 					isVirtualModel(model) ||
 					options?.transformHeaders ||
 					options?.onPayload ||
@@ -797,7 +803,14 @@ export class ModelRuntime implements Models {
 				const prepared = await this.prepareRequest(model, options);
 				const request = prepared.options as SimpleStreamOptions;
 				if (prepared.provider !== this.models.getProvider(prepared.model.provider)) refuseInheritance();
-				const dispatch = this.verifiedDispatch(snapshot, prepared.model, prepared.authSource, request, true);
+				const dispatch = this.verifiedDispatch(
+					snapshot,
+					prepared.model,
+					prepared.authSource,
+					request,
+					true,
+					checkWire,
+				);
 				if (!dispatch) refuseInheritance();
 				return dispatch(prepared.model, normalizeContext(context), request);
 			},
@@ -812,6 +825,7 @@ export class ModelRuntime implements Models {
 		source: string | undefined,
 		request: SimpleStreamOptions,
 		inherited: boolean,
+		checkWire?: (bytes: number, output: unknown) => void,
 	) {
 		const dispatch = trustedOpenAICompletions();
 		const { provider, api, id, baseUrl } = model;
@@ -880,6 +894,10 @@ export class ModelRuntime implements Models {
 				(inherited && !bound)
 			)
 				refuseInheritance();
+			if (checkWire) {
+				const body = JSON.parse(init.body);
+				checkWire(Buffer.byteLength(init.body), body.max_completion_tokens ?? body.max_tokens);
+			}
 			if (!bound) destinations.set(snapshot, { owner: this, dispatch, digest, tenant });
 			return nativeFetch(input, { ...init, redirect: "error" });
 		};

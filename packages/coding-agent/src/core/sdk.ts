@@ -1,5 +1,11 @@
 import { join } from "node:path";
-import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
+import {
+	Agent,
+	type AgentMessage,
+	type StreamFn,
+	setDefaultStreamFn,
+	type ThinkingLevel,
+} from "@earendil-works/pi-agent-core";
 import type { ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, type Message, type Model, streamSimple } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
@@ -114,6 +120,8 @@ export interface CreateAgentSessionOptions {
 	workerTaskContext?: TaskContext;
 	/** @internal Limit registration itself to native text-only research tools. */
 	sidetaskWorker?: boolean;
+	/** @internal Restricted worker only; never enter ordinary routing or cache warming. */
+	inheritedStream?: StreamFn;
 	/** Session start event metadata for extension runtime startup. */
 	sessionStartEvent?: SessionStartEvent;
 }
@@ -418,6 +426,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 	};
 
+	const inheritedStream = options.inheritedStream;
+	if (inheritedStream && (options.subagentHost !== "worker" || !options.sidetaskWorker))
+		throw new Error("Inherited context requires a sidetask worker");
 	// The loop passes the same signal through context projection and dispatch. Capture before
 	// asynchronous handlers so a drain in between cannot revive the old prefix.
 	const pendingWarmStarts = new WeakMap<AbortSignal, ReturnType<CacheWarmer["captureStart"]>>();
@@ -435,6 +446,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (session.subagentTaskManager) {
 				session._assertOpen();
 				signal?.throwIfAborted();
+			}
+			if (inheritedStream) {
+				if (options?.sessionId !== sessionManager.getSessionId())
+					throw new Error("Inherited summaries are disabled");
+				return inheritedStream(model, context, options);
 			}
 			const requestOptions = buildRequestOptions(options);
 			// Compaction and summaries use their own routing ids; only session requests

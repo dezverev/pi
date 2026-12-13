@@ -71,11 +71,32 @@ describe("explicit sidetask", () => {
 		for (const field of ["recentTurns", "model", "tools", "cwd", "authority", "instructions", "extra"]) {
 			invalid.push({ task: "t", [field]: 1 });
 		}
-		for (const contextMode of ["selected", "fork"]) invalid.push({ task: "t", contextMode });
+		invalid.push({ task: "t", contextMode: "fork" });
+		for (const recentTurns of [0, 9, 1.5, "2"]) invalid.push({ task: "t", contextMode: "selected", recentTurns });
 		for (const args of invalid) {
 			await expect(tool.execute("id", args as typeof max, undefined, undefined)).rejects.toThrow(/assignment/);
 		}
 		expect(run).toHaveBeenCalledTimes(1);
+		await expect(tool.execute("id", { task: "t", contextMode: "selected" }, undefined, undefined)).rejects.toThrow(
+			/receipt/,
+		);
+		run.mockImplementation(async () => ({
+			...child(JSON.stringify(report)),
+			selection: { turns: 1, omittedTurns: 0, characters: 1, bytes: 1 },
+		}));
+		for (const recentTurns of [undefined, 1, 8]) {
+			await tool.execute(
+				"id",
+				{ task: "t", contextMode: "selected", ...(recentTurns && { recentTurns }) },
+				undefined,
+				undefined,
+			);
+			expect(run).toHaveBeenLastCalledWith(
+				expect.objectContaining({ selectedTurns: recentTurns ?? 3 }),
+				undefined,
+				expect.any(Function),
+			);
+		}
 	});
 
 	it("rejects malformed, partial and out-of-contract reports", async () => {

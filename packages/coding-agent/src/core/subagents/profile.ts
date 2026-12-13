@@ -32,7 +32,7 @@ interface ProfileOptions {
 }
 
 type SubagentProfileOptions = ProfileOptions & { name: SubagentName };
-type SidetaskProfileOptions = ProfileOptions & { name: "sidetask" };
+type SidetaskProfileOptions = ProfileOptions & { name: "sidetask"; issuingRuntime?: ModelRuntime };
 type RoleOptions = SubagentProfileOptions | SidetaskProfileOptions;
 
 export interface SubagentModelChoice {
@@ -264,13 +264,18 @@ async function loadSidetaskServices(options: SidetaskProfileOptions, settingsMan
 	checkProfileErrors(settingsManager);
 	const agentDir = profileDir(options);
 	const resourceLoader = sidetaskResources(agentDir, options.instructions);
-	const modelRuntime = await createRoleRuntime(options);
+	const modelRuntime = options.issuingRuntime ?? (await createRoleRuntime(options));
 	options.signal?.throwIfAborted();
 	checkProfileErrors(settingsManager, [modelRuntime.getError()]);
 	// Pass a non-persistent allowlist, not the role's package, shell or discovery settings.
 	const restricted = SettingsManager.inMemory(
 		{
 			images: { blockImages: true },
+			...(options.issuingRuntime && {
+				compaction: { enabled: false },
+				retry: { enabled: false },
+				cacheWarming: "off" as const,
+			}),
 			defaultTools: sidetaskTools(settingsManager),
 			defaultThinkingLevel: settingsManager.getDefaultThinkingLevel(),
 			modelThinkingLevels: settingsManager.getAllModelThinkingLevels(),
@@ -293,6 +298,12 @@ export function sidetaskSelection(options: SidetaskSelectionOptions, settings = 
 	const provider = settings.getDefaultProvider();
 	const id = settings.getDefaultModel();
 	const source = project ? "project" : provider !== undefined || id !== undefined ? "global" : "parent";
+	if (
+		options.issuingRuntime &&
+		(source !== "parent" || ["auth.json", "models.json"].some((file) => existsSync(join(profileDir(options), file))))
+	) {
+		throw new Error("Selected context forbids project or role model and credential overrides. Use explicit context.");
+	}
 	if (source === "parent" && (!options.parentModel || isVirtualModel(options.parentModel))) {
 		throw new Error(
 			"sidetask: no resolved physical parent model. Resolve the parent route or configure /sidetask globalmodel.",

@@ -29,6 +29,7 @@ import {
 import { readProjectSubagentModel } from "./project-model.ts";
 
 import type { RustSymbols } from "./rust-symbols.ts";
+import { type IssuedContext, selectedContext } from "./selected-context.ts";
 import type { SidetaskRunner } from "./sidetask.ts";
 import type { TaskContext } from "./task-manager.ts";
 
@@ -102,6 +103,7 @@ type SidetaskAuthority = Pick<Parameters<typeof loadSidetaskProfile>[0], "parent
 type ResearchTask = {
 	name: "sidetask";
 	prompt: string;
+	selected?: ReturnType<typeof selectedContext>;
 	cwd?: never;
 	images?: never;
 	load: (
@@ -119,6 +121,7 @@ type ResearchTask = {
 export function admitSidetask(
 	environment: ChildEnvironment,
 	authority: () => SidetaskAuthority,
+	issuer?: IssuedContext,
 ): (context: TaskContext) => SidetaskRunner {
 	if (environment.taskContext) throw new Error("Nested sidetask is not allowed");
 	const root = { ...environment, persist: false, blockImages: true, blockToolImages: true, allowReadSubagent: false };
@@ -134,12 +137,19 @@ export function admitSidetask(
 			nativeCallable,
 		};
 	};
+	const issued = issuer && Object.freeze({ ...issuer });
 	const first = current();
-	const { reference, effort, tools } = sidetaskSelection(first);
+	const { reference, source, effort, tools } = sidetaskSelection(first);
 	const ceiling = new Set(tools.filter((name) => first.nativeCallable.has(name)));
 	return (context) =>
-		async ({ instructions, prompt }, signal, onProgress) => {
+		async ({ instructions, prompt, selectedTurns }, signal, onProgress) => {
+			if (selectedTurns !== undefined && (!issued || source !== "parent"))
+				throw new Error(
+					"Selected context requires the issuing parent without role or project overrides. Use explicit context.",
+				);
+			const selected = selectedTurns !== undefined && issued ? selectedContext(issued, selectedTurns) : undefined;
 			const task: ResearchTask = {
+				selected,
 				name: "sidetask",
 				prompt,
 				async load(workerSignal, onRuntimeCreated) {
@@ -147,6 +157,7 @@ export function admitSidetask(
 					const allowed = new Set([...ceiling].filter((name) => dispatch.nativeCallable.has(name)));
 					const services = await loadSidetaskProfile({
 						...dispatch,
+						issuingRuntime: selected ? issued?.runtime : undefined,
 						instructions,
 						signal: workerSignal,
 						onRuntimeCreated,
@@ -169,7 +180,7 @@ export function admitSidetask(
 					};
 				},
 			};
-			return runWorker(
+			const result = await runWorker(
 				task,
 				{
 					...root,
@@ -179,6 +190,7 @@ export function admitSidetask(
 				signal,
 				onProgress,
 			);
+			return selected ? { ...result, selection: selected.stats() } : result;
 		};
 }
 
@@ -393,6 +405,15 @@ async function executeChild(
 		const { session } = await createAgentSession({
 			subagentHost: "worker",
 			sidetaskWorker: research,
+			inheritedStream:
+				research && task.selected
+					? (model, context, options) => {
+							checkSession();
+							if (model.provider !== provider || model.id !== id || (options?.reasoning ?? "off") !== expected)
+								throw new Error("Selected worker profile changed");
+							return task.selected!.stream(model, context, options);
+						}
+					: undefined,
 			workerTaskContext: environment.taskContext,
 			...services,
 			subagentAgentDir: environment.agentDir,
@@ -409,11 +430,12 @@ async function executeChild(
 				throw new Error(`${task.name} worker profile changed after admission`);
 		};
 		if (cleanup) {
-			modelRuntime.guardWorkerRequests((request, thinking) => {
-				checkSession();
-				if (request.provider !== provider || request.id !== id || thinking !== expected)
-					throw new Error(`${task.name} request profile changed after admission`);
-			});
+			if (!research || !task.selected)
+				modelRuntime.guardWorkerRequests((request, thinking) => {
+					checkSession();
+					if (request.provider !== provider || request.id !== id || thinking !== expected)
+						throw new Error(`${task.name} request profile changed after admission`);
+				});
 			cleanup.dispose = () => session.dispose();
 			cleanup.drain = () => session.drainWorkerUsage();
 			cleanup.shutdown = () =>
