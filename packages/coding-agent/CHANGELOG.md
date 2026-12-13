@@ -2,11 +2,16 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Background subagent execution](docs/subagents.md#background-tasks):** Keep working while native subagents run independent assignments. Inspect progress, retrieve results and cancel individual tasks through `/tasks` or RPC.
+- **[Sidetask and context forking](docs/subagents.md#sidetask):** Delegate read-only investigations using explicit instructions, selected dialogue or an immutable snapshot of eligible conversation text. Context forking requires a separate opt-in.
+- **[Managed native subagent runtime](docs/subagents.md#execution-mode):** Manage concurrency, cancellation, usage and required report delivery across all five specialists. Legacy direct execution remains the default.
+
 ### Added
 
-- **[Background tasks](docs/subagents.md#background-tasks):** Opt in under managed execution to continue working during independent assignments. Track active and ready counts, inspect or cancel via `/tasks` or RPC, and require report delivery before settlement. Manual `/sidetask run` becomes optional background work when enabled.
-- **[Sidetask](docs/subagents.md#sidetask):** In managed mode, opt in via `/settings` and `/reload` for independent read-only assignments. `/sidetask run` uses explicit text. Model calls can share selected dialogue. Separately enable context forking to share a verified request snapshot via `/sidetask fork` or the tool.
-- **[Managed foreground subagents](docs/subagents.md#execution-mode):** Opt in with `/subagents mode managed` and `/reload` to limit concurrent specialist calls per session. Direct execution remains the default.
+- Use `/subagents mode managed` and `/reload` to enable the runtime. Enable sidetask and background execution independently in `/settings`, then reload.
+- Use `/sidetask run <task>` for explicit assignments or `/sidetask fork <task>` for a verified context snapshot. Manual assignments run in the background when background execution is enabled.
 
 ### Fixed
 
