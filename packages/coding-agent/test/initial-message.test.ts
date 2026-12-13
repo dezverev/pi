@@ -1,6 +1,54 @@
 import { describe, expect, test } from "vitest";
-import type { Args } from "../src/cli/args.ts";
-import { buildInitialMessage } from "../src/cli/initial-message.ts";
+import { type Args, parseArgs } from "../src/cli/args.ts";
+import { buildInitialMessage, prepareInitialMessage } from "../src/cli/initial-message.ts";
+import { AgentSession } from "../src/core/agent-session.ts";
+
+describe("prepareInitialMessage", () => {
+	function session(mode = "managed", sidetask = true): Pick<AgentSession, "classifySubagentCommand"> {
+		return Object.create(AgentSession.prototype, {
+			effectiveSubagentExecution: { value: { mode, tasks: { sidetask } } },
+		});
+	}
+
+	const command = "  /sidetask\trun private assignment";
+	const file = "@test/initial-message.test.ts";
+	test.each([[], ["-p"], ["--mode", "json"]].map((flags) => ({ flags })))(
+		"rejects composed manual commands before host dispatch: $flags",
+		async ({ flags }) => {
+			for (const input of [
+				{ args: [command], stdin: "piped" },
+				{ args: [file, command] },
+				{ args: [command, file], stdin: "piped" },
+			]) {
+				const parsed = parseArgs([...flags, ...input.args, "later"]);
+				expect(await prepareInitialMessage(session(), parsed, input.stdin)).toEqual({
+					error: "Manual /sidetask cannot be combined with piped stdin or @files.",
+				});
+				expect(parsed.messages).toEqual([command, "later"]);
+			}
+		},
+	);
+
+	test("leaves unprefixed commands intact for native and extension dispatch", async () => {
+		for (const host of [session(), session("legacy"), session("managed", false)]) {
+			expect(await prepareInitialMessage(host, parseArgs([command]))).toEqual({ initialMessage: command });
+		}
+	});
+
+	test("preserves normal composition for legacy, disabled and unrelated inputs", async () => {
+		for (const [host, message] of [
+			[session("legacy"), command],
+			[session("managed", false), command],
+			[session(), "/sidetasks example"],
+		] as const) {
+			const parsed = parseArgs([file, message, "later"]);
+			const result = await prepareInitialMessage(host, parsed, "stdin");
+			expect(result).toMatchObject({ initialMessage: expect.stringContaining("stdin<file name=") });
+			expect(result).toMatchObject({ initialMessage: expect.stringContaining(`</file>\n${message}`) });
+			expect(parsed.messages).toEqual(["later"]);
+		}
+	});
+});
 
 function createArgs(messages: string[] = []): Args {
 	return {

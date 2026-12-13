@@ -1,3 +1,4 @@
+import type { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import {
 	getModel,
 	type Model,
 } from "@earendil-works/pi-ai/compat";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -84,6 +85,7 @@ function sleep(ms: number): Promise<void> {
 
 async function createRuntimeHost(options: {
 	withAuth: boolean;
+	sidetask?: boolean;
 	responseDelayMs: number;
 	model?: Model<any>;
 	extensionsResult?: LoadExtensionsResult;
@@ -119,7 +121,9 @@ async function createRuntimeHost(options: {
 	});
 
 	const sessionManager = SessionManager.inMemory();
-	const settingsManager = SettingsManager.create(tempDir, tempDir);
+	const settingsManager = options.sidetask
+		? SettingsManager.inMemory({ subagentExecutionMode: "managed", subagentTasks: { sidetask: true } })
+		: SettingsManager.create(tempDir, tempDir);
 	const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
 	const modelRegistry = await createInMemoryModelRegistry(authStorage);
 	if (options.withAuth) {
@@ -127,6 +131,9 @@ async function createRuntimeHost(options: {
 	}
 
 	const session = new AgentSession({
+		subagentHost: "rpc",
+		subagentAgentDir: tempDir,
+		initialActiveToolNames: options.sidetask ? ["sidetask"] : undefined,
 		agent,
 		sessionManager,
 		settingsManager,
@@ -160,25 +167,110 @@ async function createRuntimeHost(options: {
 	};
 }
 
-async function startRpcMode(options: Parameters<typeof createRuntimeHost>[0]): Promise<{
-	lineHandler: (line: string) => void;
-	runtimeHost: AgentSessionRuntime;
-	cleanup: () => Promise<void>;
-}> {
+// RPC normally keeps these handlers until process exit. Capture only the additions
+// during startup, without detaching or firing the test runner's own listeners.
+function trackRpcListener(emitter: EventEmitter, event: "SIGTERM" | "SIGHUP" | "end") {
+	const listeners = () => emitter.rawListeners(event) as Array<() => void>;
+	const before = listeners();
+	let added: Array<() => void> = [];
+	return {
+		capture() {
+			added = listeners().filter((listener) => !before.includes(listener));
+		},
+		trigger() {
+			const active = added.filter((listener) => listeners().includes(listener));
+			expect(active).toHaveLength(1);
+			active[0].call(emitter);
+		},
+		remove() {
+			for (const listener of added) emitter.off(event, listener);
+			expect.soft(listeners()).toEqual(before);
+		},
+	};
+}
+
+async function startRpcMode(options: Parameters<typeof createRuntimeHost>[0]) {
 	rpcIo.outputLines = [];
 	rpcIo.lineHandler = undefined;
 
-	const { runtimeHost, cleanup } = await createRuntimeHost(options);
-	void runRpcMode(runtimeHost);
-	await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
-
-	return { lineHandler: rpcIo.lineHandler!, runtimeHost, cleanup };
+	const { runtimeHost, cleanup: dispose } = await createRuntimeHost(options);
+	const term = trackRpcListener(process, "SIGTERM");
+	const end = trackRpcListener(process.stdin, "end");
+	const tracked = [term, end, trackRpcListener(process, "SIGHUP")];
+	async function cleanup() {
+		for (const listener of tracked) listener.remove();
+		await dispose();
+	}
+	try {
+		void runRpcMode(runtimeHost);
+		await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
+		return { lineHandler: rpcIo.lineHandler!, runtimeHost, signal: term.trigger, eof: end.trigger, cleanup };
+	} finally {
+		for (const listener of tracked) listener.capture();
+		if (!rpcIo.lineHandler) await cleanup();
+	}
 }
 
 describe("RPC prompt response semantics", () => {
 	afterEach(() => {
 		rpcIo.outputLines = [];
 		rpcIo.lineHandler = undefined;
+	});
+
+	it.each(["success", "failure", "cancel"])("acknowledges a long manual sidetask once before %s", async (result) => {
+		const { lineHandler, runtimeHost, cleanup } = await startRpcMode({
+			withAuth: true,
+			responseDelayMs: 0,
+			sidetask: true,
+		});
+		const { session } = runtimeHost;
+		const hold = Promise.withResolvers<void>();
+		try {
+			const tool = session.agent.state.tools.find((t) => t.name === "sidetask")!;
+			const execute = vi.spyOn(tool, "execute").mockImplementation(async () => {
+				await hold.promise;
+				if (result === "failure") throw new Error("worker failed");
+				return { content: [{ type: "text", text: "worker report" }], details: {} };
+			});
+			lineHandler(JSON.stringify({ id: "manual", type: "prompt", message: "/sidetask run compare" }));
+			await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(1));
+			expect(getPromptResponses(rpcIo.outputLines, "manual")).toMatchObject([
+				{ success: true, data: { disposition: "started" } },
+			]);
+			lineHandler(JSON.stringify({ id: "busy", type: "prompt", message: "/sidetask run another" }));
+			await vi.waitFor(() =>
+				expect(getPromptResponses(rpcIo.outputLines, "busy")).toMatchObject([
+					{ success: false, error: expect.stringContaining("busy") },
+				]),
+			);
+			expect(execute).toHaveBeenCalledTimes(1);
+			vi.useFakeTimers();
+			await vi.advanceTimersByTimeAsync(31_000);
+			vi.useRealTimers();
+			expect(session.isIdle).toBe(false);
+			expect(parseOutputLines(rpcIo.outputLines).some((r) => r.type === "agent_settled")).toBe(false);
+			if (result === "cancel") lineHandler(JSON.stringify({ id: "cancel", type: "abort" }));
+			hold.resolve();
+			await session.waitForIdle();
+			expect(session.isIdle).toBe(true);
+			expect(getPromptResponses(rpcIo.outputLines, "manual")).toHaveLength(1);
+			const output = parseOutputLines(rpcIo.outputLines);
+			expect(output.filter((r) => r.method === "notify" || r.type === "agent_settled")).toMatchObject([
+				{
+					type: "extension_ui_request",
+					method: "notify",
+					notifyType: result === "success" ? "info" : "error",
+					message: expect.stringContaining(
+						result === "cancel" ? "cancelled" : result === "failure" ? "worker failed" : "worker report",
+					),
+				},
+				{ type: "agent_settled", aborted: result === "cancel" },
+			]);
+		} finally {
+			vi.useRealTimers();
+			hold.resolve();
+			await cleanup();
+		}
 	});
 
 	it("emits one failure response when prompt preflight rejects", async () => {
@@ -553,29 +645,26 @@ describe("RPC extension shutdown requests", () => {
 });
 
 describe("RPC shutdown triggers", () => {
-	// Earlier tests leave RPC instances listening (process.exit never runs). Detach every signal and
-	// stdin "end" listener so emitted triggers reach only this test's instance, then restore them.
-	const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
-	let savedSignalListeners: Array<[NodeJS.Signals, NodeJS.SignalsListener[]]> = [];
-	let savedEndListeners: Array<() => void> = [];
-
-	beforeEach(() => {
-		savedSignalListeners = signals.map((signal) => [signal, process.listeners(signal)]);
-		savedEndListeners = process.stdin.listeners("end") as Array<() => void>;
-		for (const signal of signals) process.removeAllListeners(signal);
-		process.stdin.removeAllListeners("end");
-	});
-
 	afterEach(() => {
-		for (const signal of signals) process.removeAllListeners(signal);
-		process.stdin.removeAllListeners("end");
-		for (const [signal, listeners] of savedSignalListeners) {
-			for (const listener of listeners) process.on(signal, listener);
-		}
-		for (const listener of savedEndListeners) process.stdin.on("end", listener);
 		rpcIo.outputLines = [];
 		rpcIo.lineHandler = undefined;
 		vi.restoreAllMocks();
+	});
+
+	it("preserves existing once listeners across host cleanup", async () => {
+		const existing = vi.fn();
+		process.once("SIGTERM", existing);
+		process.once("SIGHUP", existing);
+		process.stdin.once("end", existing);
+		try {
+			const { cleanup } = await startRpcMode({ withAuth: false, responseDelayMs: 0 });
+			await cleanup();
+			expect(existing).not.toHaveBeenCalled();
+		} finally {
+			process.off("SIGTERM", existing);
+			process.off("SIGHUP", existing);
+			process.stdin.off("end", existing);
+		}
 	});
 
 	async function startWithSlowDispose() {
@@ -592,13 +681,11 @@ describe("RPC shutdown triggers", () => {
 
 	// fcatuhe's report on #11599: Paseo closes stdin and sends SIGTERM together.
 	it("lets a shutdown started by stdin EOF finish when one SIGTERM follows", async () => {
-		const { runtimeHost, exitSpy, finishDispose, cleanup } = await startWithSlowDispose();
+		const { runtimeHost, exitSpy, finishDispose, cleanup, eof, signal } = await startWithSlowDispose();
 		try {
-			process.stdin.emit("end");
+			eof();
 			await vi.waitFor(() => expect(runtimeHost.dispose).toHaveBeenCalledTimes(1));
-			// Without a listener, a real SIGTERM would kill the process mid-dispose.
-			expect(process.listenerCount("SIGTERM")).toBe(1);
-			process.emit("SIGTERM");
+			signal();
 			await sleep(10);
 			expect(exitSpy).not.toHaveBeenCalled();
 
@@ -611,11 +698,11 @@ describe("RPC shutdown triggers", () => {
 	});
 
 	it("lets a shutdown started by SIGTERM finish when stdin EOF follows", async () => {
-		const { runtimeHost, exitSpy, finishDispose, cleanup } = await startWithSlowDispose();
+		const { runtimeHost, exitSpy, finishDispose, cleanup, eof, signal } = await startWithSlowDispose();
 		try {
-			process.emit("SIGTERM");
+			signal();
 			await vi.waitFor(() => expect(runtimeHost.dispose).toHaveBeenCalledTimes(1));
-			process.stdin.emit("end");
+			eof();
 			await sleep(10);
 			expect(exitSpy).not.toHaveBeenCalled();
 
@@ -629,12 +716,12 @@ describe("RPC shutdown triggers", () => {
 	});
 
 	it("exits at once on a repeated signal during shutdown", async () => {
-		const { runtimeHost, exitSpy, cleanup } = await startWithSlowDispose();
+		const { runtimeHost, exitSpy, cleanup, eof, signal } = await startWithSlowDispose();
 		try {
-			process.stdin.emit("end");
+			eof();
 			await vi.waitFor(() => expect(runtimeHost.dispose).toHaveBeenCalledTimes(1));
-			process.emit("SIGTERM");
-			process.emit("SIGTERM");
+			signal();
+			signal();
 			expect(exitSpy).toHaveBeenCalledTimes(1);
 			expect(exitSpy).toHaveBeenCalledWith(143);
 		} finally {

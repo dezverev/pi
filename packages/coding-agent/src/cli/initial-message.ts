@@ -1,5 +1,7 @@
 import type { ImageContent } from "@earendil-works/pi-ai";
+import type { AgentSession } from "../core/agent-session.ts";
 import type { Args } from "./args.ts";
+import { processFileArguments } from "./file-processor.ts";
 
 export interface InitialMessageInput {
 	parsed: Args;
@@ -11,6 +13,26 @@ export interface InitialMessageInput {
 export interface InitialMessageResult {
 	initialMessage?: string;
 	initialImages?: ImageContent[];
+}
+
+export async function prepareInitialMessage(
+	session: Pick<AgentSession, "classifySubagentCommand">,
+	parsed: Args,
+	stdinContent?: string,
+): Promise<InitialMessageResult | { error: string }> {
+	// Only the first positional is prefixed. Check it before reading files or losing command identity.
+	const first = parsed.messages[0];
+	if (first && (stdinContent !== undefined || parsed.fileArgs.length > 0)) {
+		const command = session.classifySubagentCommand(first);
+		if (command && command !== "subagents") {
+			return { error: `Manual /${command} cannot be combined with piped stdin or @files.` };
+		}
+	}
+	if (parsed.fileArgs.length === 0) return buildInitialMessage({ parsed, stdinContent });
+
+	// AgentSession resizes these after extension hooks select the request model.
+	const { text, images } = await processFileArguments(parsed.fileArgs, { autoResizeImages: false });
+	return buildInitialMessage({ parsed, fileText: text, fileImages: images, stdinContent });
 }
 
 /**

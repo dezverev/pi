@@ -2525,17 +2525,15 @@ export class AgentSession {
 				throw new Error("Cannot queue or expand /sidetask. Submit it directly when idle.");
 			const action = text.trim().slice("/sidetask".length).trim() || "status";
 			if (options?.images?.length) throw new Error("Usage: /sidetask run <task> (text only)");
-			if (/^run(?:\s|$)/u.test(action)) await this._runManualSidetask(text.trim(), options);
-			else {
-				if (action !== "status") this._assertNoManualSidetask();
-				if (
-					!this._toolRegistry.has("sidetask") ||
-					!this._baseToolDefinitions.has("sidetask") ||
-					this.getToolDefinition("sidetask") !== this._baseToolDefinitions.get("sidetask")
-				)
-					throw new Error("Native sidetask is unavailable or disabled.");
-				await this._executeRoleControl("sidetask", action);
-			}
+			if (/^run(?:\s|$)/u.test(action)) return this._runManualSidetask(text.trim(), options);
+			if (action !== "status") this._assertNoManualSidetask();
+			if (
+				!this._toolRegistry.has("sidetask") ||
+				!this._baseToolDefinitions.has("sidetask") ||
+				this.getToolDefinition("sidetask") !== this._baseToolDefinitions.get("sidetask")
+			)
+				throw new Error("Native sidetask is unavailable or disabled.");
+			await this._executeRoleControl("sidetask", action);
 			options?.preflightResult?.("handled");
 			return;
 		}
@@ -2862,6 +2860,11 @@ export class AgentSession {
 			throw new Error("Session busy. Submit /sidetask when idle.");
 		const controller = new AbortController();
 		this._manualSidetask = controller;
+		const ui = this._extensionUIContext;
+		let rpcStarted = false;
+		const signal = options?.preflightSignal
+			? AbortSignal.any([controller.signal, options.preflightSignal])
+			: controller.signal;
 		try {
 			if (
 				this.sessionManager.isPersisted() &&
@@ -2877,7 +2880,9 @@ export class AgentSession {
 				this.getToolDefinition("sidetask") !== this._baseToolDefinitions.get("sidetask")
 			)
 				throw new Error("Native sidetask is unavailable or disabled.");
-			const model = this.routedModel?.model ?? this.model;
+			if (typeof ui?.notify !== "function")
+				throw new Error("Manual sidetask requires a UI notification channel for results.");
+			const model = this.model;
 			if (!model) throw new Error(formatNoModelSelectedMessage());
 			const call = {
 				type: "toolCall" as const,
@@ -2904,9 +2909,11 @@ export class AgentSession {
 				},
 			};
 			this._foreground?.startRun(false);
-			const signal = options?.preflightSignal
-				? AbortSignal.any([controller.signal, options.preflightSignal])
-				: controller.signal;
+			// RPC waits only for foreground ownership, not hooks or the worker's execution deadline.
+			if (options?.source === "rpc" && options.preflightResult) {
+				options.preflightResult("started");
+				rpcStarted = true;
+			}
 			const outcome = await runToolCall(call, {
 				tools,
 				assistantMessage,
@@ -2918,9 +2925,21 @@ export class AgentSession {
 			signal.throwIfAborted();
 			const report = contentText(outcome.result.content, "\n");
 			if (outcome.isError) throw new Error(report || "Sidetask failed");
-			this._extensionUIContext?.notify(report, "info");
+			if (!report.trim()) throw new Error("Sidetask returned no visible report.");
+			ui.notify(report, "info");
+			if (!rpcStarted) options?.preflightResult?.("handled");
+		} catch (error) {
+			if (rpcStarted)
+				ui?.notify(
+					signal.aborted
+						? "Sidetask cancelled."
+						: `Sidetask failed: ${error instanceof Error ? error.message : String(error)}`,
+					"error",
+				);
+			throw error;
 		} finally {
 			this._manualSidetask = undefined;
+			if (rpcStarted) this._emit({ type: "agent_settled", aborted: signal.aborted }, true);
 			this._resolveIdleWaitIfIdle();
 		}
 	}
@@ -4572,7 +4591,8 @@ export class AgentSession {
 							)
 							.map(({ name }) => name),
 					);
-					const route = this.routedModel;
+					// Manual commands have no issuing provider request. Never borrow a previous turn's route.
+					const route = this.isManualSidetaskRunning ? undefined : this.routedModel;
 					return {
 						enabled: registration === this._baseToolDefinitions && nativeCallable.has("sidetask"),
 						nativeCallable,

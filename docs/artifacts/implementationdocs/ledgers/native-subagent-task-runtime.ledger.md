@@ -755,3 +755,51 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:572b5969-f0b9-40b9-bb6a-6f95303074a9:final:94% -->
 2026-12-13 07:05 UTC — Completed negative selection repair. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/default-tools-setting.test.ts test/sidetask-worker.test.ts test/sidetask-selected.test.ts` passed 95/95. SDK option paths verify refresh, reload, resume, gated reactivation, navigation and legacy parity; actual faux worker sends verify admission and dispatch. No CLI process, project-model suite or build. Three core files, two tests above and ledger only. No deviations, blockers or remaining work for this piece.
+
+## Stage 2 review repair — CLI command composition
+
+<!-- implementationsubagent-confidence:732b2966-17c7-4859-aa33-8d1e3d0a7d3e:initial:91% -->
+2026-12-13 07:06 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. First positional is composed after session creation; effective classifier can guard before file processing for all hosts. CLI initial-message and print tests plus isolated root check provide focused proof. No blockers.
+
+<!-- implementationsubagent-confidence:732b2966-17c7-4859-aa33-8d1e3d0a7d3e:milestone-1:91% -->
+2026-12-13 07:07 UTC — `packages/coding-agent/src/{main,cli/initial-message}.ts` now check first raw positional before file processing and return a diagnostic before either host starts. Non-task /subagents and extension routing preserved. Next exercise parsed inputs and actual classifier.
+
+<!-- implementationsubagent-confidence:732b2966-17c7-4859-aa33-8d1e3d0a7d3e:milestone-2:93% -->
+2026-12-13 07:07 UTC — `packages/coding-agent/test/initial-message.test.ts` covers parsed flags, pipe, real file, mixed inputs, disabled and legacy classifiers. Isolated HF_TOKEN-unset Vitest pair passed 15/15. Root check and post-format rerun next.
+
+<!-- implementationsubagent-confidence:732b2966-17c7-4859-aa33-8d1e3d0a7d3e:final:93% -->
+2026-12-13 07:08 UTC — Completed CLI composition repair. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (Biome formatted one file); from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/initial-message.test.ts test/print-mode.test.ts` again passed 15/15. Real parser, classifier with supplied effective settings, file processor and print-mode tests; no separate terminal process or live provider. Two sources, test above and ledger only. No deviations, remaining work or blockers for this piece.
+
+## Stage 2 review repair — manual foreground admission
+
+<!-- implementationsubagent-confidence:94effd34-bc2f-49a4-b642-1c730ff03e39:initial:89% -->
+2026-12-13 07:09 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and cumulative ledger. In progress. Single manual reservation path can bind UI delivery and current parent selection before worker spend and signal RPC admission. Existing loopback and RPC fixtures support focused checks and isolated root check. No blockers.
+
+<!-- implementationsubagent-confidence:94effd34-bc2f-49a4-b642-1c730ff03e39:milestone-1:88% -->
+2026-12-13 07:11 UTC — `packages/coding-agent/src/core/agent-session.ts` now requires a bound notification channel, uses current selection without historic route for manual calls and acknowledges RPC before async work, notifying before settlement. Next exercise delayed outcomes, no channel, cancellation and virtual switch.
+
+<!-- implementationsubagent-confidence:94effd34-bc2f-49a4-b642-1c730ff03e39:milestone-2:86% -->
+2026-12-13 07:12 UTC — `packages/coding-agent/test/{sidetask-selected,rpc-prompt-response-semantics}.test.ts` added cases. Focused pair 55 passed, four fixture failures: Agent uses state.model assignment and callable registry differs from agent.state.tools. Use actual session seams; RPC harness also warned about accumulated signal listeners.
+
+<!-- implementationsubagent-confidence:94effd34-bc2f-49a4-b642-1c730ff03e39:milestone-3:86% -->
+2026-12-13 07:13 UTC — 56 passed including stale route, three RPC fixture failures. Raw AgentSession defaults usesDefaultTools to false (agent-session.ts:659); explicitly activate sidetask in manual fixture and set subagentAgentDir.
+
+<!-- implementationsubagent-confidence:94effd34-bc2f-49a4-b642-1c730ff03e39:milestone-4:92% -->
+2026-12-13 07:14 UTC — Explicit activation fixed RPC harness. Focused pair passed 59/59, root npm run check passed (formatted two files). Add busy RPC rejection and cancellation after real loopback accounting, then repeat checks.
+
+<!-- implementationsubagent-confidence:94effd34-bc2f-49a4-b642-1c730ff03e39:final:93% -->
+2026-12-13 07:15 UTC — Completed manual foreground admission. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two tests); from `packages/coding-agent`, `node ../../node_modules/vitest/dist/cli.js --run test/sidetask-selected.test.ts test/rpc-prompt-response-semantics.test.ts` passed 60/60. RPC harness with delayed tool and fake clock confirms immediate single started acknowledgment, busy rejection, notify before settlement on success/error/abort. Loopback confirms no silent SDK spend, virtual refusal, filtered UI report and single receipt even on late abort. Nonfatal listener warnings from repeated in-process RPC hosts (rpc-mode.ts:373–393,829). No standalone process, paid provider or build. Source, two tests and ledger above only; no deviations, remaining work or blockers for this piece.
+
+## Stage 2 — RPC test listener cleanup
+
+<!-- implementationsubagent-confidence:8447c6b1-f69f-40d7-bbf6-4344f5cf631d:initial:92% -->
+2026-12-13 07:16 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Shared startRpcMode helper and three known event registrations support scoped teardown, isolated trigger delivery and repeated focused tests plus root check. No blockers.
+
+<!-- implementationsubagent-confidence:8447c6b1-f69f-40d7-bbf6-4344f5cf631d:milestone-1:91% -->
+2026-12-13 07:17 UTC — `packages/coding-agent/test/rpc-prompt-response-semantics.test.ts` tracks raw event registrations and targets only active RPC callbacks for shutdown tests. Baseline identity asserted per teardown. Next simplify startup cleanup and verify with pre-existing once listeners.
+
+<!-- implementationsubagent-confidence:8447c6b1-f69f-40d7-bbf6-4344f5cf631d:milestone-2:94% -->
+2026-12-13 07:17 UTC — Added once-listener regression and shared cleanup including startup timeout. Isolated HF_TOKEN-unset Vitest pair passed 61/61 without warnings. Root check and repeat pair next.
+
+<!-- implementationsubagent-confidence:8447c6b1-f69f-40d7-bbf6-4344f5cf631d:final:96% -->
+2026-12-13 07:18 UTC — Completed RPC listener cleanup. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed without fixes; from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/rpc-prompt-response-semantics.test.ts test/sidetask-selected.test.ts` passed 61/61 twice without warnings. Per-host raw baseline and once-listener checks cover preservation, active callbacks exercise shutdown ordering. Test and ledger only; no runtime changes, warning suppression, deviations, remaining work or blockers.

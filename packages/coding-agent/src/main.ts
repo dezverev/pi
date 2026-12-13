@@ -6,7 +6,7 @@
  */
 
 import { createInterface } from "node:readline";
-import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
+import { modelsAreEqual } from "@earendil-works/pi-ai";
 import { setCapabilityOverrides } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { type Args, type Mode, normalizeSessionName, parseArgs, printHelp } from "./cli/args.ts";
@@ -30,8 +30,7 @@ import { runAuthLogin } from "./cli/auth-login.ts";
 import { runAuthLogout } from "./cli/auth-logout.ts";
 import { createProcessLoginTerminal } from "./cli/auth-terminal.ts";
 import { resolveCredentialForPrint } from "./cli/credential-print.ts";
-import { processFileArguments } from "./cli/file-processor.ts";
-import { buildInitialMessage } from "./cli/initial-message.ts";
+import { prepareInitialMessage } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
@@ -253,27 +252,6 @@ async function runAuthCommand(args: string[]): Promise<boolean> {
 		process.exitCode = command.kind === "check" ? 2 : 1;
 	}
 	return true;
-}
-
-async function prepareInitialMessage(
-	parsed: Args,
-	stdinContent?: string,
-): Promise<{
-	initialMessage?: string;
-	initialImages?: ImageContent[];
-}> {
-	if (parsed.fileArgs.length === 0) {
-		return buildInitialMessage({ parsed, stdinContent });
-	}
-
-	// AgentSession resizes these after extension hooks select the request model.
-	const { text, images } = await processFileArguments(parsed.fileArgs, { autoResizeImages: false });
-	return buildInitialMessage({
-		parsed,
-		fileText: text,
-		fileImages: images,
-		stdinContent,
-	});
 }
 
 /** Result from resolving a session argument */
@@ -966,7 +944,12 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 	time("readPipedStdin");
 
-	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, stdinContent);
+	const prepared = await prepareInitialMessage(session, parsed, stdinContent);
+	if ("error" in prepared) {
+		console.error(chalk.red(`Error: ${prepared.error}`));
+		process.exit(1);
+	}
+	const { initialMessage, initialImages } = prepared;
 	time("prepareInitialMessage");
 	initTheme(settingsManager.getTheme(), appMode === "interactive");
 	time("initTheme");

@@ -360,7 +360,11 @@ it.each([{ tools: ["read"] }, { excludeTools: ["side*"] }])(
 	},
 );
 
-it.each([true, false])("owns a manual call through its filtered UI receipt (persist=%s)", async (persist) => {
+it.each([
+	{ persist: true, cancel: false },
+	{ persist: false, cancel: false },
+	{ persist: false, cancel: true },
+])("owns a manual call through its filtered UI receipt %j", async ({ persist, cancel }) => {
 	const hold = Promise.withResolvers<void>();
 	const reached = Promise.withResolvers<void>();
 	const f = await fixture(undefined, undefined, {
@@ -402,12 +406,16 @@ it.each([true, false])("owns a manual call through its filtered UI receipt (pers
 		await expect(s.followUp("other")).rejects.toThrow("busy");
 		await Promise.race([reached.promise, run]);
 		expect(s.isIdle).toBe(false);
-		expect(preflightResult).not.toHaveBeenCalled();
+		if (persist) expect(preflightResult).not.toHaveBeenCalled();
+		else expect(preflightResult).toHaveBeenCalledWith("started");
 		await expect(s.reload()).rejects.toThrow("busy");
+		const abort = cancel ? s.abort() : undefined;
 		hold.resolve();
-		await run;
+		if (cancel) await expect(run).rejects.toThrow(/abort/i);
+		else await run;
+		await abort;
 		expect(s.isIdle).toBe(true);
-		expect(preflightResult).toHaveBeenCalledWith("handled");
+		expect(preflightResult).toHaveBeenCalledExactlyOnceWith(persist ? "handled" : "started");
 		expect(f.input).not.toHaveBeenCalled();
 		expect(f.captures).toHaveLength(1);
 		expect(f.captures[0]).toContain("compare @example");
@@ -416,12 +424,37 @@ it.each([true, false])("owns a manual call through its filtered UI receipt (pers
 		const id = s.subagentTaskManager!.list()[0].callId;
 		expect(id).toMatch(/^[a-f0-9-]{36}$/);
 		expect(f.ids).toEqual([id, id]);
-		expect(notify).toHaveBeenCalledWith("filtered report", "info");
+		if (cancel) {
+			expect(notify).toHaveBeenCalledWith("Sidetask cancelled.", "error");
+			expect(notify).not.toHaveBeenCalledWith("filtered report", "info");
+		} else expect(notify).toHaveBeenCalledWith("filtered report", "info");
 		expect(JSON.stringify(s.state.messages)).toBe(history);
 		expect(JSON.stringify(s.sessionManager.getEntries())).not.toContain("compare @example");
 		expect(s.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(1);
 	} finally {
 		hold.resolve();
+		await f.close();
+	}
+});
+
+it("refuses SDK spend without a UI and never inherits a physical reply after switching to virtual", async () => {
+	const f = await fixture(undefined, undefined, { manual: true });
+	const s = f.session;
+	try {
+		await expect(s.prompt("/sidetask run silent")).rejects.toThrow("notification channel");
+		expect(s.isIdle).toBe(true);
+		expect(f.captures).toEqual([]);
+		expect(f.hooks).toEqual([]);
+		await s.bindExtensions({ uiContext: createTestUiContext({ notify: vi.fn() }) });
+		await s.prompt("physical reply");
+		const physical = s.model!;
+		s.agent.state.model = { ...physical, id: "unresolved", api: "pi-virtual" };
+		expect(s.routedModel?.model.id).toBe(physical.id);
+		await expect(s.prompt("/sidetask run stale")).rejects.toThrow("no resolved physical parent model");
+		expect(f.captures).toHaveLength(1);
+		expect(s.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(0);
+		expect(s.isIdle).toBe(true);
+	} finally {
 		await f.close();
 	}
 });
@@ -437,6 +470,7 @@ it("aborts before admission and waits for the outstanding manual hook", async ()
 		},
 	});
 	try {
+		await f.session.bindExtensions({ uiContext: createTestUiContext() });
 		const run = f.session.prompt("/sidetask run cancel");
 		await Promise.race([run, reached.promise]);
 		const done = vi.fn();
@@ -488,6 +522,7 @@ it.each<[Dispatch, RegExp]>([
 ])("rejects unauthorized manual calls %j", async (options, error) => {
 	const f = await fixture(undefined, undefined, { manual: true, ...options });
 	try {
+		await f.session.bindExtensions({ uiContext: createTestUiContext() });
 		await expect(f.session.prompt("/sidetask run protected")).rejects.toThrow(error);
 		expect(f.session.isIdle).toBe(true);
 		expect(f.captures).toEqual([]);
