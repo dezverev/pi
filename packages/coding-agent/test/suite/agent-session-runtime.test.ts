@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -52,6 +53,7 @@ describe("AgentSessionRuntime characterization", () => {
 			cwd?: string;
 			sessionDir?: string;
 			inMemory?: boolean;
+			managed?: boolean;
 			bootstrapModel?: boolean;
 			bootstrapThinkingLevel?: boolean;
 			subagentHost?: SubagentHost;
@@ -60,6 +62,8 @@ describe("AgentSessionRuntime characterization", () => {
 		const tempDir =
 			options?.cwd ?? join(tmpdir(), `pi-runtime-suite-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		mkdirSync(tempDir, { recursive: true });
+		if (options?.managed)
+			writeFileSync(join(tempDir, "settings.json"), JSON.stringify({ subagentExecutionMode: "managed" }));
 
 		const faux = registerFauxProvider({
 			models: [
@@ -308,6 +312,90 @@ describe("AgentSessionRuntime characterization", () => {
 			expect(() => manager.reserve(request(manager))).toThrow(/Inactive/);
 		},
 	);
+
+	async function delayedPrompt(hook: "input" | "before_agent_start" | "context") {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { runtime } = await createRuntimeForTest(
+			(pi) => {
+				const block = async () => {
+					entered.resolve();
+					await release.promise;
+				};
+				if (hook === "input") pi.on("input", block);
+				else if (hook === "before_agent_start") pi.on("before_agent_start", block);
+				else pi.on("context", block);
+			},
+			{ managed: true },
+		);
+		const { session } = runtime;
+		const warmer = (session as unknown as SessionTestSeam)._cacheWarmer;
+		const start = vi.spyOn(warmer, "start");
+		const stream = vi.spyOn(runtime.services.modelRuntime, "streamSimple");
+		const prompt = session.prompt("delayed");
+		await entered.promise;
+		return { runtime, session, warmer, stream, start, prompt, release };
+	}
+
+	it.each(["input", "before_agent_start", "context"] as const)(
+		"holds the managed owner through delayed %s on shutdown",
+		async (hook) => {
+			const { session, warmer, stream, start, prompt, release } = await delayedPrompt(hook);
+			const signal = session.agent.signal;
+			const drain = vi.spyOn(warmer, "drain");
+			const settled = vi.fn();
+			const done = session.shutdown().then(settled);
+			try {
+				await expect(session.prompt("late")).rejects.toThrow(/closed/);
+				expect(drain).toHaveBeenCalledOnce();
+				expect(settled).not.toHaveBeenCalled();
+				expect(() => session.sessionManager.resetLeaf()).toThrow(/leased/);
+				if (hook === "context") expect(signal?.aborted).toBe(true);
+			} finally {
+				release.resolve();
+			}
+			if (hook === "context") await prompt;
+			else await expect(prompt).rejects.toThrow(/closed/);
+			await done;
+			expect(session.isIdle).toBe(true);
+			session.sessionManager.newSession();
+			expect(stream).not.toHaveBeenCalled();
+			expect(start).not.toHaveBeenCalled();
+		},
+	);
+
+	it("fences quit during context projection and rejects a retained SDK stream after owner release", async () => {
+		const { runtime, session, stream, start, prompt, release } = await delayedPrompt("context");
+		const retained = session.agent.streamFunction;
+		const invalidate = vi.fn();
+		runtime.setBeforeSessionInvalidate(invalidate);
+		const done = runtime.dispose();
+		try {
+			await expect(session.prompt("late")).rejects.toThrow(/closed/);
+			expect(invalidate).not.toHaveBeenCalled();
+			expect(() => session.sessionManager.resetLeaf()).toThrow(/leased/);
+		} finally {
+			release.resolve();
+		}
+		await Promise.all([done, prompt]);
+		expect(invalidate).toHaveBeenCalledOnce();
+		session.sessionManager.newSession();
+		await expect(retained(session.agent.state.model, normalizeContext({ messages: [] }))).rejects.toThrow(/closed/);
+		expect(stream).not.toHaveBeenCalled();
+		expect(start).not.toHaveBeenCalled();
+	});
+
+	it("invalidates the SDK warm start captured before a delayed context hook, not the next request", async () => {
+		const { session, warmer, stream, start, prompt, release } = await delayedPrompt("context");
+		await warmer.drain();
+		release.resolve();
+		await prompt;
+		expect(stream).toHaveBeenCalledOnce();
+		expect(start).not.toHaveBeenCalled();
+		await session.prompt("fresh");
+		expect(stream).toHaveBeenCalledTimes(2);
+		expect(start).toHaveBeenCalledOnce();
+	});
 
 	it.each(["raw", "session", "runtime"])("fences until shutdown usage is recorded (%s)", async (method) => {
 		const { runtime } = await createRuntimeForTest(() => {});

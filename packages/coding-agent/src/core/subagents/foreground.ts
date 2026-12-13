@@ -156,7 +156,14 @@ export class ForegroundDispatch {
 							},
 							ctx,
 						);
-						if (value.isError) return { state: "failed", reason: value.details?.status ?? "incomplete", value };
+						if (value.isError)
+							return {
+								state: "failed",
+								reason: value.details?.status ?? "incomplete",
+								retainFailureOnStop:
+									role !== "implementationsubagent" || value.details?.handoffAccepted === false,
+								value,
+							};
 						if (role === "implementationsubagent" && value.details?.handoffAccepted !== true)
 							return { state: "blocked", reason: "handoff_rejected", value };
 						return { state: "completed", value };

@@ -998,7 +998,13 @@ export class ExtensionRunner {
 							isError: true,
 						};
 					}
-					return runner.executeToolFn(toolCallId, name, args, { ...options, signal: options.signal ?? signal });
+					return runner.executeToolFn(
+						toolCallId,
+						name,
+						args,
+						{ ...options, signal: options.signal ?? signal },
+						signal,
+					);
 				},
 			},
 		});

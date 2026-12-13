@@ -92,6 +92,8 @@ export interface TaskContext {
 /** Adapter supplies the final native verdict after hooks, validation and cleanup. */
 export interface TaskResult<T> {
 	state: "completed" | "blocked" | "failed";
+	/** Foreground adapters may keep a native failure as evidence when stop wins. */
+	retainFailureOnStop?: boolean;
 	value: T;
 	reason?: string;
 	evidencePaths?: string[];
@@ -109,6 +111,8 @@ export interface TaskRequest<T> extends TaskIdentity {
 	execute(context: TaskContext, implementationToken?: symbol): Promise<TaskResult<T>>;
 }
 
+type TaskCompletion<T> = Omit<TaskResult<T>, "state"> & { state: Terminal };
+
 interface Live {
 	status: TaskStatus;
 	controller: AbortController;
@@ -117,7 +121,7 @@ interface Live {
 	expires: number;
 	unlink?: () => void;
 	start(): Promise<TaskResult<unknown>>;
-	resolve?: (result: TaskResult<unknown>) => void;
+	resolve?: (result: TaskCompletion<unknown>) => void;
 	reject?: (error: unknown) => void;
 	stop?: "timeout" | "cancelled";
 }
@@ -276,10 +280,10 @@ export class SubagentTaskManager {
 		entry.status.acknowledged = true;
 	}
 
-	foreground<T>(request: TaskRequest<T>): { id: string; completion: Promise<TaskResult<T>> } {
+	foreground<T>(request: TaskRequest<T>): { id: string; completion: Promise<TaskCompletion<T>> } {
 		const job = this.admit(request, false, true);
-		const completion = new Promise<TaskResult<T>>((resolve, reject) => {
-			job.resolve = (result) => resolve(result as TaskResult<T>);
+		const completion = new Promise<TaskCompletion<T>>((resolve, reject) => {
+			job.resolve = (result) => resolve(result as TaskCompletion<T>);
 			job.reject = reject;
 		});
 		this.enqueue(job);
@@ -612,7 +616,9 @@ export class SubagentTaskManager {
 				this.rejectedRuns.add(status.runId);
 			}
 			this.publish(status);
-			if (job.stop)
+			if (job.stop && !thrown && result.state === "failed" && result.retainFailureOnStop)
+				job.resolve?.({ ...result, state: status.state, reason: status.reason });
+			else if (job.stop)
 				job.reject?.(
 					new Error(status.accountingIncomplete ? `${status.reason}: accounting incomplete` : status.reason),
 				);

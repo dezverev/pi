@@ -411,6 +411,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 	};
 
+	// The loop passes the same signal through context projection and dispatch. Capture before
+	// asynchronous handlers so a drain in between cannot revive the old prefix.
+	const pendingWarmStarts = new WeakMap<AbortSignal, ReturnType<CacheWarmer["captureStart"]>>();
 	const agent = new Agent({
 		initialState: {
 			systemPrompt: "",
@@ -421,6 +424,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		},
 		convertToLlm: convertToLlmWithBlockImages,
 		streamFn: async (model, context, options) => {
+			const signal = options?.signal;
+			if (session.subagentTaskManager) {
+				session._assertOpen();
+				signal?.throwIfAborted();
+			}
 			const requestOptions = buildRequestOptions(options);
 			// Compaction and summaries use their own routing ids; only session requests
 			// replace the cache entry, so warming restarts from them. Keep warming while
@@ -428,7 +436,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// shallow-copy the messages array or refresh the model object without changing
 			// the provider request, so top-level object identity is not a valid cache key.
 			if (options?.sessionId === sessionManager.getSessionId()) {
-				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
+				const request = { model, context, options: requestOptions };
+				if (session.subagentTaskManager) {
+					if (signal) {
+						pendingWarmStarts.get(signal)?.(request, cacheContextIsCurrent(model));
+						pendingWarmStarts.delete(signal);
+					}
+				} else cacheWarmer.start(request, cacheContextIsCurrent(model));
 			}
 			return modelRuntime.streamSimple(model, context, requestOptions);
 		},
@@ -436,7 +450,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		onResponse: handleProviderResponse,
 		onProviderStreamEvent: handleProviderStreamEvent,
 		sessionId: sessionManager.getSessionId(),
-		transformContext: async (messages) => {
+		transformContext: async (messages, signal) => {
+			if (signal && session.subagentTaskManager) pendingWarmStarts.set(signal, cacheWarmer.captureStart());
 			const runner = extensionRunnerRef.current;
 			if (!runner) return messages;
 			return runner.emitContext(messages);

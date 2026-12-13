@@ -89,6 +89,48 @@ describe("SettingsSelectorComponent", () => {
 		expect(onUseImplementationSubagentChange.mock.calls).toEqual([[false]]);
 	});
 
+	it.each(["legacy", "managed"] as const)(
+		"shows only shipped %s controls and keeps verified values on failure",
+		async (mode) => {
+			const execution = {
+				mode,
+				maxConcurrentTasks: mode === "managed" ? 16 : undefined,
+				message: "Saved; run /reload",
+			};
+			const config = {
+				subagentExecution: execution,
+				availableDefaultModels: [],
+				implementationGuidance: "medium",
+				steeringMode: "one-at-a-time",
+				followUpMode: "one-at-a-time",
+				transport: "auto",
+			} as unknown as SettingsConfig;
+			const onSubagentExecutionChange = vi
+				.fn<SettingsCallbacks["onSubagentExecutionChange"]>()
+				.mockResolvedValueOnce(undefined)
+				.mockResolvedValueOnce({ ...execution, maxConcurrentTasks: 1, message: "Saved limit 1" });
+			const list = new SettingsSelectorComponent(config, {
+				onSubagentExecutionChange,
+			} as unknown as SettingsCallbacks).getSettingsList();
+			list.selectItem("subagent-execution-mode");
+			const render = () => stripAnsi(list.render(120).join("\n"));
+			expect(render()).toContain("Subagent execution mode");
+			expect(render()).toContain("Saved; run /reload");
+			expect(render().includes("Max concurrent subagent tasks")).toBe(mode === "managed");
+			list.handleInput("\r");
+			await Promise.resolve();
+			expect(onSubagentExecutionChange).toHaveBeenCalledWith(mode === "legacy" ? "managed" : "legacy");
+			expect(render()).toContain(mode);
+			if (mode === "managed") {
+				list.selectItem("max-concurrent-tasks");
+				list.handleInput("\r");
+				await Promise.resolve();
+				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith(1);
+				expect(render()).toContain("Saved limit 1");
+			}
+		},
+	);
+
 	it("cycles through all implementation guidance levels", () => {
 		const onImplementationGuidanceChange = vi.fn();
 		const config = {

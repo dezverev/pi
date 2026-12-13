@@ -359,6 +359,32 @@ describe("queue and execution", () => {
 		expect(events.map(({ sequence }) => sequence)).toEqual(events.map((_, i) => i + 1));
 	});
 
+	it.each(["timeout", "cancelled"])(
+		"preserves opted-in native failures on %s without accepting success",
+		async (reason) => {
+			const held = gate();
+			const value = { isError: true, structuredContent: { complete: false, findings: ["partial"] } };
+			const job = manager.foreground(
+				request({
+					async execute() {
+						await held.wait;
+						return { state: "failed", retainFailureOnStop: true, value };
+					},
+				}),
+			);
+			await vi.advanceTimersByTimeAsync(0);
+			if (reason === "timeout") await vi.advanceTimersByTimeAsync(30 * 60_000);
+			else manager.cancel(job.id);
+			expect(manager.status(job.id)?.state).toBe("draining");
+			held.release();
+			const terminal = { state: reason === "timeout" ? "failed" : "cancelled", reason };
+			const result = await job.completion;
+			expect(result.value).toBe(value);
+			expect(result).toMatchObject(terminal);
+			expect(manager.status(job.id)).toMatchObject(terminal);
+		},
+	);
+
 	it("lets foreground abort win before terminal commit, not after; releases the guard only after descendants", async () => {
 		const held = gate();
 		const release = vi.fn();
@@ -370,7 +396,7 @@ describe("queue and execution", () => {
 				signal: parent.signal,
 				async execute(context) {
 					void context.child("debuggersubagent", async () => held.wait);
-					return ok;
+					return { state: "completed", retainFailureOnStop: true, value: { handoffAccepted: true } };
 				},
 			}),
 		);

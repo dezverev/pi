@@ -448,6 +448,8 @@ export class AgentSession {
 	private _transitioning = false;
 	private _disposed = false;
 	private _shutdown?: Promise<void>;
+	private _shutdownDrain?: Promise<void>;
+	private _preflightsDrained?: () => void;
 
 	/** @internal Runtime construction sees the fenced candidate before settings publication. */
 	get subagentTaskManager(): SubagentTaskManager | undefined {
@@ -1588,15 +1590,37 @@ export class AgentSession {
 		if (this.workerTaskContext) await this._cacheWarmer?.drain();
 	}
 
+	/** @internal Fence managed quit before runtime shutdown hooks, retaining the runner and usage sinks. */
+	drainForShutdown(): Promise<void> {
+		if (this._shutdownDrain) return this._shutdownDrain;
+		if (!this._movementLease) return this.abort();
+		const done = Promise.withResolvers<void>();
+		this._shutdownDrain = done.promise;
+		// Input hooks precede isStreaming. Don't change ordinary idle semantics or wait on slash
+		// commands, which can themselves initiate session replacement.
+		const preflight = this._promptPreflightCount
+			? new Promise<void>((resolve) => {
+					this._preflightsDrained = resolve;
+				})
+			: undefined;
+		const tasks = this._taskManager?.shutdown();
+		const warming = this._cacheWarmer?.drain();
+		this._abortForDisposal();
+		void Promise.all([preflight, tasks, warming, this.waitForIdle(), this.agent.waitForIdle()]).then(
+			() => done.resolve(),
+			done.reject,
+		);
+		return done.promise;
+	}
+
 	/** Keep usage sinks and movement lease until owned work finishes cleanup. */
 	shutdown(): Promise<void> {
 		if (this._shutdown) return this._shutdown;
 		const done = Promise.withResolvers<void>();
 		this._shutdown = done.promise;
-		const tasks = this._taskManager?.shutdown();
-		const warming = this._movementLease ? this._cacheWarmer?.drain() : undefined;
-		if (!this._disposed) this._abortForDisposal();
-		void Promise.all([tasks, warming])
+		const drain = this._movementLease ? this.drainForShutdown() : Promise.resolve();
+		if (!this._movementLease && !this._disposed) this._abortForDisposal();
+		void drain
 			.then(() => {
 				this._disposeResources();
 				this._movementLease?.release();
@@ -1616,6 +1640,10 @@ export class AgentSession {
 	}
 
 	private _abortForDisposal(): void {
+		if (this._shutdownDrain) {
+			if (this._isAgentRunActive) this._agentRunAbortRequested = true;
+			if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
+		}
 		this._goalController?.abort();
 		try {
 			this.abortRetry();
@@ -2137,6 +2165,7 @@ export class AgentSession {
 		let messages: AgentMessage[];
 		try {
 			messages = await this._prepareRun(trigger);
+			if (this._movementLease) this._assertOpen();
 		} catch (error) {
 			this._isAgentRunActive = false;
 			this._flushPendingBashMessages();
@@ -2401,6 +2430,19 @@ export class AgentSession {
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		this._assertRuntimeReady();
 		options?.preflightSignal?.throwIfAborted();
+		if (this.isSubagentModeCommand(text)) {
+			if (
+				options?.expandPromptTemplates === false ||
+				this.subagentHost === "worker" ||
+				this.subagentHost === "print" ||
+				this.subagentHost === "json"
+			) {
+				throw new Error("Use /subagents mode in an interactive session.");
+			}
+			await this._executeSubagentModeCommand(text);
+			options?.preflightResult?.("handled");
+			return;
+		}
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
 			return;
@@ -2458,12 +2500,16 @@ export class AgentSession {
 
 		// Reserve the context through async input hooks and auth checks so tree navigation cannot
 		// start meanwhile (#9154). _startRun marks the run active synchronously, so there is no gap.
+		this._assertOpen();
 		this._promptPreflightCount++;
 		let trigger: BeforeAgentStartTrigger | undefined;
 		try {
 			trigger = await this._trackGoalInput(this._preparePrompt(text, options));
 		} finally {
-			this._promptPreflightCount--;
+			if (--this._promptPreflightCount === 0) {
+				this._preflightsDrained?.();
+				this._preflightsDrained = undefined;
+			}
 		}
 		options?.preflightSignal?.throwIfAborted();
 		if (!trigger) return;
@@ -2639,6 +2685,73 @@ export class AgentSession {
 	/**
 	 * Try to execute an extension command. Returns true if command was found and executed.
 	 */
+	/** @internal Keep the legacy extension route, including its normal queue checks. */
+	isSubagentModeCommand(text: string): boolean {
+		return (
+			/^\/subagents(?:\s|$)/u.test(text) &&
+			(this.effectiveSubagentExecution.mode === "managed" || !this._extensionRunner.getCommand("subagents"))
+		);
+	}
+
+	/** @internal Read verified preferences or save a single control without changing this generation. */
+	async subagentExecutionStatus(change?: SubagentExecutionSnapshot["mode"] | number) {
+		if (this.subagentHost === "worker") throw new Error("Subagent preferences belong to the parent session.");
+		const effective = this.effectiveSubagentExecution;
+		let saved: SubagentExecutionSnapshot;
+		if (change === undefined) {
+			saved = await this.settingsManager.preflightSubagentExecution();
+		} else {
+			if (this._taskManager?.busy)
+				throw new Error(
+					"Subagents busy. Wait for completion or cancel and wait for cleanup before changing settings.",
+				);
+			const gate = this.beginOwnerTransition();
+			try {
+				saved = await this.settingsManager.saveSubagentExecution(
+					typeof change === "number"
+						? { subagentTasks: { maxConcurrentTasks: change } }
+						: { subagentExecutionMode: change },
+				);
+			} finally {
+				gate?.release();
+			}
+		}
+		const describe = (snapshot: SubagentExecutionSnapshot) =>
+			snapshot.mode === "legacy" ? "legacy" : `managed (limit ${snapshot.tasks.maxConcurrentTasks})`;
+		const reload =
+			describe(effective) === describe(saved) ? "No /reload required." : "Run /reload or restart to apply.";
+		const collision = this._extensionRunner.getCommand("subagents")
+			? " /subagents conflicts with an extension. Use /settings."
+			: "";
+		return {
+			mode: saved.mode,
+			maxConcurrentTasks: effective.mode === "managed" ? saved.tasks.maxConcurrentTasks : undefined,
+			message: `Subagent execution: effective ${describe(effective)}, saved ${describe(saved)}. ${reload}${collision}`,
+		};
+	}
+
+	private async _executeSubagentModeCommand(text: string): Promise<void> {
+		const [, action, value = "status", extra] = text.trim().split(/\s+/u);
+		if (this._extensionRunner.getCommand("subagents")) {
+			this._extensionUIContext?.notify("/subagents conflicts with an extension. Use /settings.", "warning");
+			return;
+		}
+		if (action !== "mode" || extra || (value !== "legacy" && value !== "managed" && value !== "status")) {
+			this._extensionUIContext?.notify("Usage: /subagents mode [legacy|managed|status]", "warning");
+			return;
+		}
+		try {
+			const status = await this.subagentExecutionStatus(value === "status" ? undefined : value);
+			this._extensionUIContext?.notify(status.message, "info");
+		} catch (error) {
+			if (!this._extensionUIContext) throw error;
+			this._extensionUIContext.notify(
+				`Subagent settings error: ${error instanceof Error ? error.message : String(error)}`,
+				"error",
+			);
+		}
+	}
+
 	private async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
@@ -2647,6 +2760,11 @@ export class AgentSession {
 
 		const command = this._extensionRunner.getCommand(commandName);
 		if (!command) return false;
+		if (commandName === "subagents")
+			this._extensionUIContext?.notify(
+				"An extension owns /subagents. Use /settings for subagent execution mode.",
+				"warning",
+			);
 
 		// Get command context from extension runner (includes session control methods)
 		const ctx = this._extensionRunner.createCommandContext();
@@ -2704,6 +2822,7 @@ export class AgentSession {
 	): Promise<QueuedInputDisposition> {
 		this._assertRuntimeReady();
 		if (text.startsWith("/")) {
+			if (this.isSubagentModeCommand(text)) throw new Error("Cannot queue /subagents. Use prompt() instead.");
 			this._throwIfExtensionCommand(text);
 		}
 
@@ -4006,7 +4125,17 @@ export class AgentSession {
 				},
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._baseSystemPromptOptions,
-				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
+				executeTool: (callerId, name, args, options, parentSignal) => {
+					if (
+						(this._taskManager || this.workerTaskContext) &&
+						parentSignal &&
+						options.signal &&
+						options.signal !== parentSignal
+					) {
+						options = { ...options, signal: AbortSignal.any([parentSignal, options.signal]) };
+					}
+					return this._executeNestedToolCall(callerId, name, args, options);
+				},
 				getCallableTools: () => this._getCallableTools(),
 			},
 			{
@@ -4265,8 +4394,9 @@ export class AgentSession {
 		};
 	}
 
-	private _assertOpen(): void {
-		if (this._disposed || this._shutdown) throw new Error("Session closed");
+	/** @internal Also guard SDK stream callbacks retained beyond the owning session. */
+	_assertOpen(): void {
+		if (this._disposed || this._shutdown || this._shutdownDrain) throw new Error("Session closed");
 	}
 
 	private _assertRuntimeReady(): void {

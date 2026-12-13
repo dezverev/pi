@@ -184,8 +184,8 @@ export class AgentSessionRuntime {
 		// Settle any active response first so the aborted turn (including tool
 		// results) is persisted to the outgoing session before it is replaced.
 		const { session, services } = this;
-		const tasks = reason === "quit" ? session.subagentTaskManager?.shutdown() : undefined;
-		await Promise.all([session.abort(), tasks]);
+		if (reason === "quit" && session.subagentTaskManager) await session.drainForShutdown();
+		else await session.abort();
 		try {
 			await emitSessionShutdownEvent(session.extensionRunner, {
 				type: "session_shutdown",

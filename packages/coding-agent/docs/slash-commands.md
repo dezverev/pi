@@ -21,6 +21,7 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | Command | Description |
 |---|---|
 | `/goal <prompt>` or `/goal @path/to/design.md` | Start [goal mode](subagents.md#goal-mode); `/goal off` stops automatic review and continuation |
+| `/subagents mode [legacy\|managed\|status]` | Show effective and saved [execution mode](subagents.md#execution-mode) or save a choice for `/reload`. Use `/settings` if an extension owns the command. |
 | `/readsubagent [on\|off\|toggle\|status]` | Control the non-debug scout |
 | `/vettingagents [on\|off\|toggle\|status]` | Control the three-lens reviewer |
 | `/implementationsubagent [on\|off\|toggle\|status\|config]` | Control the implementation worker or show its profile configuration |

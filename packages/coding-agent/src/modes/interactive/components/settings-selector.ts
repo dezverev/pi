@@ -23,6 +23,7 @@ import {
 	type MermaidRenderingMode,
 	type QuietStartup,
 	type SessionShareDestination,
+	type SubagentExecutionSnapshot,
 	type TuiMode,
 	type WarningSettings,
 } from "../../../core/settings-manager.ts";
@@ -72,6 +73,7 @@ export interface SettingsConfig {
 	useReadSubagent: boolean;
 	useVettingAgents: boolean;
 	useImplementationSubagent: boolean;
+	subagentExecution?: { mode: SubagentExecutionSnapshot["mode"]; maxConcurrentTasks?: number; message: string };
 	implementationGuidance: ImplementationGuidance;
 	allowImplementationDebugging: boolean;
 	steeringMode: "all" | "one-at-a-time";
@@ -119,6 +121,9 @@ export interface SettingsCallbacks {
 	onUseReadSubagentChange: (enabled: boolean) => void;
 	onUseVettingAgentsChange: (enabled: boolean) => void;
 	onUseImplementationSubagentChange: (enabled: boolean) => void;
+	onSubagentExecutionChange: (
+		change: SubagentExecutionSnapshot["mode"] | number,
+	) => Promise<SettingsConfig["subagentExecution"]>;
 	onImplementationGuidanceChange: (guidance: ImplementationGuidance) => void;
 	onAllowImplementationDebuggingChange: (enabled: boolean) => void;
 	onSteeringModeChange: (mode: "all" | "one-at-a-time") => void;
@@ -493,6 +498,26 @@ export class SettingsSelectorComponent extends Container {
 		const currentDefaultModelKey = defaultModelByValue.has(config.defaultModel) ? config.defaultModel : undefined;
 		const currentModelKey = config.currentModel ? modelSettingKey(config.currentModel) : undefined;
 
+		const executionItems: SettingItem[] = [];
+		let execution = config.subagentExecution;
+		let savingExecution = false;
+		if (execution) {
+			executionItems.push({
+				id: "subagent-execution-mode",
+				label: "Subagent execution mode",
+				description: execution.message,
+				currentValue: execution.mode,
+				values: ["legacy", "managed"],
+			});
+			if (execution.maxConcurrentTasks !== undefined)
+				executionItems.push({
+					id: "max-concurrent-tasks",
+					label: "Max concurrent subagent tasks",
+					description: `Top-level calls per session. ${execution.message}`,
+					currentValue: String(execution.maxConcurrentTasks),
+					values: Array.from({ length: 16 }, (_, i) => String(i + 1)),
+				});
+		}
 		const items: SettingItem[] = [
 			{
 				id: "autocompact",
@@ -501,6 +526,7 @@ export class SettingsSelectorComponent extends Container {
 				currentValue: config.autoCompact ? "true" : "false",
 				values: ["true", "false"],
 			},
+			...executionItems,
 			{
 				id: "use-readsubagent",
 				label: "Use readsubagent",
@@ -947,6 +973,33 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "skill-commands":
 						callbacks.onEnableSkillCommandsChange(newValue === "true");
+						break;
+					case "subagent-execution-mode":
+					case "max-concurrent-tasks":
+						if (!execution) break;
+						// SettingsList cycles optimistically. Keep the verified value until readback succeeds.
+						this.settingsList.updateValue(
+							id,
+							id === "max-concurrent-tasks" ? String(execution.maxConcurrentTasks) : execution.mode,
+						);
+						if (savingExecution) break;
+						savingExecution = true;
+						void callbacks
+							.onSubagentExecutionChange(
+								id === "max-concurrent-tasks"
+									? Number(newValue)
+									: (newValue as SubagentExecutionSnapshot["mode"]),
+							)
+							.then((saved) => {
+								savingExecution = false;
+								if (!saved) return;
+								execution = saved;
+								for (const item of executionItems) {
+									const limit = item.id === "max-concurrent-tasks";
+									item.currentValue = limit ? String(saved.maxConcurrentTasks) : saved.mode;
+									item.description = limit ? `Top-level calls per session. ${saved.message}` : saved.message;
+								}
+							});
 						break;
 					case "use-readsubagent":
 						callbacks.onUseReadSubagentChange(newValue === "true");

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **[Managed foreground subagents](docs/subagents.md#execution-mode):** Opt in with `/subagents mode managed` and `/reload` to limit concurrent specialist calls per session. Direct execution remains the default.
+
 ## [1.9.1] - 2026-12-12
 
 ### New Features

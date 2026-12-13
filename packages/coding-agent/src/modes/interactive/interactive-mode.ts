@@ -817,6 +817,14 @@ export class InteractiveMode {
 			};
 		}
 
+		if (!this.session.extensionRunner.getCommand("subagents")) {
+			slashCommands.push({
+				name: "subagents",
+				description: "Subagent execution mode",
+				argumentHint: "mode [legacy|managed|status]",
+			});
+		}
+
 		// Convert prompt templates to SlashCommand format for autocomplete
 		const templateCommands: SlashCommand[] = this.session.promptTemplates.map((cmd) => ({
 			name: cmd.name,
@@ -3320,8 +3328,8 @@ export class InteractiveMode {
 
 			// Handle commands
 			if (text === "/settings") {
-				this.showSettingsSelector();
 				this.editor.setText("");
+				await this.showSettingsSelector();
 				return;
 			}
 			if (text === "/scoped-models") {
@@ -4961,6 +4969,7 @@ export class InteractiveMode {
 
 	private isExtensionCommand(text: string): boolean {
 		if (!text.startsWith("/")) return false;
+		if (this.session.isSubagentModeCommand(text)) return true;
 		// Like extension commands, native goal controls must not wait in the compaction queue.
 		if (text === "/goal" || /^\/goal\s+off$/u.test(text)) return true;
 
@@ -5099,7 +5108,13 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	private showSettingsSelector(): void {
+	private async showSettingsSelector(): Promise<void> {
+		const session = this.session;
+		const subagentExecution = await session.subagentExecutionStatus().catch((error) => {
+			this.showError(String(error));
+			return undefined;
+		});
+		if (this.session !== session) return;
 		this.showSelector((done) => {
 			let selector: SettingsSelectorComponent | undefined;
 			const defaultProvider = this.settingsManager.getDefaultProvider();
@@ -5107,6 +5122,7 @@ export class InteractiveMode {
 			const defaultModel = defaultProvider && defaultModelId ? `${defaultProvider}/${defaultModelId}` : "not set";
 			selector = new SettingsSelectorComponent(
 				{
+					subagentExecution,
 					autoCompact: this.session.autoCompactionEnabled,
 					defaultModel,
 					currentModel: this.session.model,
@@ -5185,6 +5201,16 @@ export class InteractiveMode {
 					onEnableSkillCommandsChange: (enabled) => {
 						this.settingsManager.setEnableSkillCommands(enabled);
 						this.setupAutocompleteProvider();
+					},
+					onSubagentExecutionChange: async (change) => {
+						try {
+							const saved = await session.subagentExecutionStatus(change);
+							this.showStatus(saved.message);
+							return saved;
+						} catch (error) {
+							this.showError(`Subagent settings error: ${String(error)}`);
+							return undefined;
+						}
 					},
 					onUseReadSubagentChange: (enabled) => this.settingsManager.setUseReadSubagent(enabled),
 					onUseVettingAgentsChange: (enabled) => this.settingsManager.setUseVettingAgents(enabled),

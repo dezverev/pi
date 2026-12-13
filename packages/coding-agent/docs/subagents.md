@@ -60,6 +60,16 @@ Goal mode does not grant permission to perform restricted actions.
 
 Each round incurs three reviewer runs. `/goal` shows whether goal mode is on. `/goal off` cancels pending review and prevents another automatic turn without interrupting work already underway. Escape aborts the run. Goals do not restart when a session is resumed. Enable `vettingagents` before starting; its normal profile, tool permissions, and usage accounting apply.
 
+## Execution mode
+
+By default (`legacy`), Pi calls each specialist directly. To limit concurrent work, choose **Subagent execution mode** in `/settings` or enter `/subagents mode managed`, then run `/reload`. Managed calls still return the specialist's result in the foreground. The same five tools, model settings and exclusions apply.
+
+In managed mode, **Max concurrent subagent tasks** in `/settings` limits top-level invocations per session (1–16, default 3), not model connections. A vetting call uses one slot for all three parallel reviewers, and nested workers share their parent's slot. Up to 32 calls can wait in order for up to five minutes. Implementation work requires immediate capacity and the process-wide implementation lock; it never queues.
+
+`/subagents mode` or `/subagents mode status` shows the effective and saved settings without calling a model. If an extension owns `/subagents`, legacy mode runs the extension; use `/settings` instead. Changes are saved in the parent agent directory, not the project, and apply together on successful `/reload` or startup. Wait for active work to finish or cancel it and wait for cleanup before changing settings or reloading.
+
+To switch back, enter `/subagents mode legacy` and `/reload`. The saved limit stays available for next time. A failed managed call is never retried automatically in legacy mode.
+
 ## Enable and disable
 
 In the terminal, use `/<tool> on`, `/<tool> off`, `/<tool> toggle`, or `/<tool> status`, for example `/readsubagent off`. With no argument, the command shows status. These commands change the current session's tool loadout without making a model call. They cannot bypass `--exclude-tools` or an explicit `--tools` allowlist. Set `"defaultTools": ["-readsubagent", "-vettingagents", "-implementationsubagent", "-debuggersubagent", "-visual-critic"]` in your ordinary [settings](settings.md#tools) to start new sessions with them off.

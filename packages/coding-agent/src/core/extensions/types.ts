@@ -2289,6 +2289,7 @@ export interface ExtensionContextActions {
 		name: string,
 		args: unknown,
 		options: ExecuteToolOptions,
+		parentSignal?: AbortSignal,
 	) => Promise<AgentToolCallOutcome>;
 	/** Backs `ExtensionToolContext.tools`. */
 	getCallableTools?: () => readonly AgentTool[];

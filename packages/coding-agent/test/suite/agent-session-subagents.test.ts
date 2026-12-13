@@ -114,6 +114,7 @@ describe("built-in subagents", () => {
 
 	async function start(options?: {
 		mode?: "legacy" | "managed";
+		subagentHost?: "interactive" | "worker" | "print" | "json";
 		cwd?: string;
 		persist?: boolean;
 		sessionManager?: SessionManager;
@@ -152,6 +153,7 @@ describe("built-in subagents", () => {
 			sessionManager,
 			model: harness.getModel(),
 			modelRuntime: harness.session.modelRuntime,
+			subagentHost: options?.subagentHost,
 			noTools: options?.noTools,
 			tools: options?.tools,
 			excludeTools: options?.excludeTools,
@@ -159,6 +161,124 @@ describe("built-in subagents", () => {
 		parent = session;
 		return { ...harness, session };
 	}
+
+	test.each(["print", "json", "worker"] as const)(
+		"%s rejects mode commands before prompting",
+		async (subagentHost) => {
+			const { session } = await start({ subagentHost });
+			const save = vi.spyOn(session.settingsManager, "saveSubagentExecution");
+			await expect(session.prompt("/subagents mode managed")).rejects.toThrow("interactive");
+			expect(save).not.toHaveBeenCalled();
+			expect(session.messages).toEqual([]);
+		},
+	);
+
+	test("mode commands and settings share verified saves, effective generations and rollback", async () => {
+		const { session } = await start({ subagentHost: "interactive" });
+		const prompt = vi.spyOn(session.agent, "prompt");
+		const notify = vi.fn();
+		await session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+		const save = vi.spyOn(session.settingsManager, "saveSubagentExecution");
+		for (const command of ["/subagents mode", "/subagents mode status"]) {
+			await session.prompt(command);
+			expect(notify).toHaveBeenLastCalledWith(
+				expect.stringContaining("effective legacy, saved legacy. No /reload"),
+				"info",
+			);
+		}
+		await session.prompt("/subagents mode managed extra");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("Usage:"), "warning");
+		await expect(session.steer("/subagents mode managed")).rejects.toThrow("Cannot queue");
+		await expect(session.followUp("/subagents mode status")).rejects.toThrow("Cannot queue");
+		await expect(session.prompt("/subagents mode managed", { expandPromptTemplates: false })).rejects.toThrow(
+			"interactive",
+		);
+		expect(save).not.toHaveBeenCalled();
+		expect(prompt).not.toHaveBeenCalled();
+		save.mockRejectedValueOnce(new Error("write failed"));
+		await session.prompt("/subagents mode managed");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("write failed"), "error");
+		expect((await session.subagentExecutionStatus()).mode).toBe("legacy");
+		await session.prompt("/subagents mode managed");
+		expect(notify).toHaveBeenLastCalledWith(
+			expect.stringContaining("effective legacy, saved managed (limit 3). Run /reload"),
+			"info",
+		);
+		expect(session.subagentTaskManager).toBeUndefined();
+		expect((await session.subagentExecutionStatus()).maxConcurrentTasks).toBeUndefined();
+		await session.reload();
+		expect(session.subagentTaskManager).toBeDefined();
+		expect(await session.subagentExecutionStatus(16)).toMatchObject({
+			maxConcurrentTasks: 16,
+			message: expect.stringContaining("effective managed (limit 3), saved managed (limit 16). Run /reload"),
+		});
+		expect(session.effectiveSubagentExecution.tasks.maxConcurrentTasks).toBe(3);
+		await session.reload();
+		expect(session.effectiveSubagentExecution.tasks.maxConcurrentTasks).toBe(16);
+		await session.prompt("/subagents mode legacy");
+		expect(session.subagentTaskManager).toBeDefined();
+		await session.reload();
+		expect(session.subagentTaskManager).toBeUndefined();
+		expect(session.effectiveSubagentExecution.tasks.maxConcurrentTasks).toBe(16);
+		expect(session.messages).toEqual([]);
+	});
+
+	bothModes("%s handles /subagents extension ownership without changing settings", async (mode) => {
+		const handler = vi.fn(async (_args: string) => {});
+		const { session } = await start({
+			mode,
+			extensions: [
+				(pi) => {
+					pi.registerCommand("subagents", { handler });
+				},
+			],
+		});
+		const notify = vi.fn();
+		await session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+		await session.prompt("/subagents mode managed");
+		expect(handler.mock.calls.map(([args]) => args)).toEqual(mode === "legacy" ? ["mode managed"] : []);
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining("/settings"), "warning");
+		expect(await session.subagentExecutionStatus()).toMatchObject({
+			mode,
+			message: expect.stringContaining("extension"),
+		});
+		expect(session.messages).toEqual([]);
+	});
+
+	test("busy foreground owner vetoes mode and concurrency saves without cancellation", async () => {
+		const { session } = await start({ mode: "managed" });
+		const notify = vi.fn();
+		await session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+		const manager = session.subagentTaskManager!;
+		const release = Promise.withResolvers<void>();
+		const hold = manager.foreground({
+			owner: manager.owner,
+			runId: "hold",
+			callId: "hold",
+			turnId: "hold",
+			role: "readsubagent",
+			model: "hold",
+			thinking: "off",
+			title: "hold",
+			cwd: root,
+			recheck() {},
+			async execute() {
+				await release.promise;
+				return { state: "completed", value: "done" };
+			},
+		});
+		try {
+			await session.prompt("/subagents mode legacy");
+			expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("busy"), "error");
+			await expect(session.subagentExecutionStatus(2)).rejects.toThrow("busy");
+			await expect(session.reload()).rejects.toThrow("busy");
+			await session.prompt("/subagents mode status");
+			expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("saved managed (limit 1)"), "info");
+		} finally {
+			release.resolve();
+			await expect(hold.completion).resolves.toMatchObject({ state: "completed", value: "done" });
+		}
+	});
 
 	bothModes("%s keeps legacy routing and declarations on first and follow-up requests", async (mode) => {
 		const run = await start({ mode });
@@ -721,6 +841,62 @@ describe("built-in subagents", () => {
 		acceptanceCriteria: ["The fixture contains the expected export header"],
 		focusedValidation: ["Read the export fixture and check its header"],
 	};
+
+	test("managed parent abort reaches an independently signalled nested implementation and retains verification", async () => {
+		profile("implementationsubagent", "vetter");
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+		writeFileSync(join(root, implementationArgs.implementationDoc), "Approved design");
+		const independent = new AbortController();
+		let nested: unknown;
+		const run = await start({
+			mode: "managed",
+			extensions: [
+				(pi) => {
+					pi.registerTool({
+						name: "delegate",
+						label: "Delegate",
+						description: "Call implementation",
+						parameters: Type.Object({}),
+						async execute(_id, _args, _signal, _update, ctx) {
+							const outcome = await ctx.executeTool("implementationsubagent", implementationArgs, {
+								signal: independent.signal,
+							});
+							nested = outcome;
+							return { content: outcome.result.content, details: {} };
+						},
+					});
+				},
+			],
+		});
+		const requested = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("delegate", {})], { stopReason: "toolUse" }),
+			async () => {
+				requested.resolve();
+				await release.promise;
+				return fauxAssistantMessage("Interrupted");
+			},
+		]);
+		const turn = run.session.prompt("Delegate a piece");
+		await requested.promise;
+		const cancellation = run.session.abort();
+		release.resolve();
+		await Promise.all([turn, cancellation]);
+		expect(independent.signal.aborted).toBe(false);
+		expect(run.session.subagentTaskManager?.list()).toMatchObject([
+			{ state: "cancelled", possiblePartialEdits: true },
+		]);
+		const evidence = { executionStatus: "aborted", handoffAccepted: false, documentUnchanged: true };
+		expect(nested).toMatchObject({
+			isError: true,
+			result: {
+				details: evidence,
+				structuredContent: evidence,
+				content: [{ text: expect.stringContaining("handoffAccepted=false") }],
+			},
+		});
+	});
 
 	bothModes("%s delegates a piece with writes, live activity, a ledger and nested scout usage", async (mode) => {
 		const name = "implementationsubagent";
@@ -2422,6 +2598,51 @@ describe("built-in subagents", () => {
 		expect(output).toContain("Feasibility against the live tree completed · faux/vetter");
 		expect(output).toContain("Consistency / severity completed · faux/vetter");
 		expect(output).toContain("tokens (all lenses): 4 turns");
+	});
+
+	test("managed cancelled vetting preserves finished lens findings and marks the interrupted lens", async () => {
+		const run = await start({ mode: "managed" });
+		const manager = run.session.subagentTaskManager!;
+		let structured: unknown;
+		run.session.subscribe((event) => {
+			if (event.type === "tool_execution_end" && event.toolName === "vettingagents")
+				structured = event.result.structuredContent;
+		});
+		const requested = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const review = async (ctx: TranscriptContext) => {
+			if (task(ctx).includes("Research / grounding")) {
+				requested.resolve();
+				await release.promise;
+			}
+			return fauxAssistantMessage(
+				JSON.stringify({
+					verdict: "Requires changes",
+					findings: [{ severity: "blocker", citation: "config.ts:12", evidence: "Verified" }],
+					verificationGaps: [],
+				}),
+			);
+		};
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("vettingagents", { task: "Verify the plan" })], { stopReason: "toolUse" }),
+			review,
+			review,
+			review,
+			fauxAssistantMessage("Interrupted"),
+		]);
+		const turn = run.session.prompt("Vet");
+		await requested.promise;
+		try {
+			await vi.waitFor(() => expect(manager.list()[0].activeChildren).toBe(1));
+			manager.cancel(manager.list()[0].id);
+		} finally {
+			release.resolve();
+		}
+		await turn;
+		expect(manager.list()).toMatchObject([{ state: "cancelled", activeChildren: 0 }]);
+		expect(getToolResult(run, "vettingagents").isError).toBe(true);
+		const finished = { status: "completed", review: { findings: [{ citation: "config.ts:12" }] } };
+		expect(structured).toMatchObject({ complete: false, lenses: [{ status: "aborted" }, finished, finished] });
 	});
 
 	test("returns other lenses' evidence and an error when one lens fails", async () => {
