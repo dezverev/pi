@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -13,6 +14,7 @@ import { setKeybindings, TuiMainScreen } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal.ts";
+import { getPackageDir } from "../../src/config.ts";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
 import type { ExtensionUIContext, InlineExtension } from "../../src/core/extensions/index.ts";
@@ -21,6 +23,7 @@ import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
+import { BUILTIN_SLASH_COMMANDS } from "../../src/core/slash-commands.ts";
 import { IMPLEMENTATION_DOC_ROOT } from "../../src/core/subagents/implementation-docs.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "../../src/core/subagents/names.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
@@ -139,6 +142,57 @@ describe("built-in subagents", () => {
 		parent = session;
 		return { ...harness, session };
 	}
+
+	test("keeps legacy routing and declarations on the first and follow-up provider requests", async () => {
+		const run = await start();
+		const specialists = [
+			"readsubagent",
+			"vettingagents",
+			"implementationsubagent",
+			"debuggersubagent",
+			"visual-critic",
+		];
+		const commands = BUILTIN_SLASH_COMMANDS.map(({ name }) => name);
+		expect(commands).toEqual(expect.arrayContaining([...specialists, "implementation-mode"]));
+		for (const name of ["tasks", "sidetask", "subagents"]) expect(commands).not.toContain(name);
+		const notices: string[] = [];
+		await run.session.bindExtensions({ uiContext: createTestUiContext({ notify: (text) => notices.push(text) }) });
+		for (const name of specialists) await run.session.prompt(`/${name} status`);
+		expect(notices).toEqual(specialists.map((name) => `${name}: on`));
+		expect(run.session.messages).toEqual([]);
+
+		const requests: TranscriptContext[] = [];
+		run.setResponses(
+			["Ready", "Done"].map((reply) => (context: TranscriptContext) => {
+				requests.push(context);
+				return fauxAssistantMessage(reply);
+			}),
+		);
+		await run.session.prompt("Where is reload implemented?");
+		await run.session.prompt("What about settings?");
+		expect(requests.map(({ messages }) => messages.map(({ role }) => role))).toEqual([
+			["system", "user"],
+			["system", "user", "assistant", "user"],
+		]);
+		for (const request of requests) {
+			const prompt = getCurrentSystemPrompt(request.messages);
+			const declarations = getCurrentTools(request.messages);
+			expect(tools(request)).toEqual(["read", "bash", "edit", "write", ...specialists]);
+			// Baseline 5ce181908: full prompt and ordered declarations (including schemas), modulo local paths.
+			const surface = JSON.stringify({ prompt, declarations })
+				.replaceAll(root.replace(/\\/g, "/"), "<fixture>")
+				.replaceAll(getPackageDir(), "<package>");
+			expect(surface).not.toMatch(/sidetask|task_(start|status|wait|result|cancel)|\/tasks\b/);
+			expect(prompt).toContain("Use readsubagent first for initial context in unfamiliar repo areas");
+			expect(prompt).toContain("Call debuggersubagent proactively");
+			expect(prompt).toContain("Use vettingagents for adversarial verification");
+			expect(prompt).toContain("When the project's visual gate requires independent review");
+			expect(prompt).toContain("Advance only when handoffAccepted=true");
+			expect(createHash("sha256").update(surface).digest("hex")).toBe(
+				"5af820a2424bde81c1ea300173f48c4f1199b42601becaca50054f7fe0954f64",
+			);
+		}
+	});
 
 	test("registers as core tools without extensions and toggles them without a model turn", async () => {
 		const { session } = await start({
