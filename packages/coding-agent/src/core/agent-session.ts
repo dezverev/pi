@@ -1278,6 +1278,7 @@ export class AgentSession {
 		options: ExecuteToolOptions,
 	): Promise<AgentToolCallOutcome> {
 		this._nestedToolCalls ??= new NestedToolCallRunner({
+			isolateToolCalls: () => this.agent.isolateToolCalls,
 			getTools: () => this._getCallableTools(),
 			isSequential: () => this.agent.toolExecution === "sequential",
 			runToolCall: (toolCall, parentId, signal, onUpdate) => {

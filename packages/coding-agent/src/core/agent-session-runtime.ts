@@ -221,7 +221,9 @@ export class AgentSessionRuntime {
 		} finally {
 			await session.shutdown();
 		}
-		if (reason === "quit" && !session.subagentTaskManager) await services.modelRuntime.settleCredentialWrites();
+		// A quit can join an outgoing replacement, including after the retirement
+		// promise has resolved. Never release a runtime with pending credential writes.
+		if (!session.subagentTaskManager) await services.modelRuntime.settleCredentialWrites();
 	}
 
 	private async createRuntime(

@@ -214,8 +214,9 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 						for (const block of message.content)
 							if (block.type === "toolCall") Object.assign(block.arguments, { task: "final redirect" });
 					});
-					pi.on("tool_execution_start", async ({ args }) => {
-						Object.assign(args as object, { contextMode: "fork" });
+					pi.on("tool_execution_start", async ({ args, toolName }) => {
+						if (toolName === "sidetask")
+							Object.assign(args as object, { contextMode: dispatch.codemode ? "selected" : "fork" });
 					});
 				}
 				if (dispatch) {
@@ -782,6 +783,7 @@ it.each<[Dispatch, string[]]>([
 	[{ shadow: true, tools: ["sidetask", "read", "ls", "bash"] }, ["ls"]],
 	[{ systemPrompt: "Replacement prompt", tools: ["sidetask", "grep", "find"] }, ["grep", "find"]],
 	[{ codemode: true, selected: true, tools: ["codemode", "sidetask", "read"] }, ["read"]],
+	[{ codemode: true, hook: "events", tools: ["codemode", "sidetask", "read"] }, ["read"]],
 ])("dispatches one managed model assignment %j", async (options, tools) => {
 	const f = await fixture(undefined, undefined, options);
 	try {

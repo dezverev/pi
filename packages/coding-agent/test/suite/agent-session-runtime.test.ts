@@ -476,31 +476,36 @@ describe("AgentSessionRuntime characterization", () => {
 		},
 	);
 
-	it("joins outgoing shutdown once and skips factory acquisition when quit wins", async () => {
-		const entered = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const hook = vi.fn(async () => {
-			entered.resolve();
-			await release.promise;
-		});
-		const { runtime } = await createRuntimeForTest(
-			(pi) => {
-				pi.on("session_shutdown", hook);
-			},
-			{ managed: true },
-		);
-		const factory = vi.spyOn(runtime as unknown as { factory: CreateAgentSessionRuntimeFactory }, "factory");
-		const shutdown = vi.spyOn(runtime.session, "shutdown");
-		const transition = runtime.newSession();
-		await entered.promise;
-		const done = runtime.dispose();
-		release.resolve();
-		await expect(transition).rejects.toThrow(/shutting down/);
-		await done;
-		expect(hook).toHaveBeenCalledOnce();
-		expect(shutdown).toHaveBeenCalledOnce();
-		expect(factory).not.toHaveBeenCalled();
-	});
+	it.each([true, false])(
+		"joins outgoing shutdown once and settles credentials when quit wins (managed %s)",
+		async (managed) => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const hook = vi.fn(async () => {
+				entered.resolve();
+				await release.promise;
+			});
+			const { runtime } = await createRuntimeForTest(
+				(pi) => {
+					pi.on("session_shutdown", hook);
+				},
+				{ managed },
+			);
+			const settle = vi.spyOn(runtime.services.modelRuntime, "settleCredentialWrites");
+			const factory = vi.spyOn(runtime as unknown as { factory: CreateAgentSessionRuntimeFactory }, "factory");
+			const shutdown = vi.spyOn(runtime.session, "shutdown");
+			const transition = runtime.newSession();
+			await entered.promise;
+			const done = runtime.dispose();
+			release.resolve();
+			await expect(transition).rejects.toThrow(/shutting down/);
+			await done;
+			expect(hook).toHaveBeenCalledOnce();
+			expect(shutdown).toHaveBeenCalledOnce();
+			expect(settle).toHaveBeenCalledOnce();
+			expect(factory).not.toHaveBeenCalled();
+		},
+	);
 
 	it("does not wait on a replacement preflight hook to quit", async () => {
 		const entered = Promise.withResolvers<void>();

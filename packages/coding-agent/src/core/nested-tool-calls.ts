@@ -129,6 +129,8 @@ export type NestedToolExecutionEvent =
 	  };
 
 export interface NestedToolCallHost {
+	/** Keep managed inputs private across asynchronous event listeners. */
+	isolateToolCalls?(): boolean;
 	/** Tools nested calls resolve against. */
 	getTools(): readonly AgentTool[];
 	/** Whether every nested call runs exclusively, as when the agent executes tool calls sequentially. */
@@ -184,18 +186,20 @@ export class NestedToolCallRunner {
 			scope = { recorder: new NestedCallRecorder(), nextId: 1, holdsQueue: false };
 			this.scopes.set(callerId, scope);
 		}
+		const input = (args ?? {}) as AgentToolCall["arguments"];
+		const isolate = this.host.isolateToolCalls?.();
 		const toolCall: AgentToolCall = {
 			type: "toolCall",
 			id: `${callerId}/${scope.nextId++}`,
 			name,
-			arguments: (args ?? {}) as AgentToolCall["arguments"],
+			arguments: isolate ? structuredClone(input) : input,
 		};
 		const record = scope.recorder.start(toolCall);
 		await this.host.emit({
 			type: "tool_execution_start",
 			toolCallId: toolCall.id,
 			toolName: name,
-			args: toolCall.arguments,
+			args: isolate ? structuredClone(input) : input,
 			parentToolCallId: callerId,
 		});
 
@@ -224,7 +228,7 @@ export class NestedToolCallRunner {
 					type: "tool_execution_update",
 					toolCallId: toolCall.id,
 					toolName: name,
-					args: toolCall.arguments,
+					args: isolate ? structuredClone(toolCall.arguments) : toolCall.arguments,
 					partialResult,
 					parentToolCallId: callerId,
 				});
