@@ -180,6 +180,8 @@ import {
 	type StatusIndicator,
 	WorkingStatusIndicator,
 } from "./components/status-indicator.ts";
+import { TaskActivity } from "./components/task-activity.ts";
+import { TaskBrowser, taskText } from "./components/task-browser.ts";
 import { ThemedText } from "./components/themed-text.ts";
 import { ThinkingSelectorComponent } from "./components/thinking-selector.ts";
 import { ToolExecutionComponent } from "./components/tool-execution.ts";
@@ -484,6 +486,14 @@ export class InteractiveMode {
 	private fullscreenLayoutRoot: Component | undefined;
 	private pendingMessagesContainer: Container;
 	private statusContainer: Container;
+	private readonly taskActivity = new TaskActivity(
+		() => this.session,
+		(notice) => {
+			if (notice) this.chatContainer.addChild(new ThemedText(() => theme.fg("muted", notice), 1, 0));
+			this.ui.requestRender();
+		},
+		(message) => this.showWarning(message),
+	);
 	private defaultEditor: CustomEditor;
 	private editor: ActiveEditor;
 	private editorComponentFactory: EditorFactory | undefined;
@@ -817,6 +827,13 @@ export class InteractiveMode {
 			};
 		}
 
+		const localTasks = this.session.classifySubagentCommand("/tasks") === "tasks";
+		if (localTasks)
+			slashCommands.push({
+				name: "tasks",
+				description: "Inspect or cancel subagent tasks",
+				argumentHint: "[<id> | cancel <id>]",
+			});
 		if (this.session.classifySubagentCommand("/sidetask") === "sidetask") {
 			slashCommands.push({
 				name: "sidetask",
@@ -833,17 +850,19 @@ export class InteractiveMode {
 		}
 
 		// Convert prompt templates to SlashCommand format for autocomplete
-		const templateCommands: SlashCommand[] = this.session.promptTemplates.map((cmd) => ({
-			name: cmd.name,
-			description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
-			...(cmd.argumentHint && { argumentHint: cmd.argumentHint }),
-		}));
+		const templateCommands: SlashCommand[] = this.session.promptTemplates
+			.filter((cmd) => !localTasks || cmd.name !== "tasks")
+			.map((cmd) => ({
+				name: cmd.name,
+				description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
+				...(cmd.argumentHint && { argumentHint: cmd.argumentHint }),
+			}));
 
 		// Convert extension commands to SlashCommand format
 		const builtinCommandNames = new Set(slashCommands.map((c) => c.name));
 		const extensionCommands: SlashCommand[] = this.session.extensionRunner
 			.getRegisteredCommands()
-			.filter((cmd) => !builtinCommandNames.has(cmd.name))
+			.filter((cmd) => !builtinCommandNames.has(cmd.name) && (!localTasks || cmd.invocationName !== "tasks"))
 			.map((cmd) => ({
 				name: cmd.invocationName,
 				description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
@@ -1026,10 +1045,13 @@ export class InteractiveMode {
 
 		// Keep one component tree and remount it when changing renderers.
 		this.renderWidgets(); // Initialize with default spacer
+		const statusRows = new Container();
+		statusRows.addChild(this.statusContainer);
+		statusRows.addChild(this.taskActivity);
 		const viewport = createChatViewport({
 			document: this.documentContainer,
 			pendingMessages: this.pendingMessagesContainer,
-			status: this.statusContainer,
+			status: statusRows,
 			widgetsAbove: this.widgetContainerAbove,
 			editor: this.editorContainer,
 			widgetsBelow: this.widgetContainerBelow,
@@ -1043,7 +1065,7 @@ export class InteractiveMode {
 		this.mountInteractiveTui(this.renderer, [
 			this.documentContainer,
 			this.pendingMessagesContainer,
-			this.statusContainer,
+			statusRows,
 			this.widgetContainerAbove,
 			this.editorContainer,
 			this.widgetContainerBelow,
@@ -1294,7 +1316,8 @@ export class InteractiveMode {
 		// Process initial messages
 		if (initialMessage) {
 			try {
-				await this.session.prompt(initialMessage, { images: initialImages });
+				if (this.session.classifySubagentCommand(initialMessage) === "tasks") this.openTasks(initialMessage);
+				else await this.session.prompt(initialMessage, { images: initialImages });
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
@@ -1304,7 +1327,8 @@ export class InteractiveMode {
 		if (initialMessages) {
 			for (const message of initialMessages) {
 				try {
-					await this.session.prompt(message);
+					if (this.session.classifySubagentCommand(message) === "tasks") this.openTasks(message);
+					else await this.session.prompt(message);
 				} catch (error: unknown) {
 					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 					this.showError(errorMessage);
@@ -2222,6 +2246,7 @@ export class InteractiveMode {
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 		this.programStatus.reset();
+		this.taskActivity.reset();
 		this.applyRuntimeSettings();
 
 		if (options.renderBeforeBind) {
@@ -3328,6 +3353,31 @@ export class InteractiveMode {
 		this.showStatus("Startup is still in progress");
 	}
 
+	private openTasks(text: string): void {
+		const session = this.session;
+		const [, action, id, extra] = text.trim().split(/\s+/u);
+		try {
+			if (session.extensionRunner.getCommand("tasks") || session.promptTemplates.some((cmd) => cmd.name === "tasks"))
+				this.showStatus("/tasks uses native task controls; a conflicting command is hidden.");
+			if (action === "cancel" && id && !extra) {
+				const task = session.cancelSubagentTask(id);
+				this.showStatus(
+					taskText(
+						`Task ${task.id}: ${task.state}${task.state === "draining" ? " (cancellation requested)" : ""}`,
+					),
+				);
+				return;
+			}
+			if (id || action === "cancel") throw new Error("Usage: /tasks [<id> | cancel <id>]");
+			void this.showExtensionCustom<void>(
+				(ui, colors, keys, close) => new TaskBrowser(session, ui, colors, keys, close, action),
+				{ overlay: true, overlayOptions: { width: "95%" } },
+			).catch((error) => this.showError(taskText(String(error))));
+		} catch (error) {
+			this.showError(taskText(String(error)));
+		}
+	}
+
 	private rejectBusySubmission(text: string): boolean {
 		const command = this.session.classifySubagentCommand(text);
 		if (this.session.isManualSidetaskRunning && command !== "subagents") {
@@ -3345,6 +3395,11 @@ export class InteractiveMode {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+			if (text.startsWith("/tasks") && this.session.classifySubagentCommand(text) === "tasks") {
+				this.editor.setText("");
+				this.openTasks(text);
+				return;
+			}
 			if (this.session.isManualSidetaskRunning && /^\/sidetask(?:\s+status)?$/u.test(text)) {
 				this.editor.setText("");
 				await this.session.prompt(text);
@@ -3549,6 +3604,11 @@ export class InteractiveMode {
 			await this.init();
 		}
 
+		if (event.type === "task_state" || event.type === "task_run_outcome") {
+			this.taskActivity.handle(event);
+			return;
+		}
+		if (event.type === "agent_settled") this.taskActivity?.handle(event);
 		this.footer.invalidate();
 		this.programStatus.handleEvent(event);
 
@@ -4695,6 +4755,11 @@ export class InteractiveMode {
 
 	private async handleFollowUp(): Promise<void> {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
+		if (this.session.classifySubagentCommand(text) === "tasks") {
+			this.editor.setText("");
+			this.openTasks(text);
+			return;
+		}
 		if (!text || this.rejectBusySubmission(text)) return;
 
 		// Queue input during compaction (extension commands execute immediately)
@@ -6737,6 +6802,7 @@ export class InteractiveMode {
 		try {
 			await this.session.reload({
 				beforeTeardown: async () => {
+					this.taskActivity?.reset();
 					this.showReloadBox();
 					previousEditor = this.editor as Component;
 					await new Promise((resolve) => process.nextTick(resolve));
@@ -7352,6 +7418,7 @@ export class InteractiveMode {
 		this.clearStatusIndicator();
 		this.themeController.disableAutoSync();
 		this.clearExtensionTerminalInputListeners();
+		this.taskActivity.reset();
 		this.footer.dispose();
 		this.footerDataProvider.dispose();
 		if (this.unsubscribe) {

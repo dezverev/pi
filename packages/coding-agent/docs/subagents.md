@@ -70,11 +70,52 @@ In managed mode, **Max concurrent subagent tasks** in `/settings` limits top-lev
 
 To switch back, enter `/subagents mode legacy` and `/reload`. The saved limit stays available for next time. A failed managed call is never retried automatically in legacy mode.
 
+## Background tasks
+
+After switching to managed mode, enable **Background subagent tasks** in `/settings` and `/reload`. This is off by default and independent of **Use sidetask**. For example, to enable both in the parent agent directory's `settings.json`:
+
+```json
+{
+  "subagentExecutionMode": "managed",
+  "subagentTasks": { "backgroundExecution": true, "sidetask": true }
+}
+```
+
+Try `/sidetask run Compare the configuration formats in docs/formats.md` while idle. With both settings enabled, this starts **optional** work after the launch receipt. Keep working once you have the ID. Optional completion doesn't start a new parent turn. Ask Pi to retrieve and use the report if needed.
+
+- `/tasks` opens the local browser, even during a run. Select a task or use `/tasks <id>` for progress, cost, available history and a report preview. Inspection makes no model call and doesn't acknowledge delivery. The status row counts active background roots (including queued and draining work) and ready results (terminal, not yet acknowledged by the parent model), not individual reviewers. A ready result can be a failure.
+- Use the browser's cancel action or `/tasks cancel <id>` to stop just that task and its descendants. Cancellation is cooperative: wait for draining to finish. Aborting the parent cancels its outstanding work. Quitting cancels all work. **Cancellation does not undo edits or charges.**
+- Collect reports before reloading, changing branches, switching sessions or rolling back to legacy. Wait for live work or explicitly cancel it first. Reports and IDs belong to one runtime generation. At most 32 background roots are retained; older optional or acknowledged results can expire. History isn't a live handle. Restarting won't recover workers or reports, and a hard kill can lose final usage and interrupt cleanup.
+
+### Model calls and required results
+
+Direct role calls still wait. For independent work the model can call `task_start` with a callable role and its normal request, for example `{"role":"sidetask","request":{"task":"Compare both formats"},"required":true}`. Tool selections, `--tools` and `--exclude-tools` still apply. Launch requires an eligible role and all four controls. A reserved receipt is provisional until its successful tool batch commits. In a later batch use `task_status`, `task_wait` (1–16 IDs, any or all, default 30 seconds, maximum 120), `task_result` or `task_cancel`. A wait timeout doesn't cancel work. Repeated retrieval doesn't rerun or rebill the worker. Avoid polling: repeated empty control batches can stop automatic execution.
+
+In codemode, return the exact single-use token as the **sole** script result. Use separate calls for launch and retrieval:
+
+```js
+return (await tools.task_start({role: "sidetask", request: {task: "Compare both formats"}})).deliveryToken
+```
+
+```js
+return (await tools.task_result({id})).deliveryToken
+```
+
+Use the committed receipt's ID for `id`. Printing, wrapping, saving for another call or discarding the token doesn't export the receipt or report. Only one export per outer call is supported. Failed, truncated or filtered exports don't count.
+
+Tasks are **required by default**. Set `required: false` only for research that cannot affect completion. The parent can park without model calls until required work finishes. Each required report must survive retrieval, hooks, persistence and projection intact into the next parent request, followed by a successful, non-truncated response. Status, notices and user inspection aren't enough. Evidence must remain visible and the parent must finish with a nonempty stop answer. Ignoring the bounded retrieval reminder or a failed, blocked, cancelled or oversized required result leaves that run **not verified**. A verified task outcome isn't project approval or a favorable review. Give fresh direction for recovery.
+
+Background implementation is always required. Avoid conflicting edits, Git operations and dependent work. Before advancing, require delivery acknowledgment and review the handoff, diff, ledger and validation. If a failed implementation's report is irrecoverably lost, inspect partial files and the ledger first. While idle, open its `/tasks` detail and confirm failure and artifact inspection if offered. This permits recovery on a new user-directed run, not acceptance of the failed piece.
+
+### Host limits
+
+Print and JSON one-shot modes support foreground role calls only, not manual task commands or detached IDs. In long-lived RPC use [typed task commands](rpc-commands.md#subagent-tasks), not `/tasks` as a prompt. Submit manual `/sidetask run` via idle `prompt`, never `steer` or `follow_up`. Watch `task_state` and `task_run_outcome` before `agent_settled`; parent idle doesn't imply optional work has ended. Embedded SDK sessions default to foreground; background hosting requires `subagentHost: "sdk-long-lived"` and awaited `session.shutdown()`. `subagents-mcp` stays direct with no task tools or sidetask export. Workers can't launch background tasks.
+
 ## Sidetask
 
-For an independent comparison or recommendation, enable **Use sidetask** in `/settings` after switching to managed mode, then `/reload`. This registers a foreground tool and command, not a background worker. `/sidetask on`, `off` and `toggle` change only the current branch's active selection, subject to tool restrictions. `/sidetask status` shows that selection even during a manual call. To unregister, turn off the setting and `/reload`.
+For an independent comparison or recommendation, enable **Use sidetask** in `/settings` after switching to managed mode, then `/reload`. This registers a foreground tool and command. [Background tasks](#background-tasks) require a separate opt-in. `/sidetask on`, `off` and `toggle` change only the current branch's active selection, subject to tool restrictions. `/sidetask status` shows that selection even during a manual call. To unregister, turn off the setting and `/reload`.
 
-Try `/sidetask run Compare the two formats in docs/formats.md and recommend one`. Submit directly when idle, after a conversation message in saved sessions. `--no-session` keeps usage in memory. Only `run` starts work; it sends literal text, not a parent prompt or an `@file` attachment. Wait for the report or abort and wait for cleanup. Print and JSON modes do not accept manual commands.
+Try `/sidetask run Compare the two formats in docs/formats.md and recommend one`. Submit directly when idle, after a conversation message in saved sessions. `--no-session` keeps usage in memory. Only `run` starts work; it sends literal text, not a parent prompt or an `@file` attachment. Without background execution, wait for the report or abort and wait for cleanup. Print and JSON modes do not accept manual commands.
 
 The model can call `sidetask` with a `task`, optional title, context, relevant path hints and expected outcome. Review the `completed` or `blocked` report and verify its evidence. Keep using the specialists for orientation, implementation, diagnosis and review. The worker cannot grant approvals or change files. It can use only callable native `read`, `grep`, `find` and `ls` tools also allowed by its profile (normally just `read`; `--tools sidetask` allows reasoning only). **Reads are not confined to the workspace** and may send sensitive file contents to the model. No tool images, shell, writes, codemode, delegation, skills, extensions, packages or MCP discovery are available to the worker.
 

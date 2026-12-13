@@ -60,6 +60,23 @@ function createSubmitContext(): SubmitContext {
 }
 
 describe("InteractiveMode startup input", () => {
+	it("opens task commands locally even when streaming, compacting or manually busy", async () => {
+		const context = Object.assign(createSubmitContext(), { openTasks: vi.fn() });
+		Object.assign(context.session, {
+			isStreaming: true,
+			isCompacting: true,
+			isManualSidetaskRunning: true,
+			classifySubagentCommand: () => "tasks",
+		});
+		Object.assign(context.editor, { getText: () => "/tasks cancel id" });
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		await context.defaultEditor.onSubmit?.(" /tasks id ");
+		await controls.handleFollowUp.call(context);
+		expect(context.openTasks.mock.calls).toEqual([["/tasks id"], ["/tasks cancel id"]]);
+		expect(context.session.prompt).not.toHaveBeenCalled();
+		expect(context.editor.addToHistory).not.toHaveBeenCalled();
+		expect(context.pendingUserInputs).toEqual([]);
+	});
 	it("submits status directly instead of steering a manual task", async () => {
 		const context = Object.assign(createSubmitContext(), {
 			showError: vi.fn(),

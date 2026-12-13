@@ -5,10 +5,12 @@ import { beforeAll, describe, expect, test, vi } from "vitest";
 import { type Component, Container, type Focusable, type OverlayHandle, type TUI } from "../../tui/src/tui.ts";
 import { TuiMainScreen } from "../../tui/src/tui-main-screen.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import type { AgentSession, AgentSessionEvent } from "../src/core/agent-session.ts";
 import type { AutocompleteProviderFactory } from "../src/core/extensions/types.ts";
 import type { QuietStartup } from "../src/core/settings-manager.ts";
 import type { SourceInfo } from "../src/core/source-info.ts";
 import type { AuthSelectorProvider } from "../src/modes/interactive/components/oauth-selector.ts";
+import { TaskActivity } from "../src/modes/interactive/components/task-activity.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -71,6 +73,135 @@ type ExtensionFixture = {
 	path: string;
 	sourceInfo?: SourceInfo;
 };
+
+describe("interactive background task activity", () => {
+	function fixture() {
+		const tasks = [{ detached: false }, { detached: true }, { detached: true, endedAt: 1, acknowledged: false }];
+		const listForInspection = vi.fn(() => tasks);
+		const session = {
+			subagentHost: "interactive",
+			effectiveSubagentExecution: { mode: "managed", tasks: { backgroundExecution: true } },
+			subagentTaskManager: { owner: { namespace: "one" }, listForInspection },
+		};
+		const refresh = vi.fn();
+		const warn = vi.fn();
+		const activity = new TaskActivity(() => session as unknown as AgentSession, refresh, warn);
+		const event = {
+			type: "task_state",
+			owner: "one",
+			id: "a",
+			role: "sidetask",
+			sequence: 1,
+			required: true,
+			detached: true,
+			state: "running",
+		} as const;
+		const outcome = {
+			type: "task_run_outcome",
+			runId: "run",
+			outcome: "not_verified",
+			ids: ["a"],
+			reasons: ["missing\nanswer\x1b[2J"],
+		} satisfies AgentSessionEvent;
+		return { activity, event, outcome, session, tasks, refresh, warn, listForInspection };
+	}
+
+	test("coalesces events without replacing existing rows, ignores foreground and clears acknowledged results", async () => {
+		vi.useFakeTimers();
+		try {
+			const { activity, event, tasks, refresh, listForInspection } = fixture();
+			const handle = (
+				InteractiveMode.prototype as unknown as { handleEvent(event: AgentSessionEvent): Promise<void> }
+			).handleEvent.bind({ isInitialized: true, taskActivity: activity });
+			const rows = new Container();
+			rows.addChild({ render: () => ["spinner"], invalidate() {} });
+			rows.addChild(activity);
+			await handle({ ...event, detached: false, state: "completed" });
+			for (let sequence = 1; sequence <= 100; sequence++) await handle({ ...event, sequence });
+			await handle({ ...event, state: "completed" });
+			await handle({ ...event, id: "b", state: "failed" });
+			vi.advanceTimersByTime(149);
+			expect(refresh).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(refresh).toHaveBeenCalledExactlyOnceWith("Background tasks: 1 completed, 1 failed · /tasks");
+			expect(listForInspection).toHaveBeenCalledTimes(1);
+			expect(rows.render(80)).toEqual(["spinner", "/tasks · 1 active · 1 ready"]);
+			expect(activity.render(5)).toEqual(["1A 1R"]);
+			expect(activity.render(1)).toEqual(["1"]);
+			tasks.splice(1, 1);
+			tasks[1].acknowledged = true;
+			activity.handle({ type: "agent_settled", aborted: false });
+			vi.advanceTimersByTime(150);
+			expect(rows.render(80)).toEqual(["spinner"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("drops pending notices and rows on generation changes or disposal and sanitizes unsuccessful outcomes", () => {
+		vi.useFakeTimers();
+		try {
+			const { activity, session, refresh, warn, event, outcome } = fixture();
+			activity.handle({ ...outcome, reasons: [...outcome.reasons] });
+			activity.handle({ ...outcome, outcome: "aborted", reasons: [] });
+			activity.handle({ ...outcome, outcome: "verified", reasons: [] });
+			expect(warn).toHaveBeenCalledTimes(2);
+			expect(warn.mock.calls[0][0]).toContain("not_verified: missing answer [2J");
+			expect(warn.mock.calls[1][0]).toContain("aborted");
+			vi.advanceTimersByTime(150);
+			expect(activity.render(80)).toHaveLength(1);
+			activity.handle({ ...event, state: "launch_failed" });
+			session.subagentTaskManager = { ...session.subagentTaskManager, owner: { namespace: "two" } };
+			vi.advanceTimersByTime(150);
+			expect(activity.render(80)).toEqual([]);
+			activity.handle(event);
+			expect(vi.getTimerCount()).toBe(0);
+			activity.handle({ ...event, owner: "two", state: "cancelled" });
+			activity.reset();
+			vi.advanceTimersByTime(150);
+			expect(refresh).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("clears a stable row on navigation and rollback without waiting for new task events", () => {
+		vi.useFakeTimers();
+		try {
+			const { activity, session, event, refresh } = fixture();
+			activity.handle(event);
+			vi.advanceTimersByTime(150);
+			activity.handle({ ...event, sequence: 2 });
+			vi.advanceTimersByTime(150);
+			expect(refresh).toHaveBeenCalledTimes(1);
+			expect(activity.render(80)).toHaveLength(1);
+			session.subagentTaskManager = { ...session.subagentTaskManager, owner: { namespace: "two" } };
+			expect(activity.render(80)).toEqual([]);
+			activity.handle({ ...event, owner: "two" });
+			vi.advanceTimersByTime(150);
+			expect(activity.render(80)).toHaveLength(1);
+			session.effectiveSubagentExecution.mode = "legacy";
+			expect(activity.render(80)).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test.each([
+		["legacy", true, "interactive"],
+		["managed", false, "interactive"],
+		["managed", true, "rpc"],
+	] as const)("hides inactive %s/%s/%s", (mode, backgroundExecution, host) => {
+		const { activity, session, event, outcome, warn, listForInspection } = fixture();
+		session.subagentHost = host;
+		session.effectiveSubagentExecution = { mode, tasks: { backgroundExecution } };
+		activity.handle(event);
+		activity.handle({ ...outcome, reasons: [] });
+		expect(activity.render(80)).toEqual([]);
+		expect(warn).not.toHaveBeenCalled();
+		expect(listForInspection).not.toHaveBeenCalled();
+	});
+});
 
 describe("InteractiveMode.showStatus", () => {
 	beforeAll(() => {
@@ -682,17 +813,20 @@ describe("InteractiveMode.createBaseAutocompleteProvider", () => {
 		Object.assign(fakeThis.session.extensionRunner, { getCommand: () => undefined });
 		let enabled = false;
 		Object.assign(fakeThis.session, {
-			classifySubagentCommand: (text: string) => (enabled && text === "/sidetask" ? "sidetask" : undefined),
+			classifySubagentCommand: (text: string) =>
+				enabled && ["/tasks", "/sidetask"].includes(text) ? text.slice(1) : undefined,
 		});
-		const complete = async () =>
+		const complete = async (prefix = "/sideta") =>
 			(
 				await createBaseAutocompleteProvider
 					.call(fakeThis)
-					.getSuggestions(["/sideta"], 0, 7, { signal: new AbortController().signal })
+					.getSuggestions([prefix], 0, prefix.length, { signal: new AbortController().signal })
 			)?.items.map((item) => item.value) ?? [];
 		expect(await complete()).toEqual([]);
+		expect(await complete("/tasks")).toEqual([]);
 		enabled = true;
 		expect(await complete()).toContain("sidetask");
+		expect(await complete("/tasks")).toEqual(["tasks"]);
 		const provider = createBaseAutocompleteProvider.call(fakeThis);
 		const line = "/model codexgpt";
 		const suggestions = await provider.getSuggestions([line], 0, line.length, {

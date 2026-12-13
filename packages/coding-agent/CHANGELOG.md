@@ -4,6 +4,7 @@
 
 ### Added
 
+- **[Background tasks](docs/subagents.md#background-tasks):** Opt in under managed execution to continue working during independent assignments. Track active and ready counts, inspect or cancel via `/tasks` or RPC, and require report delivery before settlement. Manual `/sidetask run` becomes optional background work when enabled.
 - **[Sidetask](docs/subagents.md#sidetask):** In managed mode, opt in via `/settings` and `/reload` for read-only foreground assignments. `/sidetask run` uses explicit text; model calls can share selected history with a verified parent destination.
 - **[Managed foreground subagents](docs/subagents.md#execution-mode):** Opt in with `/subagents mode managed` and `/reload` to limit concurrent specialist calls per session. Direct execution remains the default.
 

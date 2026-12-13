@@ -1153,3 +1153,31 @@ Complementary existing tests in the changed suite: live scout model/progress and
 2026-12-13 10:06 UTC — Corrected docs anchor. Required model launch probe passed: real task_start, target veto, matching ID, unacknowledged failed detail, not_verified before settlement and one prompt response. Final checks next.
 <!-- implementationsubagent-confidence:5682d3b3-8621-4c31-bff1-b30c7286cccc:final:94% -->
 2026-12-13 10:07 UTC — Completed typed RPC management. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted one test); from packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/rpc-prompt-response-semantics.test.ts` 31/31. Real in-process client/host with controlled JSONL, scripted parent and injected failed handoff, not standalone or paid providers. Three RPC sources, test, two docs and ledger above only. No deviations, blockers or remaining work for this piece.
+
+## 3d — TUI /tasks
+<!-- implementationsubagent-confidence:021de1fe-a6fc-42eb-ba4e-4f645b5a06c3:initial:89% -->
+2026-12-13 10:09 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing local APIs, classifier and overlay lifecycle support one command with focused UI and routing checks. No blockers.
+<!-- implementationsubagent-confidence:021de1fe-a6fc-42eb-ba4e-4f645b5a06c3:milestone-1:88% -->
+2026-12-13 10:11 UTC — `packages/coding-agent/src/{core/agent-session,modes/{print-mode,interactive/interactive-mode}}.ts` route before queue/expansion, suppress collisions and reject non-UI prompts. Next wire overlay and verify live, terminal and unsupported paths.
+<!-- implementationsubagent-confidence:021de1fe-a6fc-42eb-ba4e-4f645b5a06c3:milestone-2:87% -->
+2026-12-13 10:12 UTC — Added `components/{task-browser,subagent-tool-renderer}.ts` overlay and shared worker card. Root check formatted three then TS2304: browser footer references content-local wrap. Correct scope, strengthen narrow confirmation and add tests.
+<!-- implementationsubagent-confidence:021de1fe-a6fc-42eb-ba4e-4f645b5a06c3:milestone-3:91% -->
+2026-12-13 10:15 UTC — Corrected footer and added visible confirmation guard. `test/{interactive-mode-startup-input,interactive-mode-status,print-mode,task-browser}.test.ts` and requested queue suite passed 78/78 with isolated TMPDIR and HF_TOKEN unset. Real manager, overlay handle and remapped input exercised. Root recheck next.
+<!-- implementationsubagent-confidence:021de1fe-a6fc-42eb-ba4e-4f645b5a06c3:milestone-4:89% -->
+2026-12-13 10:15 UTC — Root check formatted five files, TS2322 on widened cache action at task-browser.ts:220. Preserve literal types and recheck.
+<!-- implementationsubagent-confidence:021de1fe-a6fc-42eb-ba4e-4f645b5a06c3:milestone-5:92% -->
+2026-12-13 10:16 UTC — Preserved cache literal, showed newest 30 history entries per worker and navigation hints. Isolated root check passed (formatted one); five focused suites 78/78. Strengthen truncation, stale ID and confirmation refusal evidence before final checks.
+<!-- implementationsubagent-confidence:021de1fe-a6fc-42eb-ba4e-4f645b5a06c3:final:93% -->
+2026-12-13 10:17 UTC — Completed local /tasks. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted test); packages/coding-agent Vitest interactive-mode-startup-input, print-mode, suite/agent-session-queue, interactive-mode-status and task-browser passed 79/79 including truncation, stale handle, decline, width and cleanup. Real session/manager and simulated terminal with controlled workers; not standalone. Five sources, four tests above and ledger only. No deviations/blockers; activity indicator separate.
+
+## 3d — TUI task activity and usage docs
+<!-- implementationsubagent-confidence:36d90278-0e39-465f-a9af-be8de113dd4f:initial:89% -->
+2026-12-13 10:18 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Session events, local summaries and TUI fixtures support a bounded generation-aware indicator, matching docs and isolated focused checks. No blockers.
+<!-- implementationsubagent-confidence:36d90278-0e39-465f-a9af-be8de113dd4f:milestone-1:88% -->
+2026-12-13 10:20 UTC — Added `packages/coding-agent/src/modes/interactive/{components/task-activity,interactive-mode}.ts` status sibling, 150ms coalescing and owner guard. Next verify disabled, burst, settlement and reset paths and document usage.
+<!-- implementationsubagent-confidence:36d90278-0e39-465f-a9af-be8de113dd4f:milestone-2:87% -->
+2026-12-13 10:21 UTC — Added `test/interactive-mode-status.test.ts` fake-clock coverage. Isolated trio 58 passed, one width-1 assertion failed: truncateToWidth adds ANSI reset. Slice only the plain ASCII compact fallback; repeat checks.
+<!-- implementationsubagent-confidence:36d90278-0e39-465f-a9af-be8de113dd4f:milestone-3:92% -->
+2026-12-13 10:22 UTC — Width fallback corrected; updated package `docs/{subagents,settings,slash-commands}.md` and `CHANGELOG.md`. Isolated focused trio 59/59; root npm run check passed (formatted two). Add explicit old-row invalidation without pending timers and repeat validation.
+<!-- implementationsubagent-confidence:36d90278-0e39-465f-a9af-be8de113dd4f:final:93% -->
+2026-12-13 10:23 UTC — Completed. Corrected test anchor after formatting. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed without fixes; packages/coding-agent Vitest interactive-mode-status, task-browser and interactive-mode-startup-input 60/60. Fake-clock and TUI fixtures verify burst coalescing, narrow widths, inactive settings, sanitized outcomes, idle, generation, rollback and reset; docs checked against source. Two sources, one test, four docs above and ledger only. No deviations or blockers; live terminal and standalone release checks separate.

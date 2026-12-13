@@ -97,6 +97,16 @@ export function renderSubagentResult(
 	return card;
 }
 
+/** Local task inspection uses the same expanded history, without synthesizing a tool result. */
+export function renderTaskWorker(label: string, details: ChildDisplayDetails, theme: Theme): Container {
+	const card = new Container();
+	card.addChild(statusLine(label, details.status ?? "running", details, theme));
+	addActivity(card, details, { expanded: true, isPartial: details.status === "running" }, theme, {
+		keyHint: () => "",
+	});
+	return card;
+}
+
 function statusLine(
 	label: string,
 	status: NonNullable<ChildDisplayDetails["status"] | ChildDisplayDetails["reviewStatus"]>,

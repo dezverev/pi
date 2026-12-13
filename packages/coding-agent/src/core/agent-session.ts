@@ -3066,6 +3066,7 @@ export class AgentSession {
 		this._assertRuntimeReady();
 		options?.preflightSignal?.throwIfAborted();
 		const command = this.classifySubagentCommand(text);
+		if (command === "tasks") throw new Error("/tasks is local to the interactive UI. Use task APIs instead.");
 		if (command === "sidetask") {
 			if (this.subagentHost === "print" || this.subagentHost === "json" || this.subagentHost === "worker")
 				throw new Error("Manual /sidetask is unavailable in this host.");
@@ -3365,8 +3366,10 @@ export class AgentSession {
 	}
 
 	/** @internal Keep the legacy extension route, including its normal queue checks. */
-	classifySubagentCommand(text: string): "subagents" | "sidetask" | undefined {
+	classifySubagentCommand(text: string): "subagents" | "sidetask" | "tasks" | undefined {
 		const effective = this.effectiveSubagentExecution;
+		if (effective.mode === "managed" && effective.tasks.backgroundExecution && /^\s*\/tasks(?:\s|$)/u.test(text))
+			return "tasks";
 		if (effective.mode === "managed" && effective.tasks.sidetask && /^\s*\/sidetask(?:\s|$)/u.test(text))
 			return "sidetask";
 		if (
@@ -3383,6 +3386,7 @@ export class AgentSession {
 
 	private _assertOrdinaryInput(text: string): void {
 		const command = this.classifySubagentCommand(text);
+		if (command === "tasks") throw new Error("Cannot queue or expand /tasks. Use the interactive UI or task APIs.");
 		if (command) throw new Error(`Cannot queue or expand /${command}. Use prompt() directly instead.`);
 	}
 
