@@ -154,7 +154,7 @@ If an extension canceled:
 
 These commands require a long-lived RPC root with effective `subagentExecutionMode: "managed"` and `subagentTasks.backgroundExecution: true`. They are user operations, independent of the model's enabled tools. Use `id` for request correlation and the opaque `taskId` for a task in the current generation. Invalid, expired or foreign handles return `success: false`. See [task events](rpc.md#run-lifecycle).
 
-With sidetask enabled, submit `/sidetask run` through `prompt` while idle, not `steer` or `follow_up`:
+With sidetask enabled, submit `/sidetask run` or, with `subagentTasks.contextForking: true`, `/sidetask fork` through `prompt` while idle, not `steer` or `follow_up`. A [context fork](subagents.md#sidetask) copies eligible text through the last parent request, not its answer. It is distinct from the session `fork` command:
 
 ```jsonl
 {"id":"p","type":"prompt","message":"/sidetask run Compare the approaches"}

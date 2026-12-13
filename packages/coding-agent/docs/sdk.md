@@ -13,7 +13,7 @@ try {
   await session.prompt("What files are in the current directory?");
   console.log(session.getLastAssistantText());
 } finally {
-  session.dispose();
+  await session.shutdown();
 }
 ```
 
@@ -53,11 +53,17 @@ See the checked [sessions example](../examples/sdk/11-sessions.ts) for creating,
 
 `cwd` selects the workspace used for project resource discovery, context files, session grouping, and built-in tool paths. Pass it explicitly when the target differs from `process.cwd()`.
 
-`session.dispose()` aborts active work, invalidates extension contexts, disconnects from the agent, and removes event listeners. Call it when the session is no longer needed.
+Use `await session.shutdown()` before releasing host resources. In managed mode this aborts and drains owned work, including worker cleanup and usage transfers. Synchronous `session.dispose()` can initiate cancellation but cannot guarantee that managed work has drained.
 
 `AgentSessionRuntime` adds `newSession()`, `switchSession()`, `fork()`, and `importFromJsonl()`. Each operation replaces the active `AgentSession` and recreates services for the target working directory.
 
 After a runtime replacement, subscriptions belong to the old `AgentSession` and must be rebound. See the [session runtime example](../examples/sdk/13-session-runtime.ts).
+
+### Managed subagent tasks
+
+SDK sessions use foreground calls by default. To host [background tasks](subagents.md#background-tasks), pass `subagentHost: "sdk-long-lived"` to `createAgentSession()` **and** enable managed execution and background tasks in the parent agent directory. The host must await shutdown. Bind a UI notification channel for manual sidetask commands. For [context inheritance](subagents.md#sidetask), custom request transforms or unverified transports can prevent sharing.
+
+Use `session.listSubagentTasks()`, `session.inspectSubagentTask(id)` and `session.cancelSubagentTask(id)` for user controls. Inspection does not acknowledge model delivery. `task_state` reports progress; check `task_run_outcome` before `agent_settled` for the disposition of task obligations, not project approval. Optional work can outlive `waitForIdle()`. Wait or cancel and drain before navigating or replacing the session. IDs and retained reports do not survive the change.
 
 ## Prompting
 

@@ -25,6 +25,7 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/sidetask [on\|off\|toggle\|status\|config]` | Change active selection, show status or inspect the restricted profile. Requires [managed sidetask](subagents.md#sidetask). |
 | `/sidetask model\|globalmodel\|thinking` | Pick a project model, global model or thinking level. Append a value to set directly or `default` to reset that scope. |
 | `/sidetask run <task>` | Run an explicit-text assignment when idle. Optional background work when enabled, otherwise foreground. No conversation history copied. |
+| `/sidetask fork <task>` | Share a frozen text snapshot of the last eligible parent request, excluding its answer. Requires [context forking](subagents.md#sidetask). Optional background work when enabled. |
 | `/tasks [<id>]` | Browse [background tasks](subagents.md#background-tasks) locally or open a task by ID. Inspect results, cancel work or confirm eligible recovery. Interactive only. |
 | `/tasks cancel <id>` | Request cancellation without stopping siblings. Wait for cleanup; edits are not rolled back. |
 | `/readsubagent [on\|off\|toggle\|status]` | Control the non-debug scout |
