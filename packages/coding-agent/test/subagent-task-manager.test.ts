@@ -1,0 +1,476 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	SubagentTaskManager,
+	type TaskContext,
+	type TaskRequest,
+	type TaskStatus,
+} from "../src/core/subagents/task-manager.ts";
+
+function gate() {
+	let release!: () => void;
+	const wait = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	return { wait, release };
+}
+
+const ok = { state: "completed", value: { verdict: "negative" } } as const;
+const impl = "implementationsubagent";
+let manager: SubagentTaskManager;
+let serial = 0;
+function request(patch: Partial<TaskRequest<unknown>> = {}): TaskRequest<unknown> {
+	return {
+		owner: manager.owner,
+		turnId: "turn",
+		callId: String(++serial),
+		runId: "run",
+		goalId: "goal",
+		leafId: "leaf",
+		role: "readsubagent",
+		model: "selected",
+		thinking: "low",
+		cwd: "/work",
+		title: "Status",
+		recheck() {},
+		async execute() {
+			return ok;
+		},
+		...patch,
+	};
+}
+
+function launch(patch: Partial<TaskRequest<unknown>> = {}, required = true) {
+	const reservation = manager.reserve(request(patch), required);
+	reservation.commit();
+	return reservation.id;
+}
+
+beforeEach(() => {
+	vi.useFakeTimers();
+	manager = new SubagentTaskManager("session", 2, 1);
+});
+afterEach(() => {
+	vi.useRealTimers();
+});
+
+describe("generation and admission", () => {
+	it("rejects stale owners, duplicate calls, stale fence releases and late commit", async () => {
+		for (const limit of [0, 1.2, 17]) expect(() => new SubagentTaskManager("s", 1, limit)).toThrow();
+		const other = new SubagentTaskManager("session", 2);
+		const req = request();
+		expect(() => other.reserve(req)).toThrow(/owner/);
+		const release = manager.fence();
+		expect(() => manager.foreground(req)).toThrow(/owner/);
+		release();
+		const release2 = manager.fence();
+		release(true);
+		expect(() => manager.reserve(req)).toThrow(/owner/);
+		release2();
+		const ticket = manager.reserve(req);
+		expect(() => manager.wait([ticket.id])).toThrow(/not committed/);
+		expect(() => manager.fence()).toThrow(/busy/);
+		expect(() => manager.foreground({ ...req, leafId: "later" })).toThrow(/Duplicate/);
+		ticket.commit();
+		ticket.rollback();
+		expect(() => ticket.commit()).toThrow();
+		expect(() => other.result(ticket.id)).toThrow(/unavailable/);
+		expect(() => other.cancel(ticket.id)).toThrow();
+		await manager.drain();
+		expect(() => manager.reserve(req)).toThrow(/Duplicate/);
+		await manager.foreground({ ...req, turnId: "other" }).completion;
+		manager.fence()(true);
+		expect(manager.list()).toEqual([]);
+		expect(() => manager.reserve(request())).toThrow(/owner/);
+	});
+
+	it("holds the synchronous implementation lease and capacity through provisional rollback, abort or expiry", async () => {
+		const release = vi.fn();
+		const execute = vi.fn(async () => ok);
+		const lock = vi.fn(() => ({ release }));
+		manager = new SubagentTaskManager("s", 1, 1, lock);
+		const controller = new AbortController();
+		const reserve = () => manager.reserve(request({ role: impl, execute, signal: controller.signal }));
+		const first = reserve();
+		expect(lock).toHaveBeenCalledOnce();
+		expect(() => reserve()).toThrow(/busy/);
+		const queued = launch();
+		expect(manager.status(queued)?.state).toBe("queued");
+		first.rollback();
+		first.rollback();
+		expect(() => first.commit()).toThrow();
+		await manager.drain();
+		const second = reserve();
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(() => second.commit()).toThrow();
+		const third = reserve();
+		controller.abort();
+		expect(() => third.commit()).toThrow();
+		expect(() => reserve()).toThrow(/cancelled/);
+		expect(release).toHaveBeenCalledTimes(3);
+		expect(execute).not.toHaveBeenCalled();
+		expect(manager.busy).toBe(false);
+	});
+
+	it("never queues implementations and requires delivery plus fresh run after rejection", async () => {
+		const release = vi.fn();
+		const lock = vi.fn(() => ({ release }));
+		manager = new SubagentTaskManager("s", 1, 1, lock);
+		const next = () => manager.foreground(request({ role: impl }));
+		launch();
+		expect(next).toThrow(/busy/);
+		expect(lock).not.toHaveBeenCalled();
+		await manager.drain();
+		expect(() => launch({ role: impl }, false)).toThrow(/required/);
+		const held = gate();
+		const id = launch({
+			role: impl,
+			async execute(_, lease) {
+				expect(lease?.release).toBe(release);
+				await held.wait;
+				return { state: "blocked", value: { handoffAccepted: false } };
+			},
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(release).not.toHaveBeenCalled();
+		held.release();
+		await manager.drain();
+		expect(release).toHaveBeenCalledOnce();
+		expect(manager.result(id).state).toBe("blocked");
+		const fresh = () => manager.foreground(request({ role: impl, runId: "fresh" }));
+		expect(fresh).toThrow(/fenced/);
+		manager.acknowledge(id);
+		expect(next).toThrow(/fenced/);
+		await fresh().completion;
+		expect(release).toHaveBeenCalledTimes(2);
+		manager = new SubagentTaskManager("s", 1, 2, () => undefined);
+		expect(next).toThrow(/busy/);
+		expect(manager.busy).toBe(false);
+	});
+});
+
+describe("queue and execution", () => {
+	it("orders committed roots FIFO, caps backlog at 32 and expires without executing", async () => {
+		const held = gate();
+		const starts: number[] = [];
+		const first = manager.foreground(
+			request({
+				async execute() {
+					await held.wait;
+					return ok;
+				},
+			}),
+		);
+		const backlog = Array.from({ length: 32 }, (_, i) =>
+			manager.foreground(
+				request({
+					async execute() {
+						starts.push(i);
+						return ok;
+					},
+				}),
+			),
+		);
+		expect(() => launch()).toThrow(/queue full/);
+		const settled = Promise.allSettled(backlog.map((entry) => entry.completion));
+		manager.cancel(backlog[0].id);
+		const id = launch();
+		await vi.advanceTimersByTimeAsync(300_000);
+		expect(manager.status(first.id)?.state).toBe("running");
+		expect(manager.result(id)).toMatchObject({ state: "failed", reason: "queue_timeout" });
+		expect((await settled).every((item) => item.status === "rejected")).toBe(true);
+		expect(starts).toEqual([]);
+		launch({
+			async execute() {
+				starts.push(1);
+				return ok;
+			},
+		});
+		const last = manager.foreground(
+			request({
+				async execute() {
+					starts.push(2);
+					return ok;
+				},
+			}),
+		);
+		held.release();
+		await last.completion;
+		expect(starts).toEqual([1, 2]);
+	});
+
+	it("binds dispatch metadata and stops on queued profile drift; preserves native failures", async () => {
+		const held = gate();
+		launch({
+			async execute() {
+				await held.wait;
+				return ok;
+			},
+		});
+		const execute = vi.fn(async () => ok);
+		const error = new Error("profile changed");
+		const req = request({
+			execute,
+			recheck(binding) {
+				expect(binding.model).toBe("selected");
+				expect(Object.isFrozen(binding)).toBe(true);
+				throw error;
+			},
+		});
+		const job = manager.foreground(req);
+		req.model = "different";
+		held.release();
+		await expect(job.completion).rejects.toBe(error);
+		expect(execute).not.toHaveBeenCalled();
+		const structured = { state: "failed", reason: "incomplete", value: { evidence: "partial" } } as const;
+		const failure = manager.foreground(
+			request({
+				async execute() {
+					return structured;
+				},
+			}),
+		);
+		expect(await failure.completion).toBe(structured);
+		expect(() => manager.result(failure.id)).toThrow(/unavailable/);
+		const thrown = launch({
+			async execute() {
+				throw error;
+			},
+		});
+		await manager.drain();
+		expect(manager.result(thrown)).toEqual({ state: "failed", reason: "exception", value: error.message });
+	});
+
+	it.each([
+		["visual-critic", 5],
+		[impl, 45],
+		["vettingagents", 30],
+	] as const)("times out %s setup and retains capacity until cleanup", async (role, minutes) => {
+		const release = vi.fn();
+		manager = new SubagentTaskManager("s", 1, 1, () => ({ release }));
+		const held = gate();
+		const execute = vi.fn(async () => ok);
+		let signal!: AbortSignal;
+		const id = launch({
+			role,
+			execute,
+			recheck(_, context) {
+				signal = context.signal;
+				return held.wait;
+			},
+		});
+		await vi.advanceTimersByTimeAsync(minutes * 60_000 - 1);
+		expect(signal.aborted).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(signal.aborted).toBe(true);
+		manager.cancel(id);
+		expect(manager.status(id)).toMatchObject({ state: "draining", reason: "timeout" });
+		expect(() => manager.fence()).toThrow();
+		expect(() => manager.result(id)).toThrow(/not ready/);
+		const next = launch();
+		expect(manager.status(next)?.state).toBe("queued");
+		expect(release).not.toHaveBeenCalled();
+		held.release();
+		await manager.drain();
+		expect(manager.result(id)).toMatchObject({ state: "failed", reason: "timeout" });
+		expect(manager.result(next)).toEqual(ok);
+		expect(execute).not.toHaveBeenCalled();
+		expect(release).toHaveBeenCalledTimes(role === impl ? 1 : 0);
+	});
+
+	it("drains all lenses and nested descendants after early rejection; ignores late updates", async () => {
+		const held = gate();
+		const events: TaskStatus[] = [];
+		manager.subscribe(() => {
+			throw new Error("observer");
+		});
+		manager.subscribe(async () => {
+			throw new Error("async observer");
+		});
+		manager.subscribe((event) => {
+			event.title = "changed";
+		});
+		manager.subscribe((event) => events.push(event));
+		let nested!: TaskContext;
+		let parent!: TaskContext;
+		const id = launch({
+			role: "vettingagents",
+			async execute(context) {
+				parent = context;
+				await Promise.all(
+					[0, 1, 2].map((i) =>
+						context.child("vettingagents", async (lens) => {
+							lens.update({ calls: 1, model: "actual", cost: 0 });
+							if (!i) throw new Error("lens");
+							if (i === 1)
+								await lens.child("readsubagent", async (child) => {
+									nested = child;
+									await held.wait;
+								});
+						}),
+					),
+				);
+				return ok;
+			},
+		});
+		await vi.advanceTimersByTimeAsync(0);
+		const status = manager.status(id)!;
+		expect(status).toMatchObject({ activeChildren: 2, childCount: 4, title: "Status" });
+		expect(status.children[2].parentId).toBe(status.children[1].id);
+		expect(status.children[0].progress?.cost).toBe(0);
+		expect(nested.signal).toBe(parent.signal);
+		expect(nested.deadline).toBe(parent.deadline);
+		manager.cancel(id);
+		manager.cancel(id);
+		expect(nested.signal.aborted).toBe(true);
+		expect(manager.busy).toBe(true);
+		held.release();
+		await manager.drain();
+		nested.update({ calls: 123 });
+		manager.cancel(id);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(events.at(-1)).toMatchObject({ state: "cancelled", activeChildren: 0 });
+		expect(events.filter((event) => event.state === "cancelled")).toHaveLength(1);
+		expect(events.map(({ sequence }) => sequence)).toEqual(events.map((_, i) => i + 1));
+	});
+
+	it("lets foreground abort win before terminal commit, not after; releases the guard only after descendants", async () => {
+		const held = gate();
+		const release = vi.fn();
+		manager = new SubagentTaskManager("s", 1, 2, () => ({ release }));
+		const parent = new AbortController();
+		const first = manager.foreground(
+			request({
+				role: impl,
+				signal: parent.signal,
+				async execute(context) {
+					void context.child("debuggersubagent", async () => held.wait);
+					return ok;
+				},
+			}),
+		);
+		const second = launch();
+		await vi.advanceTimersByTimeAsync(0);
+		parent.abort();
+		manager.cancel(second);
+		expect(manager.status(second)?.state).toBe("completed");
+		expect(manager.status(first.id)?.state).toBe("draining");
+		expect(release).not.toHaveBeenCalled();
+		expect(() => launch({ role: impl, runId: "new" })).toThrow(/busy/);
+		held.release();
+		await expect(first.completion).rejects.toThrow(/cancelled/);
+		expect(release).toHaveBeenCalledOnce();
+		expect(manager.status(first.id)).toMatchObject({ state: "cancelled", possiblePartialEdits: true });
+	});
+
+	it("transfers signal ownership at commit, isolates run cancellation and fences shutdown", async () => {
+		const parent = new AbortController();
+		const held = gate();
+		const id = launch({
+			signal: parent.signal,
+			async execute() {
+				await held.wait;
+				return ok;
+			},
+		});
+		const foreground = manager.foreground(request({ signal: parent.signal }));
+		parent.abort();
+		await expect(foreground.completion).rejects.toThrow(/cancelled/);
+		expect(manager.status(id)?.state).toBe("running");
+		const next = launch({ runId: "next" });
+		manager.cancelRun("run");
+		expect(manager.status(next)?.state).toBe("queued");
+		const done = vi.fn();
+		const shutdown = manager.shutdown().then(done);
+		expect(() => launch()).toThrow(/owner/);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(done).not.toHaveBeenCalled();
+		expect(manager.status(next)?.state).toBe("cancelled");
+		held.release();
+		await shutdown;
+		expect(manager.list()).toEqual([]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("wakes multiple any/all waiters; wait timeout and abort never cancel tasks", async () => {
+		const held = gate();
+		const a = launch();
+		const b = launch({
+			async execute() {
+				await held.wait;
+				return ok;
+			},
+		});
+		expect(() => manager.wait([a, a])).toThrow();
+		expect(() => manager.wait([a], "any", 120001)).toThrow();
+		const any = manager.wait([a, b], "any");
+		const all = manager.wait([a, b]);
+		const timeout = manager.wait([b], "all", 10);
+		const controller = new AbortController();
+		const abort = manager.wait([b], "all", 100, controller.signal);
+		await vi.advanceTimersByTimeAsync(10);
+		controller.abort();
+		expect((await abort)[0].state).toBe("running");
+		expect((await timeout)[0].state).toBe("running");
+		expect((await any).map((task) => task.state)).toEqual(["completed", "running"]);
+		manager.cancel(a);
+		held.release();
+		expect((await all).map((task) => task.state)).toEqual(["completed", "completed"]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+});
+
+describe("retention", () => {
+	it("reserves all detached slots before execution and only evicts optional or acknowledged terminal results", async () => {
+		const ids = Array.from({ length: 32 }, (_, i) => launch({}, i !== 1));
+		expect(() => launch()).toThrow(/retention/);
+		await manager.drain();
+		launch();
+		expect(() => manager.result(ids[1])).toThrow(/expired/);
+		const first = manager.result(ids[0]);
+		first.value = null;
+		expect(manager.result(ids[0])).toEqual(ok);
+		expect(() => launch()).toThrow(/retention/);
+		manager.acknowledge(ids[0]);
+		launch();
+		expect(() => manager.result(ids[0])).toThrow(/expired/);
+		await manager.drain();
+		expect(manager.list()).toHaveLength(32);
+	});
+
+	it("bounds UTF-8 evidence separately from sanitized metadata; never truncates into success", async () => {
+		const data = {
+			state: "completed",
+			value: { handoffAccepted: true, text: "é".repeat(500_000) },
+			evidencePaths: ["proof.md"],
+		} as const;
+		const execute = async (context: TaskContext) => {
+			const extra = { calls: 1, prompt: "private" };
+			context.update(extra);
+			for (let i = 0; i < 50; i++) {
+				await context.child("readsubagent", async (child) => child.update({ model: "\u0001".repeat(256) }));
+			}
+			return { ...data, evidencePaths: [...data.evidencePaths] };
+		};
+		const id = launch({ execute, title: "x".repeat(500) });
+		await manager.drain();
+		expect(manager.result(id)).toMatchObject({
+			state: "failed",
+			reason: "result_too_large",
+			value: { handoffAccepted: false, evidencePaths: ["proof.md"] },
+		});
+		const status = manager.status(id)!;
+		expect(status.omitted).toBe(true);
+		expect(status.title).toHaveLength(120);
+		expect(status.progress).toEqual({ calls: 1 });
+		expect(Buffer.byteLength(JSON.stringify(status))).toBeLessThanOrEqual(64 * 1024);
+		const foreground = manager.foreground(
+			request({
+				async execute() {
+					return { state: "completed", value: data.value };
+				},
+			}),
+		);
+		expect((await foreground.completion).value).toBe(data.value);
+		expect(manager.status(foreground.id)).not.toHaveProperty("value");
+	});
+});

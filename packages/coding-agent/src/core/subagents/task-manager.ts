@@ -1,0 +1,690 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { SubagentName } from "./names.ts";
+
+type Role = SubagentName | "sidetask";
+type Terminal = "completed" | "blocked" | "failed" | "cancelled";
+type State = "reserved" | "queued" | "running" | "draining" | Terminal;
+const implementation = "implementationsubagent";
+const minute = 60_000;
+const slots = 32;
+
+export interface TaskOwner {
+	readonly namespace: string;
+	readonly sessionId: string;
+	readonly epoch: number;
+}
+
+/** Only display-safe labels and identifiers here. Private validated input stays in the execution closure. */
+export interface TaskIdentity {
+	owner: TaskOwner;
+	turnId: string;
+	callId: string;
+	runId: string;
+	goalId?: string;
+	leafId?: string;
+	role: Role;
+	title: string;
+	model: string;
+	thinking: string;
+	cwd: string;
+}
+
+export interface TaskProgress {
+	model?: string;
+	calls?: number;
+	turns?: number;
+	latestOutputChars?: number;
+	estimatedInput?: number;
+	estimatedOutput?: number;
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	cost?: number;
+	errors?: number;
+}
+
+interface Child {
+	id: string;
+	parentId: string;
+	role: Role;
+	startedAt: number;
+	endedAt?: number;
+	failed?: boolean;
+	progress?: TaskProgress;
+}
+
+export interface TaskStatus extends Omit<TaskIdentity, "cwd"> {
+	id: string;
+	label: string;
+	state: State;
+	sequence: number;
+	detached: boolean;
+	required: boolean;
+	acknowledged: boolean;
+	createdAt: number;
+	queuedAt?: number;
+	startedAt?: number;
+	endedAt?: number;
+	reason?: string;
+	possiblePartialEdits?: boolean;
+	progress?: TaskProgress;
+	childCount: number;
+	activeChildren: number;
+	children: Child[];
+	omitted?: boolean;
+}
+
+export interface TaskContext {
+	readonly id: string;
+	readonly signal: AbortSignal;
+	readonly deadline: number;
+	update(progress: TaskProgress): void;
+	child<T>(role: Role, work: (context: TaskContext) => Promise<T>): Promise<T>;
+}
+
+/** Adapter supplies the final native verdict after hooks, validation and cleanup. */
+export interface TaskResult<T> {
+	state: "completed" | "blocked" | "failed";
+	value: T;
+	reason?: string;
+	evidencePaths?: string[];
+}
+
+export interface ImplementationLease {
+	release(): void;
+}
+
+export interface TaskRequest<T> extends TaskIdentity {
+	signal?: AbortSignal;
+	/** Compare the frozen binding with current permissions/profile; throw on drift. */
+	recheck(binding: Readonly<TaskIdentity>, context: TaskContext): void | Promise<void>;
+	execute(context: TaskContext, lease?: ImplementationLease): Promise<TaskResult<T>>;
+}
+
+interface Live {
+	status: TaskStatus;
+	controller: AbortController;
+	lease?: ImplementationLease;
+	timer?: ReturnType<typeof setTimeout>;
+	expires: number;
+	unlink?: () => void;
+	start(): Promise<TaskResult<unknown>>;
+	resolve?: (result: TaskResult<unknown>) => void;
+	reject?: (error: unknown) => void;
+	stop?: "timeout" | "cancelled";
+}
+
+interface Retained {
+	status: TaskStatus;
+	json: string;
+}
+
+function bytes(value: unknown): number {
+	return Buffer.byteLength(JSON.stringify(value));
+}
+
+function progress(input: TaskProgress): TaskProgress {
+	const value: TaskProgress = {};
+	if (input.model !== undefined) value.model = input.model.slice(0, 256);
+	for (const key of [
+		"calls",
+		"turns",
+		"latestOutputChars",
+		"estimatedInput",
+		"estimatedOutput",
+		"input",
+		"output",
+		"cacheRead",
+		"cacheWrite",
+		"cost",
+		"errors",
+	] as const) {
+		if (Number.isFinite(input[key])) value[key] = input[key];
+	}
+	return value;
+}
+
+function canonical(result: unknown): string | undefined {
+	try {
+		const json = JSON.stringify(result, (_, value) => {
+			if (
+				typeof value === "function" ||
+				typeof value === "symbol" ||
+				(typeof value === "number" && !Number.isFinite(value))
+			) {
+				throw new Error("Invalid canonical result");
+			}
+			return value;
+		});
+		return Buffer.byteLength(json) <= 960 * 1024 ? json : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** One immutable generation. Replace rather than retarget after an owner transition. */
+export class SubagentTaskManager {
+	readonly owner: TaskOwner;
+	private readonly live = new Map<string, Live>();
+	private readonly results = new Map<string, Retained>();
+	private readonly recent = new Map<string, TaskStatus>();
+	private readonly issued = new Set<string>();
+	private readonly rejectedRuns = new Set<string>();
+	private readonly queue: Live[] = [];
+	private readonly observers = new Set<(event: TaskStatus) => void>();
+	private readonly wake = new Set<() => void>();
+	private sequence = 0;
+	private serial = 0;
+	private fenced = false;
+	private closed = false;
+	private admitting = false;
+	private readonly limit: number;
+	private readonly reserveImplementation?: () => ImplementationLease | undefined;
+
+	constructor(
+		sessionId: string,
+		epoch: number,
+		limit = 3,
+		reserveImplementation?: () => ImplementationLease | undefined,
+	) {
+		if (!Number.isInteger(limit) || limit < 1 || limit > 16) throw new Error("Invalid task limit");
+		this.limit = limit;
+		this.reserveImplementation = reserveImplementation;
+		this.owner = Object.freeze({ namespace: randomUUID(), sessionId, epoch });
+	}
+
+	get busy(): boolean {
+		return this.admitting || this.live.size > 0;
+	}
+
+	/** The host holds this across preflight. On success invalidate the old generation. */
+	fence(): (invalidate?: boolean) => void {
+		if (this.busy || this.closed || this.fenced) throw new Error("Task owner busy");
+		this.fenced = true;
+		let held = true;
+		return (invalidate = false) => {
+			if (!held) return;
+			held = false;
+			this.fenced = false;
+			if (invalidate) this.close();
+		};
+	}
+
+	subscribe(observer: (event: TaskStatus) => void): () => void {
+		this.observers.add(observer);
+		return () => this.observers.delete(observer);
+	}
+
+	private publish(status: TaskStatus): void {
+		status.sequence = ++this.sequence;
+		while (bytes(status) > 64 * 1024 && status.children.length) {
+			status.children.shift();
+			status.omitted = true;
+		}
+		if (!this.observers.size) return;
+		const snapshot = structuredClone(status);
+		const listeners = [...this.observers];
+		queueMicrotask(() => {
+			for (const listener of listeners) {
+				if (!this.observers.has(listener)) continue;
+				try {
+					void Promise.resolve(listener(structuredClone(snapshot))).catch(() => {});
+				} catch {
+					// Observers never participate in execution or accounting.
+				}
+			}
+		});
+	}
+
+	private lookup(id: string): TaskStatus | undefined {
+		return this.live.get(id)?.status ?? this.results.get(id)?.status ?? this.recent.get(id);
+	}
+
+	status(id: string): TaskStatus | undefined {
+		return structuredClone(this.lookup(id));
+	}
+
+	list(): TaskStatus[] {
+		return structuredClone(
+			[...this.live.values()]
+				.map(({ status }) => status)
+				.concat(
+					[...this.results.values()].map(({ status }) => status),
+					[...this.recent.values()],
+				),
+		);
+	}
+
+	result(id: string): Omit<TaskResult<unknown>, "state"> & { state: Terminal } {
+		const entry = this.results.get(id);
+		if (!entry) throw new Error(this.live.has(id) ? "Task not ready" : "Task expired or unavailable");
+		return JSON.parse(entry.json);
+	}
+
+	/** Trusted delivery layer only; retrieval by itself never releases a fence. */
+	acknowledge(id: string): void {
+		const entry = this.results.get(id);
+		if (!entry) throw new Error("Terminal detached task required");
+		entry.status.acknowledged = true;
+	}
+
+	foreground<T>(request: TaskRequest<T>): { id: string; completion: Promise<TaskResult<T>> } {
+		const job = this.admit(request, false, true);
+		const completion = new Promise<TaskResult<T>>((resolve, reject) => {
+			job.resolve = (result) => resolve(result as TaskResult<T>);
+			job.reject = reject;
+		});
+		this.enqueue(job);
+		return { id: job.status.id, completion };
+	}
+
+	reserve<T>(request: TaskRequest<T>, required = true) {
+		const job = this.admit(request, true, required);
+		const { id } = job.status;
+		this.arm(job, 30_000, () => this.rollback(job));
+		this.publish(job.status);
+		return this.reservation(id);
+	}
+
+	private reservation(id: string) {
+		return {
+			id,
+			commit: () => {
+				const job = this.live.get(id);
+				if (job?.status.state !== "reserved") throw new Error("Reservation unavailable");
+				if (Date.now() >= job.expires || this.closed) {
+					this.rollback(job);
+					throw new Error("Reservation expired");
+				}
+				job.unlink?.();
+				job.unlink = undefined;
+				this.enqueue(job);
+			},
+			rollback: () => {
+				const job = this.live.get(id);
+				if (job) this.rollback(job);
+			},
+		};
+	}
+
+	private get free(): number {
+		return (
+			this.limit -
+			[...this.live.values()].filter(({ status, lease }) => lease || status.startedAt !== undefined).length
+		);
+	}
+
+	private admit<T>(request: TaskRequest<T>, detached: boolean, required: boolean): Live {
+		if (this.admitting || this.closed || this.fenced || request.owner !== this.owner)
+			throw new Error("Inactive task owner");
+		if (request.signal?.aborted) throw new Error("Task cancelled");
+		const { owner, turnId, callId, runId, goalId, leafId, role, model, thinking, cwd } = request;
+		if (!turnId || !callId || !runId) throw new Error("Missing task identity");
+		const key = createHash("sha256")
+			.update(JSON.stringify([turnId, callId]))
+			.digest("hex");
+		if (this.issued.has(key)) throw new Error("Duplicate task admission");
+		if (this.live.size >= this.limit + slots) throw new Error("Task queue full");
+		const retained = [...this.results.values()];
+		let evict: Retained | undefined;
+		if (detached && retained.length + [...this.live.values()].filter((job) => job.status.detached).length >= slots) {
+			evict = retained.find(({ status }) => !status.required || status.acknowledged);
+			if (!evict) throw new Error("Task retention full");
+		}
+		const id = randomUUID();
+		const status: TaskStatus = {
+			owner,
+			turnId,
+			callId,
+			runId,
+			goalId,
+			leafId,
+			role,
+			model,
+			thinking,
+			title: request.title.slice(0, 120),
+			id,
+			label: `T${++this.serial}`,
+			state: "reserved",
+			sequence: 0,
+			detached,
+			required,
+			acknowledged: false,
+			createdAt: Date.now(),
+			childCount: 0,
+			activeChildren: 0,
+			children: [],
+		};
+		if (bytes(status) > 32 * 1024) throw new Error("Task metadata too large");
+		const binding = Object.freeze({
+			owner,
+			turnId,
+			callId,
+			runId,
+			goalId,
+			leafId,
+			role,
+			model,
+			thinking,
+			cwd,
+			title: status.title,
+		});
+		const { execute, recheck, signal } = request;
+		const job: Live = {
+			status,
+			controller: new AbortController(),
+			expires: 0,
+			start: () =>
+				this.scope(job, id, async (context) => {
+					await recheck(binding, context);
+					if (Date.now() >= job.expires) this.stop(job, "timeout");
+					context.signal.throwIfAborted();
+					return execute(context, job.lease);
+				}),
+		};
+		if (role === implementation) {
+			if (!required) throw new Error("Implementation must be required");
+			if (
+				this.free <= 0 ||
+				this.queue.length ||
+				this.rejectedRuns.has(runId) ||
+				[...this.live.values()].some((other) => other.lease) ||
+				retained.some((entry) => entry.status.role === role && !entry.status.acknowledged)
+			) {
+				throw new Error("Implementation busy or fenced");
+			}
+			this.admitting = true;
+			try {
+				job.lease = this.reserveImplementation?.();
+				if (!job.lease) throw new Error("Implementation busy");
+			} finally {
+				this.admitting = false;
+			}
+			if (signal?.aborted || this.closed) {
+				job.lease.release();
+				throw new Error("Task cancelled");
+			}
+		}
+		if (evict) this.results.delete(evict.status.id);
+		this.issued.add(key);
+		this.live.set(id, job);
+		if (signal) {
+			const abort = () => this.cancel(id);
+			signal.addEventListener("abort", abort, { once: true });
+			job.unlink = () => signal.removeEventListener("abort", abort);
+		}
+		return job;
+	}
+
+	private arm(job: Live, duration: number, action: () => void): void {
+		clearTimeout(job.timer);
+		job.expires = Date.now() + duration;
+		job.timer = setTimeout(action, duration);
+	}
+
+	private rollback(job: Live): void {
+		if (job.status.state !== "reserved" || !this.live.has(job.status.id)) return;
+		clearTimeout(job.timer);
+		job.unlink?.();
+		job.status.state = "cancelled";
+		job.status.endedAt = Date.now();
+		this.publish(job.status);
+		try {
+			job.lease?.release();
+		} finally {
+			this.live.delete(job.status.id);
+			this.pump();
+		}
+	}
+
+	private enqueue(job: Live): void {
+		if (job.lease) {
+			this.dispatch(job);
+			return;
+		}
+		job.status.state = "queued";
+		job.status.queuedAt = Date.now();
+		this.queue.push(job);
+		this.arm(job, 5 * minute, () => this.stop(job, "timeout"));
+		this.publish(job.status);
+		this.pump();
+	}
+
+	private pump(): void {
+		while (!this.closed && this.queue.length && this.free > 0) {
+			const next = this.queue.shift()!;
+			if (Date.now() >= next.expires) this.stop(next, "timeout");
+			else this.dispatch(next);
+		}
+		for (const notify of [...this.wake]) notify();
+	}
+
+	private dispatch(job: Live): void {
+		const { status } = job;
+		status.startedAt = Date.now();
+		status.state = "running";
+		const minutes = status.role === implementation ? 45 : status.role === "visual-critic" ? 5 : 30;
+		this.arm(job, minutes * minute, () => this.stop(job, "timeout"));
+		this.publish(status);
+		void this.run(job);
+	}
+
+	private async scope<T>(
+		job: Live,
+		id: string,
+		work: (context: TaskContext) => Promise<T>,
+		child?: Child,
+	): Promise<T> {
+		const {
+			status,
+			controller: { signal },
+		} = job;
+		const children = new Set<Promise<void>>();
+		let open = true;
+		const context: TaskContext = {
+			id,
+			signal,
+			deadline: job.expires,
+			update: (input) => {
+				if (!open || signal.aborted) return;
+				(child ?? status).progress = progress(input);
+				this.publish(status);
+			},
+			child: (role, worker) => {
+				if (!open || signal.aborted) throw new Error("Task scope closed");
+				const node: Child = { id: randomUUID(), parentId: id, role, startedAt: Date.now() };
+				status.children.push(node);
+				status.childCount++;
+				status.activeChildren++;
+				this.publish(status);
+				const outcome = this.scope(job, node.id, worker, node);
+				const tracked = outcome
+					.then(
+						() => {},
+						() => {
+							node.failed = true;
+						},
+					)
+					.then(() => {
+						children.delete(tracked);
+						node.endedAt = Date.now();
+						status.activeChildren--;
+						this.publish(status);
+					});
+				children.add(tracked);
+				return outcome;
+			},
+		};
+		try {
+			return await work(context);
+		} finally {
+			open = false;
+			await Promise.all(children);
+		}
+	}
+
+	private async run(job: Live): Promise<void> {
+		let result: TaskResult<unknown>;
+		let thrown: { error: unknown } | undefined;
+		try {
+			result = await job.start();
+		} catch (error) {
+			thrown = { error };
+			result = {
+				state: "failed",
+				reason: "exception",
+				value: error instanceof Error ? error.message : typeof error === "string" ? error : "Task threw",
+			};
+		}
+		this.finish(job, result, thrown);
+	}
+
+	private finish(job: Live, result: TaskResult<unknown>, thrown?: { error: unknown }): void {
+		const { status } = job;
+		clearTimeout(job.timer);
+		job.unlink?.();
+		if (!job.stop && Date.now() >= job.expires) job.stop = "timeout";
+		status.endedAt = Date.now();
+		try {
+			job.lease?.release();
+		} catch (error) {
+			thrown = { error };
+			result = { state: "failed", reason: "cleanup_failed", value: null };
+		}
+		try {
+			status.state = job.stop === "cancelled" ? "cancelled" : job.stop ? "failed" : result.state;
+			// Only reason codes belong in status events; explanations stay in the canonical result.
+			const code = result.reason && /^[a-zA-Z0-9_-]{1,64}$/.test(result.reason) ? result.reason : undefined;
+			status.reason =
+				job.stop === "timeout" && status.startedAt === undefined ? "queue_timeout" : (job.stop ?? code);
+			if (status.detached) {
+				let json = canonical(job.stop ? { ...result, state: status.state, reason: status.reason } : result);
+				if (!json) {
+					status.state = "failed";
+					status.reason = "result_too_large";
+					json = JSON.stringify({
+						state: status.state,
+						reason: status.reason,
+						value: {
+							nativeState: result.state,
+							handoffAccepted: false,
+							reason: result.reason?.slice(0, 256),
+							evidencePaths: result.evidencePaths?.slice(0, 32).map((path) => path.slice(0, 512)),
+						},
+					});
+				}
+				this.results.set(status.id, { status, json });
+			} else {
+				this.recent.set(status.id, status);
+				if (this.recent.size > slots) this.recent.delete(this.recent.keys().next().value!);
+			}
+			if (status.role === implementation && status.state !== "completed") {
+				status.possiblePartialEdits = status.startedAt !== undefined;
+				this.rejectedRuns.add(status.runId);
+			}
+			this.publish(status);
+			if (job.stop) job.reject?.(new Error(status.reason));
+			else if (thrown) job.reject?.(thrown.error);
+			else job.resolve?.(result);
+		} finally {
+			this.live.delete(status.id);
+			this.pump();
+		}
+	}
+
+	private stop(job: Live, reason: "timeout" | "cancelled"): void {
+		if (job.stop || job.status.endedAt !== undefined || !this.live.has(job.status.id)) return;
+		if (job.status.state === "reserved") {
+			this.rollback(job);
+			return;
+		}
+		job.stop = reason;
+		clearTimeout(job.timer);
+		if (job.status.state === "queued") {
+			const index = this.queue.indexOf(job);
+			if (index >= 0) this.queue.splice(index, 1);
+			this.finish(job, { state: "failed", value: null });
+		} else {
+			job.status.state = "draining";
+			job.status.reason = reason;
+			this.publish(job.status);
+			job.controller.abort(new Error(reason));
+		}
+	}
+
+	cancel(id: string): void {
+		const job = this.live.get(id);
+		if (job) this.stop(job, "cancelled");
+		else if (!this.lookup(id)) throw new Error("Task unavailable");
+	}
+
+	cancelRun(runId: string): void {
+		for (const job of [...this.live.values()]) {
+			if (job.status.runId === runId) this.stop(job, "cancelled");
+		}
+	}
+
+	wait(ids: string[], mode: "any" | "all" = "all", timeout = 30_000, signal?: AbortSignal): Promise<TaskStatus[]> {
+		if (
+			!ids.length ||
+			ids.length > 16 ||
+			new Set(ids).size !== ids.length ||
+			!Number.isFinite(timeout) ||
+			timeout < 0 ||
+			timeout > 120_000
+		) {
+			throw new Error("Invalid task wait");
+		}
+		const statuses = ids.map((id) => {
+			const status = this.lookup(id);
+			if (!status) throw new Error("Task unavailable");
+			if (status.state === "reserved") throw new Error("Task not committed");
+			return status;
+		});
+		return new Promise((resolve) => {
+			const settle = () => {
+				clearTimeout(timer);
+				this.wake.delete(check);
+				signal?.removeEventListener("abort", settle);
+				resolve(structuredClone(statuses));
+			};
+			const check = () => {
+				const done = (status: TaskStatus) => status.endedAt !== undefined;
+				if (signal?.aborted || (mode === "any" ? statuses.some(done) : statuses.every(done))) settle();
+			};
+			const timer = setTimeout(settle, timeout);
+			this.wake.add(check);
+			signal?.addEventListener("abort", settle, { once: true });
+			check();
+		});
+	}
+
+	drain(): Promise<void> {
+		return new Promise((resolve) => {
+			const check = () => {
+				if (this.busy) return;
+				this.wake.delete(check);
+				resolve();
+			};
+			this.wake.add(check);
+			check();
+		});
+	}
+
+	private close(): void {
+		this.closed = true;
+		this.results.clear();
+		this.recent.clear();
+		this.observers.clear();
+		this.issued.clear();
+		this.rejectedRuns.clear();
+	}
+
+	async shutdown(): Promise<void> {
+		this.closed = true;
+		for (const job of [...this.live.values()]) this.stop(job, "cancelled");
+		await this.drain();
+		this.close();
+	}
+}

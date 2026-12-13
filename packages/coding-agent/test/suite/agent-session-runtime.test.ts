@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSession, SubagentHost } from "../../src/core/agent-session.ts";
 import {
 	type CreateAgentSessionRuntimeFactory,
 	createAgentSessionFromServices,
@@ -11,8 +12,10 @@ import {
 	createAgentSessionServices,
 } from "../../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../../src/core/auth-storage.ts";
+import type { CacheWarmer } from "../../src/core/cache-warmer.ts";
 import { MissingSessionCwdError } from "../../src/core/session-cwd.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
+import type { SubagentTaskManager, TaskRequest } from "../../src/core/subagents/task-manager.ts";
 import type {
 	AgentToolResult,
 	ExtensionAPI,
@@ -22,6 +25,11 @@ import type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 } from "../../src/index.ts";
+
+interface SessionTestSeam {
+	_cacheWarmer: CacheWarmer;
+	_appendUsage: AgentSession["_appendUsage"];
+}
 
 type RecordedSessionEvent =
 	| SessionBeforeSwitchEvent
@@ -40,7 +48,14 @@ describe("AgentSessionRuntime characterization", () => {
 
 	async function createRuntimeForTest(
 		extensionFactory: ExtensionFactory,
-		options?: { cwd?: string; sessionDir?: string; bootstrapModel?: boolean; bootstrapThinkingLevel?: boolean },
+		options?: {
+			cwd?: string;
+			sessionDir?: string;
+			inMemory?: boolean;
+			bootstrapModel?: boolean;
+			bootstrapThinkingLevel?: boolean;
+			subagentHost?: SubagentHost;
+		},
 	) {
 		const tempDir =
 			options?.cwd ?? join(tmpdir(), `pi-runtime-suite-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -88,7 +103,12 @@ describe("AgentSessionRuntime characterization", () => {
 				noThemes: true,
 			},
 		};
-		const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, sessionManager, sessionStartEvent }) => {
+		const createRuntime: CreateAgentSessionRuntimeFactory = async ({
+			cwd,
+			sessionManager,
+			sessionStartEvent,
+			subagentHost,
+		}) => {
 			const services = await createAgentSessionServices({
 				...runtimeOptions,
 				cwd,
@@ -98,6 +118,7 @@ describe("AgentSessionRuntime characterization", () => {
 					services,
 					sessionManager,
 					sessionStartEvent,
+					subagentHost,
 					model: runtimeOptions.model,
 					thinkingLevel: runtimeOptions.thinkingLevel,
 				})),
@@ -108,7 +129,10 @@ describe("AgentSessionRuntime characterization", () => {
 		const runtime = await createAgentSessionRuntime(createRuntime, {
 			cwd: tempDir,
 			agentDir: tempDir,
-			sessionManager: SessionManager.create(tempDir, options?.sessionDir),
+			subagentHost: options?.subagentHost,
+			sessionManager: options?.inMemory
+				? SessionManager.inMemory(tempDir)
+				: SessionManager.create(tempDir, options?.sessionDir),
 		});
 		await runtime.session.bindExtensions({});
 
@@ -122,6 +146,307 @@ describe("AgentSessionRuntime characterization", () => {
 
 		return { runtime, faux, tempDir };
 	}
+
+	it.each([
+		["interactive", true],
+		["rpc", true],
+		["print", false],
+		["json", false],
+		["sdk-long-lived", true],
+		["worker", false],
+	] as const)("preserves %s host across replacement and reload", async (subagentHost, detached) => {
+		const { runtime } = await createRuntimeForTest(() => {}, { subagentHost });
+		const previous = runtime.session;
+		await previous.settingsManager.saveSubagentExecution({ subagentExecutionMode: "managed" });
+		expect(previous.effectiveSubagentExecution.mode).toBe("legacy");
+		await runtime.newSession();
+		const { session } = runtime;
+		expect(session).not.toBe(previous);
+		expect(session.subagentHost).toBe(subagentHost);
+		expect(session.supportsDetachedSubagents).toBe(detached);
+		const expected = subagentHost === "worker" ? "legacy" : "managed";
+		expect(session.effectiveSubagentExecution.mode).toBe(expected);
+		expect(!!session.subagentTaskManager).toBe(expected === "managed");
+		await session.reload();
+		expect(!!session.subagentTaskManager).toBe(expected === "managed");
+		expect(session.effectiveSubagentExecution.mode).toBe(expected);
+	});
+
+	function request(manager: SubagentTaskManager): TaskRequest<void> {
+		return {
+			owner: manager.owner,
+			turnId: "turn",
+			callId: "call",
+			runId: "run",
+			role: "readsubagent",
+			title: "Read",
+			model: "faux",
+			thinking: "low",
+			cwd: ".",
+			recheck() {},
+			async execute() {
+				return { state: "completed", value: undefined };
+			},
+		};
+	}
+
+	it("holds admission through preflight, vetoes busy movement, and rotates only on commit", async () => {
+		let veto = true;
+		const { runtime } = await createRuntimeForTest((pi) => {
+			pi.on("session_before_tree", async () => ({ cancel: veto }));
+		});
+		const { session } = runtime;
+		const sm = session.sessionManager;
+		expect(session.subagentTaskManager).toBeUndefined();
+		await session.settingsManager.saveSubagentExecution({ subagentExecutionMode: "managed" });
+		await session.reload({
+			beforeSessionStart: () => {
+				const candidate = session.subagentTaskManager!;
+				expect(session.effectiveSubagentExecution.mode).toBe("legacy");
+				expect(() => candidate.foreground(request(candidate))).toThrow(/Inactive/);
+			},
+		});
+		const manager = session.subagentTaskManager!;
+		const target = sm.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+		sm.appendMessage({ role: "user", content: "second", timestamp: Date.now() });
+		expect(() => sm.branch(target)).toThrow(/leased/);
+		const gate = session.beginOwnerTransition()!;
+		expect(() => manager.foreground(request(manager))).toThrow(/Inactive/);
+		gate.release();
+		const ticket = manager.reserve(request(manager));
+		const beforeTeardown = vi.fn();
+		await expect(session.reload({ beforeTeardown })).rejects.toThrow(/busy/);
+		await expect(session.navigateTree(target)).rejects.toThrow(/busy/);
+		expect(beforeTeardown).not.toHaveBeenCalled();
+		ticket.rollback();
+		expect((await session.navigateTree(target)).cancelled).toBe(true);
+		expect(session.subagentTaskManager).toBe(manager);
+		await manager.foreground({ ...request(manager), callId: "again" }).completion;
+		const warmer = (session as unknown as SessionTestSeam)._cacheWarmer;
+		const start = vi.spyOn(warmer, "start");
+		const stale = warmer.captureStart();
+		veto = false;
+		await session.navigateTree(target);
+		stale({} as never, () => true);
+		expect(start).not.toHaveBeenCalled();
+		expect(sm.getLeafId()).toBe(sm.getEntry(target)?.parentId);
+		const next = session.subagentTaskManager!;
+		expect(next.owner.epoch).toBeGreaterThan(manager.owner.epoch);
+		expect(() => manager.foreground(request(manager))).toThrow(/Inactive/);
+		const oldStart = warmer.captureStart();
+		await session.settingsManager.saveSubagentExecution({ subagentExecutionMode: "legacy" });
+		await session.reload();
+		oldStart({} as never, () => true);
+		expect(start).not.toHaveBeenCalled();
+		expect(() => next.foreground(request(next))).toThrow(/Inactive/);
+		expect(session.subagentTaskManager).toBeUndefined();
+		sm.branch(target);
+	});
+
+	it("rejects busy replacements before hooks or copies and holds admission across a delayed veto", async () => {
+		const entered = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		const hook = vi.fn(async () => {
+			entered.resolve();
+			await resume.promise;
+			return { cancel: true };
+		});
+		const { runtime, tempDir } = await createRuntimeForTest((pi) => {
+			pi.on("session_before_switch", hook);
+			pi.on("session_before_fork", hook);
+		});
+		const { session } = runtime;
+		await session.settingsManager.saveSubagentExecution({ subagentExecutionMode: "managed" });
+		await session.reload();
+		const manager = session.subagentTaskManager!;
+		const source = join(tempDir, "incoming.jsonl");
+		writeFileSync(source, "{}");
+		const destination = join(session.sessionManager.getSessionDir(), "incoming.jsonl");
+		const invalidate = vi.fn();
+		runtime.setBeforeSessionInvalidate(invalidate);
+		const ticket = manager.reserve(request(manager));
+		await expect(runtime.newSession()).rejects.toThrow(/busy/);
+		await expect(runtime.switchSession(source)).rejects.toThrow(/busy/);
+		await expect(runtime.fork("missing")).rejects.toThrow(/busy/);
+		await expect(runtime.importFromJsonl(source)).rejects.toThrow(/busy/);
+		expect(hook).not.toHaveBeenCalled();
+		ticket.rollback();
+		const pending = runtime.importFromJsonl(source);
+		await entered.promise;
+		expect(() => manager.reserve(request(manager))).toThrow(/Inactive/);
+		await expect(runtime.newSession()).rejects.toThrow(/in progress/);
+		expect(() => session.sessionManager.resetLeaf()).toThrow(/leased/);
+		resume.resolve();
+		expect(await pending).toEqual({ cancelled: true });
+		expect(await runtime.fork("missing")).toEqual({ cancelled: true });
+		expect(existsSync(destination)).toBe(false);
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(runtime.session).toBe(session);
+		await manager.foreground({ ...request(manager), callId: "after-veto" }).completion;
+	});
+
+	it.each([false, true])(
+		"forks only after preflight and replaces the managed generation (memory: %s)",
+		async (inMemory) => {
+			const { runtime } = await createRuntimeForTest(() => {}, { subagentHost: "rpc", inMemory });
+			const { session } = runtime;
+			await session.settingsManager.saveSubagentExecution({ subagentExecutionMode: "managed" });
+			await session.reload();
+			await session.prompt("first");
+			const manager = session.subagentTaskManager!;
+			await expect(runtime.fork("missing")).rejects.toThrow(/Invalid entry/);
+			const leaf = session.sessionManager.getLeafId()!;
+			const shutdown = vi.spyOn(session, "shutdown");
+			const oldId = session.sessionManager.getSessionId();
+			expect(await runtime.fork(leaf, { position: "at" })).toMatchObject({ cancelled: false });
+			expect(shutdown).toHaveBeenCalledOnce();
+			expect(runtime.session.subagentHost).toBe("rpc");
+			expect(runtime.session.subagentTaskManager!.owner.namespace).not.toBe(manager.owner.namespace);
+			expect(runtime.session.sessionManager.getSessionId()).not.toBe(oldId);
+			expect(runtime.session.sessionManager.getEntry(leaf)).toBeDefined();
+			expect(() => runtime.session.sessionManager.resetLeaf()).toThrow(/leased/);
+			expect(() => manager.reserve(request(manager))).toThrow(/Inactive/);
+		},
+	);
+
+	it.each(["raw", "session", "runtime"])("fences until shutdown usage is recorded (%s)", async (method) => {
+		const { runtime } = await createRuntimeForTest(() => {});
+		const { session } = runtime;
+		await session.settingsManager.saveSubagentExecution({ subagentExecutionMode: "managed" });
+		await session.reload();
+		const manager = session.subagentTaskManager!;
+		const started = Promise.withResolvers<AbortSignal>();
+		const cleanup = Promise.withResolvers<void>();
+		const receipt = vi.fn();
+		session.subscribe((event) => {
+			if (event.type === "entry_appended" && event.entry.type === "usage") receipt();
+		});
+		const task = manager.foreground({
+			...request(manager),
+			async execute({ signal }) {
+				started.resolve(signal);
+				await cleanup.promise;
+				(session as unknown as SessionTestSeam)._appendUsage({
+					kind: "external",
+					provider: "aux",
+					model: "test",
+					usage: {
+						input: 1,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 1,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				});
+				return { state: "completed", value: undefined };
+			},
+		});
+		const signal = await started.promise;
+		const abort = vi.spyOn(session.agent, "abort");
+		const invalidate = vi.fn();
+		runtime.setBeforeSessionInvalidate(invalidate);
+		const settle = vi.spyOn(runtime.services.modelRuntime, "settleCredentialWrites");
+		if (method === "raw") session.dispose();
+		const done = method === "runtime" ? runtime.dispose() : session.shutdown();
+		expect(abort).toHaveBeenCalledOnce();
+		expect(signal.aborted).toBe(true);
+		expect(() => manager.foreground(request(manager))).toThrow(/Inactive/);
+		expect(() => session.sessionManager.resetLeaf()).toThrow(/leased/);
+		if (method !== "runtime") expect(session.shutdown()).toBe(done);
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(settle).not.toHaveBeenCalled();
+		cleanup.resolve();
+		await done;
+		expect(receipt).toHaveBeenCalledOnce();
+		if (method === "runtime") {
+			expect(receipt).toHaveBeenCalledBefore(settle);
+			expect(settle).toHaveBeenCalledBefore(invalidate);
+		}
+		await expect(task.completion).rejects.toThrow(/cancelled/);
+		session.sessionManager.resetLeaf();
+	});
+
+	it("vetoes invalid settings before UI reset or shutdown, then publishes only the preflight snapshot", async () => {
+		let shutdowns = 0;
+		const { runtime, tempDir } = await createRuntimeForTest((pi) => {
+			pi.on("session_shutdown", async () => {
+				shutdowns++;
+			});
+		});
+		const { session } = runtime;
+		expect(session.subagentHost).toBe("sdk");
+		expect(session.supportsDetachedSubagents).toBe(false);
+		const original = session.effectiveSubagentExecution;
+		const runner = session.extensionRunner;
+		const tools = session.getActiveToolNames();
+		let resets = 0;
+		const beforeTeardown = () => {
+			resets++;
+		};
+		const file = join(tempDir, "settings.json");
+		for (const invalid of ["{", '{"subagentExecutionMode":"wrong"}']) {
+			writeFileSync(file, invalid);
+			await expect(session.reload({ beforeTeardown })).rejects.toThrow(/global subagent/);
+		}
+		expect(resets).toBe(0);
+		expect(shutdowns).toBe(0);
+		expect(session.extensionRunner).toBe(runner);
+		expect(session.getActiveToolNames()).toEqual(tools);
+		expect(session.effectiveSubagentExecution).toBe(original);
+		writeFileSync(file, '{"subagentExecutionMode":"managed"}');
+		await session.reload({
+			beforeTeardown: async () => {
+				await expect(session.reload()).rejects.toThrow(/in progress/);
+				await expect(session.prompt("busy")).rejects.toThrow(/in progress/);
+				writeFileSync(file, "{}");
+			},
+			beforeSessionStart: () => {
+				expect(session.effectiveSubagentExecution).toBe(original);
+			},
+		});
+		expect(shutdowns).toBe(1);
+		expect(session.effectiveSubagentExecution.mode).toBe("managed");
+		expect(Object.isFrozen(session.effectiveSubagentExecution)).toBe(true);
+		expect(Object.isFrozen(session.effectiveSubagentExecution.tasks)).toBe(true);
+		await session.reload();
+		expect(session.effectiveSubagentExecution.mode).toBe("legacy");
+	});
+
+	it("keeps the interactive editor and extension UI intact on reload veto", async () => {
+		const { InteractiveMode } = await import("../../src/modes/interactive/interactive-mode.ts");
+		const { runtime, tempDir } = await createRuntimeForTest(() => {}, { subagentHost: "interactive" });
+		writeFileSync(join(tempDir, "settings.json"), "{");
+		const events: string[] = [];
+		const reload = InteractiveMode.prototype as unknown as {
+			showReloadBox(): void;
+			handleReloadCommand(): Promise<void>;
+		};
+		const host = {
+			session: runtime.session,
+			resetExtensionUI: () => events.push("reset"),
+			editorContainer: { clear: () => events.push("clear") },
+			showError: (error: string) => events.push(error),
+			showReloadBox: reload.showReloadBox,
+		};
+		await reload.handleReloadCommand.call(host);
+		expect(events).toEqual([expect.stringContaining("Cannot reload global subagent settings")]);
+	});
+
+	it("requires restart after destructive failure without publishing managed settings", async () => {
+		const { runtime } = await createRuntimeForTest(() => {});
+		const { session } = runtime;
+		await session.settingsManager.saveSubagentExecution({ subagentExecutionMode: "managed" });
+		session.resourceLoader.reload = async () => {
+			throw new Error("broken resources");
+		};
+		await expect(session.reload()).rejects.toThrow(/restart required: broken resources/);
+		expect(session.effectiveSubagentExecution.mode).toBe("legacy");
+		await expect(session.prompt("no")).rejects.toThrow(/restart required/);
+		await expect(session.followUp("no")).rejects.toThrow(/restart required/);
+		await expect(session.steer("no")).rejects.toThrow(/restart required/);
+		await expect(session.reload()).rejects.toThrow(/restart required/);
+	});
 
 	it("persists message_end assistant replacements to the session manager", async () => {
 		const { runtime } = await createRuntimeForTest((pi: ExtensionAPI) => {

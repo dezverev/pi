@@ -6630,16 +6630,7 @@ export class InteractiveMode {
 	// Command handlers
 	// =========================================================================
 
-	private async handleReloadCommand(): Promise<void> {
-		if (this.session.isStreaming) {
-			this.showWarning("Wait for the current response to finish before reloading.");
-			return;
-		}
-		if (this.session.isCompacting) {
-			this.showWarning("Wait for compaction to finish before reloading.");
-			return;
-		}
-
+	private showReloadBox(): void {
 		this.resetExtensionUI();
 
 		const reloadBox = new Container();
@@ -6656,13 +6647,23 @@ export class InteractiveMode {
 		reloadBox.addChild(new Spacer(1));
 		reloadBox.addChild(new DynamicBorder(borderColor));
 
-		const previousEditor = this.editor;
 		this.editorContainer.clear();
 		this.editorContainer.addChild(reloadBox);
 		this.ui.setFocus(reloadBox);
 		this.ui.requestRender(true);
-		await new Promise((resolve) => process.nextTick(resolve));
+	}
 
+	private async handleReloadCommand(): Promise<void> {
+		if (this.session.isStreaming) {
+			this.showWarning("Wait for the current response to finish before reloading.");
+			return;
+		}
+		if (this.session.isCompacting) {
+			this.showWarning("Wait for compaction to finish before reloading.");
+			return;
+		}
+
+		let previousEditor: Component | undefined;
 		const dismissReloadBox = (editor: Component) => {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(editor);
@@ -6671,7 +6672,6 @@ export class InteractiveMode {
 		};
 
 		let chatRestoredBeforeSessionStart = false;
-		let reloadBoxDismissed = false;
 		const restoreChatBeforeSessionStart = () => {
 			if (chatRestoredBeforeSessionStart) {
 				return;
@@ -6683,7 +6683,14 @@ export class InteractiveMode {
 		};
 
 		try {
-			await this.session.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
+			await this.session.reload({
+				beforeTeardown: async () => {
+					this.showReloadBox();
+					previousEditor = this.editor as Component;
+					await new Promise((resolve) => process.nextTick(resolve));
+				},
+				beforeSessionStart: restoreChatBeforeSessionStart,
+			});
 			restoreChatBeforeSessionStart();
 			this.keybindings.reload();
 			const activeHeader = this.customHeader ?? this.builtInHeader;
@@ -6711,10 +6718,9 @@ export class InteractiveMode {
 					: "Reloaded keybindings, extensions, skills, prompts, themes, and context files",
 			);
 			dismissReloadBox(this.editor as Component);
-			reloadBoxDismissed = true;
 		} catch (error) {
-			if (!reloadBoxDismissed) {
-				dismissReloadBox(previousEditor as Component);
+			if (previousEditor) {
+				dismissReloadBox(previousEditor);
 			}
 			this.showError(`Reload failed: ${error instanceof Error ? error.message : String(error)}`);
 		}

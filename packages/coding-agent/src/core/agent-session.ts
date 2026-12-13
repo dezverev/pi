@@ -133,13 +133,16 @@ import {
 	getLatestCompactionEntry,
 	type SessionEntry,
 	SessionManager,
+	type SessionMovementLease,
 	type SessionProjection,
 } from "./session-manager.ts";
+import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import {
 	applyToolModifiers,
 	type CacheWarmingMode,
 	DEFAULT_TOOL_NAMES,
 	type SettingsManager,
+	type SubagentExecutionSnapshot,
 } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
@@ -147,6 +150,7 @@ import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goa
 import { parseSubagentCommand, subagentArgumentHint, subagentName } from "./subagents/names.ts";
 import { configureSubagentModel, configureSubagentThinking, describeSubagentProfile } from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
+import { SubagentTaskManager } from "./subagents/task-manager.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
 	buildSystemPrompt,
@@ -272,7 +276,11 @@ function withoutDeletedHeaders(headers: ProviderHeaders | undefined): Record<str
 		: undefined;
 }
 
+/** Fixed by the constructing host, never inferred from extension UI bindings. */
+export type SubagentHost = "interactive" | "rpc" | "print" | "json" | "sdk" | "sdk-long-lived" | "worker";
+
 export interface AgentSessionConfig {
+	subagentHost?: SubagentHost;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settingsManager: SettingsManager;
@@ -291,7 +299,7 @@ export interface AgentSessionConfig {
 	/** Canonical model/auth runtime used by coding-agent internals. */
 	modelRuntime: ModelRuntime;
 	/** Keeps the prompt cache entry of the last session request warm. */
-	cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+	cacheWarmer?: Pick<CacheWarmer, "cancel" | "drain" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
 	/** Initial active built-in tool names. Default: [read, bash, edit, write] */
 	initialActiveToolNames?: string[];
 	/**
@@ -426,6 +434,34 @@ export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
+	private readonly _subagentHost: SubagentHost;
+	private _effectiveSubagentExecution: SubagentExecutionSnapshot;
+	private _taskManager?: SubagentTaskManager;
+	private _movementLease?: SessionMovementLease;
+	private _ownerEpoch = 0;
+	private _transitioning = false;
+	private _disposed = false;
+	private _shutdown?: Promise<void>;
+
+	/** @internal Runtime construction sees the fenced candidate before settings publication. */
+	get subagentTaskManager(): SubagentTaskManager | undefined {
+		return this._taskManager;
+	}
+	private _reloadState: "ready" | "reloading" | "restart-required" = "ready";
+
+	get subagentHost(): SubagentHost {
+		return this._subagentHost;
+	}
+
+	get supportsDetachedSubagents(): boolean {
+		return (
+			this.subagentHost === "interactive" || this.subagentHost === "rpc" || this.subagentHost === "sdk-long-lived"
+		);
+	}
+
+	get effectiveSubagentExecution(): SubagentExecutionSnapshot {
+		return this._effectiveSubagentExecution;
+	}
 
 	private _scopedModels: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
 
@@ -526,7 +562,7 @@ export class AgentSession {
 	private _extensionErrorUnsubscriber?: () => void;
 
 	private _modelRuntime: ModelRuntime;
-	private _cacheWarmer?: Pick<CacheWarmer, "cancel" | "status" | "onAgentSettled" | "onModeChanged" | "onWarmed">;
+	private _cacheWarmer?: AgentSessionConfig["cacheWarmer"];
 
 	// Tool registry for extension getTools/setTools
 	private _toolRegistry: Map<string, AgentTool> = new Map();
@@ -546,6 +582,11 @@ export class AgentSession {
 		this.agent = config.agent;
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
+		this._subagentHost = config.subagentHost ?? "sdk";
+		this._effectiveSubagentExecution =
+			this.subagentHost === "worker"
+				? Object.freeze({ mode: "legacy", tasks: Object.freeze({ ...SETTINGS_DEFAULTS.subagentTasks }) })
+				: this.settingsManager.startupSubagentExecution;
 		this._scopedModels = config.scopedModels ?? [];
 		this._resourceLoader = config.resourceLoader;
 		this._customTools = config.customTools ?? [];
@@ -575,6 +616,25 @@ export class AgentSession {
 		this._baseToolsOverride = config.baseToolsOverride;
 		this._sessionStartEvent = config.sessionStartEvent ?? { type: "session_start", reason: "startup" };
 
+		if (this._effectiveSubagentExecution.mode === "managed") {
+			this._taskManager = this._newTaskManager(this._effectiveSubagentExecution);
+			this._movementLease = this.sessionManager.acquireMovementLease();
+		}
+		try {
+			this._initializeRuntime();
+		} catch (error) {
+			this._movementLease?.release();
+			void this._taskManager?.shutdown();
+			this._disconnectFromAgent();
+			throw error;
+		}
+	}
+
+	private _newTaskManager(snapshot: SubagentExecutionSnapshot): SubagentTaskManager {
+		return new SubagentTaskManager(this.sessionId, ++this._ownerEpoch, snapshot.tasks.maxConcurrentTasks);
+	}
+
+	private _initializeRuntime(): void {
 		// Always subscribe to agent events for internal handling
 		// (session persistence, extensions, auto-compaction, retry logic)
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
@@ -1509,13 +1569,35 @@ export class AgentSession {
 		}
 	}
 
-	/**
-	 * Remove all listeners and disconnect from agent.
-	 * Call this when completely done with the session.
-	 */
+	/** Keep usage sinks and movement lease until owned work finishes cleanup. */
+	shutdown(): Promise<void> {
+		if (this._shutdown) return this._shutdown;
+		const done = Promise.withResolvers<void>();
+		this._shutdown = done.promise;
+		const tasks = this._taskManager?.shutdown();
+		const warming = this._movementLease ? this._cacheWarmer?.drain() : undefined;
+		if (!this._disposed) this._abortForDisposal();
+		void Promise.all([tasks, warming])
+			.then(() => {
+				this._disposeResources();
+				this._movementLease?.release();
+			})
+			.then(done.resolve, done.reject);
+		return done.promise;
+	}
+
+	/** Last resort: managed cleanup may still be draining. Prefer await shutdown(). */
 	dispose(): void {
+		if (this._disposed || this._shutdown) return;
+		if (this._movementLease) void this.shutdown();
+		else {
+			this._abortForDisposal();
+			this._disposeResources();
+		}
+	}
+
+	private _abortForDisposal(): void {
 		this._goalController?.abort();
-		if (this.ownsRustSymbols) this.rustSymbols.dispose();
 		try {
 			this.abortRetry();
 			this.abortCompaction();
@@ -1525,7 +1607,12 @@ export class AgentSession {
 		} catch {
 			// Dispose must succeed even if an abort hook throws.
 		}
+	}
 
+	private _disposeResources(): void {
+		if (this._disposed) return;
+		this._disposed = true;
+		if (this.ownsRustSymbols) this.rustSymbols.dispose();
 		this._extensionRunner.invalidate(
 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
 		);
@@ -2023,6 +2110,7 @@ export class AgentSession {
 	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void, goal?: GoalRun): Promise<void> {
+		this._assertRuntimeReady();
 		const priorLeaf = goal ? this.sessionManager.getLeafId() : null;
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
@@ -2291,6 +2379,7 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		this._assertRuntimeReady();
 		options?.preflightSignal?.throwIfAborted();
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
@@ -2593,6 +2682,7 @@ export class AgentSession {
 		behavior: "steer" | "followUp",
 		source: InputSource,
 	): Promise<QueuedInputDisposition> {
+		this._assertRuntimeReady();
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
 		}
@@ -2733,6 +2823,7 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
+		if (options?.triggerTurn) this._assertRuntimeReady();
 		const appMessage = {
 			role: "custom" as const,
 			customType: message.customType,
@@ -4118,14 +4209,92 @@ export class AgentSession {
 		});
 	}
 
-	async reload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void> {
-		if (this.isStreaming) {
+	/** @internal Hold across replacement preflight. Release on veto, shutdown on commit. */
+	beginOwnerTransition(): { drain: () => Promise<void>; release: (invalidate?: boolean) => void } | undefined {
+		this._assertRuntimeReady();
+		if (!this._taskManager) return undefined;
+		const finish = this._taskManager.fence();
+		this._transitioning = true;
+		let held = true;
+		return {
+			drain: async () => {
+				if (!held) throw new Error("Owner transition expired");
+				await this._cacheWarmer?.drain();
+				this._assertOpen();
+			},
+			release: (invalidate) => {
+				if (!held) return;
+				held = false;
+				finish(invalidate);
+				this._transitioning = false;
+			},
+		};
+	}
+
+	private _assertOpen(): void {
+		if (this._disposed || this._shutdown) throw new Error("Session closed");
+	}
+
+	private _assertRuntimeReady(): void {
+		this._assertOpen();
+		if (this._transitioning) throw new Error("Session transition already in progress.");
+		if (this._reloadState === "restart-required") throw new Error("Reload failed; restart required.");
+		if (this._reloadState === "reloading") throw new Error("Reload already in progress.");
+	}
+
+	async reload(options?: {
+		beforeTeardown?: () => void | Promise<void>;
+		beforeSessionStart?: () => void | Promise<void>;
+	}): Promise<void> {
+		const gate = this.beginOwnerTransition();
+		this._reloadState = "reloading";
+		try {
+			this._assertReloadIdle();
+			const candidate =
+				this.subagentHost === "worker"
+					? this.effectiveSubagentExecution
+					: await this.settingsManager.preflightSubagentExecution();
+			this._assertReloadIdle();
+			this._assertOpen();
+			if (!gate && candidate.mode === "managed") this._movementLease = this.sessionManager.acquireMovementLease();
+			try {
+				if (this._movementLease) await this._cacheWarmer?.drain();
+				this._assertOpen();
+				gate?.release(true);
+				this._taskManager = candidate.mode === "managed" ? this._newTaskManager(candidate) : undefined;
+				const publish = this._taskManager?.fence();
+				await options?.beforeTeardown?.();
+				this._assertOpen();
+				await this._rebuildForReload(options);
+				this._assertOpen();
+				this._effectiveSubagentExecution = candidate;
+				publish?.();
+				if (!this._taskManager) {
+					this._movementLease?.release();
+					this._movementLease = undefined;
+				}
+			} catch (cause) {
+				void this._taskManager?.shutdown();
+				this._reloadState = "restart-required";
+				const message = cause instanceof Error ? cause.message : String(cause);
+				throw new Error(`Reload failed; restart required: ${message}`, { cause });
+			}
+		} finally {
+			gate?.release();
+			if (this._reloadState === "reloading") this._reloadState = "ready";
+		}
+	}
+
+	private _assertReloadIdle(): void {
+		if (this.isStreaming || this._promptPreflightCount > 0) {
 			throw new Error("Wait for the current response to finish before reloading.");
 		}
 		if (this.isCompacting) {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
+	}
 
+	private async _rebuildForReload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void> {
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
 		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
@@ -4483,7 +4652,7 @@ export class AgentSession {
 			label,
 		};
 
-		// Set up abort controller for summarization
+		const gate = this.beginOwnerTransition();
 		const abortController = new AbortController();
 		this._branchSummaryAbortController = abortController;
 
@@ -4572,12 +4741,15 @@ export class AgentSession {
 				newLeafId = targetId;
 			}
 
+			if (gate) await gate.drain();
+			this._assertOpen();
+			const movement = this._movementLease ?? this.sessionManager;
 			// Switch leaf (with or without summary)
 			// Summary is attached at the navigation target position (newLeafId), not the old branch
 			let summaryEntry: BranchSummaryEntry | undefined;
 			if (summaryText) {
 				// Create summary at target position (can be null for root)
-				const summaryId = this.sessionManager.branchWithSummary(
+				const summaryId = movement.branchWithSummary(
 					newLeafId,
 					summaryText,
 					summaryDetails,
@@ -4592,10 +4764,14 @@ export class AgentSession {
 				}
 			} else if (newLeafId === null) {
 				// No summary, navigating to root - reset leaf
-				this.sessionManager.resetLeaf();
+				movement.resetLeaf();
 			} else {
 				// No summary, navigating to non-root
-				this.sessionManager.branch(newLeafId);
+				movement.branch(newLeafId);
+			}
+			if (gate) {
+				gate.release(true);
+				this._taskManager = this._newTaskManager(this._effectiveSubagentExecution);
 			}
 
 			// Attach label to target entry when not summarizing (no summary entry to label)
@@ -4621,6 +4797,7 @@ export class AgentSession {
 
 			return { editorText, cancelled: false, summaryEntry };
 		} finally {
+			gate?.release();
 			// A navigation started from session_tree owns the controller now; do not clear it.
 			if (this._branchSummaryAbortController === abortController) {
 				this._branchSummaryAbortController = undefined;

@@ -989,6 +989,12 @@ async function listSessionsFromDir(
 	}
 }
 
+/** Only the holder may move the session until release. Ordinary appends remain available. */
+export type SessionMovementLease = Pick<
+	SessionManager,
+	"setSessionFile" | "newSession" | "branch" | "resetLeaf" | "branchWithSummary" | "createBranchedSession"
+> & { release(): void };
+
 /**
  * Manages conversation sessions as append-only trees stored in JSONL files.
  *
@@ -1013,6 +1019,31 @@ export class SessionManager {
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
+	#movementOwner?: symbol;
+
+	/** Authorize individual synchronous operations, never an ambient callback or async scope. */
+	acquireMovementLease(): SessionMovementLease {
+		this.#assertMovementOwner();
+		const owner = Symbol();
+		this.#movementOwner = owner;
+		return {
+			setSessionFile: (file) => this.#setSessionFile(file, undefined, owner),
+			newSession: (options) => this.#newSession(options, owner),
+			branch: (id) => this.#branch(id, owner),
+			resetLeaf: () => this.#resetLeaf(owner),
+			branchWithSummary: (...args) => this.#branchWithSummary(owner, ...args),
+			createBranchedSession: (id) => this.#createBranchedSession(id, owner),
+			release: () => {
+				if (this.#movementOwner === owner) this.#movementOwner = undefined;
+			},
+		};
+	}
+
+	#assertMovementOwner(owner?: symbol): void {
+		if (owner !== this.#movementOwner) {
+			throw new Error(owner ? "Session movement lease expired" : "Session movement is leased");
+		}
+	}
 
 	/**
 	 * @param customSessionDir Custom session directory, or undefined for the cwd's default directory.
@@ -1037,9 +1068,9 @@ export class SessionManager {
 		this.persist = persist;
 
 		if (sessionFile) {
-			this._setSessionFile(sessionFile, preloadedFileEntries);
+			this.#setSessionFile(sessionFile, preloadedFileEntries);
 		} else if (preloadedFileEntries?.length) {
-			this._loadEntries(preloadedFileEntries, newSessionOptions);
+			this.#loadEntries(preloadedFileEntries, newSessionOptions);
 		} else {
 			this.newSession(newSessionOptions);
 		}
@@ -1047,10 +1078,11 @@ export class SessionManager {
 
 	/** Switch to a different session file (used for resume and branching) */
 	setSessionFile(sessionFile: string): void {
-		this._setSessionFile(sessionFile);
+		this.#setSessionFile(sessionFile);
 	}
 
-	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
+	#setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[], owner?: symbol): void {
+		this.#assertMovementOwner(owner);
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
 			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
@@ -1062,23 +1094,28 @@ export class SessionManager {
 				if (statSync(explicitPath).size > 0) {
 					throw new Error(`Session file is not a valid ${APP_NAME} session: ${explicitPath}`);
 				}
-				this.newSession();
+				this.#newSession(undefined, owner);
 				this.sessionFile = explicitPath;
 				this._rewriteFile();
 				this.flushed = true;
 				return;
 			}
 
-			this._loadEntries(entries);
+			this.#loadEntries(entries, undefined, owner);
 			this.flushed = true;
 		} else {
 			const explicitPath = this.sessionFile;
-			this.newSession();
+			this.#newSession(undefined, owner);
 			this.sessionFile = explicitPath; // preserve explicit path from --session flag
 		}
 	}
 
 	newSession(options?: NewSessionOptions): string | undefined {
+		return this.#newSession(options);
+	}
+
+	#newSession(options?: NewSessionOptions, owner?: symbol): string | undefined {
+		this.#assertMovementOwner(owner);
 		if (options?.id !== undefined) {
 			assertValidSessionId(options.id);
 		}
@@ -1106,7 +1143,7 @@ export class SessionManager {
 		return this.sessionFile;
 	}
 
-	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): void {
+	#loadEntries(entries: FileEntry[], options?: NewSessionOptions, owner?: symbol): void {
 		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
 
 		if (header) {
@@ -1117,14 +1154,14 @@ export class SessionManager {
 				this._rewriteFile();
 			}
 		} else {
-			this.newSession(options);
+			this.#newSession(options, owner);
 			this.fileEntries = this.fileEntries.concat(entries);
 		}
 
-		this._buildIndex();
+		this.#buildIndex();
 	}
 
-	private _buildIndex(): void {
+	#buildIndex(): void {
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
@@ -1620,6 +1657,11 @@ export class SessionManager {
 	 * are not modified or deleted.
 	 */
 	branch(branchFromId: string): void {
+		this.#branch(branchFromId);
+	}
+
+	#branch(branchFromId: string, owner?: symbol): void {
+		this.#assertMovementOwner(owner);
 		if (!this.byId.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
@@ -1632,6 +1674,11 @@ export class SessionManager {
 	 * Use this when navigating to re-edit the first user message.
 	 */
 	resetLeaf(): void {
+		this.#resetLeaf();
+	}
+
+	#resetLeaf(owner?: symbol): void {
+		this.#assertMovementOwner(owner);
 		this.leafId = null;
 	}
 
@@ -1647,6 +1694,18 @@ export class SessionManager {
 		fromHook?: boolean,
 		usage?: Usage,
 	): string {
+		return this.#branchWithSummary(undefined, branchFromId, summary, details, fromHook, usage);
+	}
+
+	#branchWithSummary(
+		owner: symbol | undefined,
+		branchFromId: string | null,
+		summary: string,
+		details?: unknown,
+		fromHook?: boolean,
+		usage?: Usage,
+	): string {
+		this.#assertMovementOwner(owner);
 		if (branchFromId !== null && !this.byId.has(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
@@ -1673,6 +1732,11 @@ export class SessionManager {
 	 * Returns the new session file path, or undefined if not persisting.
 	 */
 	createBranchedSession(leafId: string): string | undefined {
+		return this.#createBranchedSession(leafId);
+	}
+
+	#createBranchedSession(leafId: string, owner?: symbol): string | undefined {
+		this.#assertMovementOwner(owner);
 		const previousSessionFile = this.sessionFile;
 		const path = this.getBranch(leafId);
 		if (path.length === 0) {
@@ -1755,7 +1819,7 @@ export class SessionManager {
 			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
-			this._buildIndex();
+			this.#buildIndex();
 
 			// Use the same rule as _persist(): write now if the branched path already
 			// has a conversation, otherwise let _persist() create the file later.
@@ -1786,7 +1850,7 @@ export class SessionManager {
 		}
 		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 		this.sessionId = newSessionId;
-		this._buildIndex();
+		this.#buildIndex();
 		return undefined;
 	}
 

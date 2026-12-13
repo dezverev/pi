@@ -33,6 +33,7 @@ export interface CreateAgentSessionRuntimeResult extends CreateAgentSessionResul
  * services, and finally creates the AgentSession.
  */
 export type CreateAgentSessionRuntimeFactory = (options: {
+	subagentHost?: AgentSession["subagentHost"];
 	cwd: string;
 	agentDir: string;
 	sessionManager: SessionManager;
@@ -89,7 +90,8 @@ export class AgentSessionRuntime {
 	) {
 		this._session = _session;
 		this._services = _services;
-		this.createRuntime = createRuntime;
+		const { subagentHost } = _session;
+		this.createRuntime = (options) => createRuntime({ ...options, subagentHost });
 		this._diagnostics = _diagnostics;
 		this._modelFallbackMessage = _modelFallbackMessage;
 	}
@@ -164,17 +166,38 @@ export class AgentSessionRuntime {
 		return { cancelled: result?.cancel === true };
 	}
 
+	private branchCopy(manager: SessionManager, leaf: string | null, managed: boolean): string | undefined {
+		// Persisted forks use a separate copy. In-memory forks reuse the manager only
+		// after the outgoing session has drained and relinquished its lease.
+		const lease = managed ? manager.acquireMovementLease() : undefined;
+		try {
+			const movement = lease ?? manager;
+			if (leaf) return movement.createBranchedSession(leaf);
+			movement.newSession({ parentSession: this.session.sessionFile });
+			return undefined;
+		} finally {
+			lease?.release();
+		}
+	}
+
 	private async teardownCurrent(reason: SessionShutdownEvent["reason"], targetSessionFile?: string): Promise<void> {
 		// Settle any active response first so the aborted turn (including tool
 		// results) is persisted to the outgoing session before it is replaced.
-		await this.session.abort();
-		await emitSessionShutdownEvent(this.session.extensionRunner, {
-			type: "session_shutdown",
-			reason,
-			targetSessionFile,
-		});
-		this.beforeSessionInvalidate?.();
-		this.session.dispose();
+		const { session, services } = this;
+		const tasks = reason === "quit" ? session.subagentTaskManager?.shutdown() : undefined;
+		await Promise.all([session.abort(), tasks]);
+		try {
+			await emitSessionShutdownEvent(session.extensionRunner, {
+				type: "session_shutdown",
+				reason,
+				...(reason === "quit" ? {} : { targetSessionFile }),
+			});
+			if (session.subagentTaskManager) await services.modelRuntime.settleCredentialWrites();
+			this.beforeSessionInvalidate?.();
+		} finally {
+			await session.shutdown();
+		}
+		if (reason === "quit" && !session.subagentTaskManager) await services.modelRuntime.settleCredentialWrites();
 	}
 
 	private apply(result: CreateAgentSessionRuntimeResult): void {
@@ -201,30 +224,36 @@ export class AgentSessionRuntime {
 			projectTrustContextFactory?: (cwd: string) => ProjectTrustContext;
 		},
 	): Promise<{ cancelled: boolean }> {
-		const beforeResult = await this.emitBeforeSwitch("resume", sessionPath);
-		if (beforeResult.cancelled) {
-			return beforeResult;
-		}
+		const gate = this.session.beginOwnerTransition();
+		try {
+			const beforeResult = await this.emitBeforeSwitch("resume", sessionPath);
+			if (beforeResult.cancelled) {
+				return beforeResult;
+			}
 
-		const previousSessionFile = this.session.sessionFile;
-		const sessionManager = SessionManager.open(
-			sessionPath,
-			this.session.sessionManager.getCustomSessionDir(),
-			options?.cwdOverride,
-		);
-		assertSessionCwdExists(sessionManager, this.cwd);
-		await this.teardownCurrent("resume", sessionManager.getSessionFile());
-		this.apply(
-			await this.createRuntime({
-				cwd: sessionManager.getCwd(),
-				agentDir: this.services.agentDir,
-				sessionManager,
-				sessionStartEvent: { type: "session_start", reason: "resume", previousSessionFile },
-				projectTrustContext: options?.projectTrustContextFactory?.(sessionManager.getCwd()),
-			}),
-		);
-		await this.finishSessionReplacement(options?.withSession);
-		return { cancelled: false };
+			const previousSessionFile = this.session.sessionFile;
+			if (gate) await gate.drain();
+			const sessionManager = SessionManager.open(
+				sessionPath,
+				this.session.sessionManager.getCustomSessionDir(),
+				options?.cwdOverride,
+			);
+			assertSessionCwdExists(sessionManager, this.cwd);
+			await this.teardownCurrent("resume", sessionManager.getSessionFile());
+			this.apply(
+				await this.createRuntime({
+					cwd: sessionManager.getCwd(),
+					agentDir: this.services.agentDir,
+					sessionManager,
+					sessionStartEvent: { type: "session_start", reason: "resume", previousSessionFile },
+					projectTrustContext: options?.projectTrustContextFactory?.(sessionManager.getCwd()),
+				}),
+			);
+			await this.finishSessionReplacement(options?.withSession);
+			return { cancelled: false };
+		} finally {
+			gate?.release();
+		}
 	}
 
 	async newSession(options?: {
@@ -232,78 +261,109 @@ export class AgentSessionRuntime {
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 		withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
 	}): Promise<{ cancelled: boolean }> {
-		const beforeResult = await this.emitBeforeSwitch("new");
-		if (beforeResult.cancelled) {
-			return beforeResult;
-		}
+		const gate = this.session.beginOwnerTransition();
+		try {
+			const beforeResult = await this.emitBeforeSwitch("new");
+			if (beforeResult.cancelled) {
+				return beforeResult;
+			}
 
-		const previousSessionFile = this.session.sessionFile;
-		const sessionDir = this.session.sessionManager.getCustomSessionDir();
-		const sessionManager = this.session.sessionManager.isPersisted()
-			? SessionManager.create(this.cwd, sessionDir)
-			: SessionManager.inMemory(this.cwd);
-		if (options?.parentSession) {
-			sessionManager.newSession({ parentSession: options.parentSession });
-		}
+			const previousSessionFile = this.session.sessionFile;
+			const sessionDir = this.session.sessionManager.getCustomSessionDir();
+			if (gate) await gate.drain();
+			const sessionManager = this.session.sessionManager.isPersisted()
+				? SessionManager.create(this.cwd, sessionDir)
+				: SessionManager.inMemory(this.cwd);
+			if (options?.parentSession) {
+				sessionManager.newSession({ parentSession: options.parentSession });
+			}
 
-		await this.teardownCurrent("new", sessionManager.getSessionFile());
-		this.apply(
-			await this.createRuntime({
-				cwd: this.cwd,
-				agentDir: this.services.agentDir,
-				sessionManager,
-				sessionStartEvent: { type: "session_start", reason: "new", previousSessionFile },
-			}),
-		);
-		if (options?.setup) {
-			await options.setup(this.session.sessionManager);
-			this.session.refreshContext();
+			await this.teardownCurrent("new", sessionManager.getSessionFile());
+			this.apply(
+				await this.createRuntime({
+					cwd: this.cwd,
+					agentDir: this.services.agentDir,
+					sessionManager,
+					sessionStartEvent: { type: "session_start", reason: "new", previousSessionFile },
+				}),
+			);
+			if (options?.setup) {
+				await options.setup(this.session.sessionManager);
+				this.session.refreshContext();
+			}
+			await this.finishSessionReplacement(options?.withSession);
+			return { cancelled: false };
+		} finally {
+			gate?.release();
 		}
-		await this.finishSessionReplacement(options?.withSession);
-		return { cancelled: false };
 	}
 
 	async fork(
 		entryId: string,
 		options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	): Promise<{ cancelled: boolean; selectedText?: string }> {
-		const position = options?.position ?? "before";
-		const beforeResult = await this.emitBeforeFork(entryId, { position });
-		if (beforeResult.cancelled) {
-			return { cancelled: true };
-		}
-		let targetLeafId: string | null;
-		let selectedText: string | undefined;
+		const gate = this.session.beginOwnerTransition();
+		try {
+			const position = options?.position ?? "before";
+			const beforeResult = await this.emitBeforeFork(entryId, { position });
+			if (beforeResult.cancelled) {
+				return { cancelled: true };
+			}
+			let targetLeafId: string | null;
+			let selectedText: string | undefined;
 
-		const selectedEntry = this.session.sessionManager.getEntry(entryId);
-		if (!selectedEntry) {
-			throw new Error("Invalid entry ID for forking");
-		}
-
-		if (position === "at") {
-			targetLeafId = selectedEntry.id;
-		} else {
-			if (selectedEntry.type !== "message" || selectedEntry.message.role !== "user") {
+			const selectedEntry = this.session.sessionManager.getEntry(entryId);
+			if (!selectedEntry) {
 				throw new Error("Invalid entry ID for forking");
 			}
-			targetLeafId = selectedEntry.parentId;
-			selectedText = extractUserMessageText(selectedEntry.message.content);
-		}
 
-		const previousSessionFile = this.session.sessionFile;
-		if (this.session.sessionManager.isPersisted()) {
-			const currentSessionFile = this.session.sessionFile;
-			if (!currentSessionFile) {
-				throw new Error("Persisted session is missing a session file");
+			if (position === "at") {
+				targetLeafId = selectedEntry.id;
+			} else {
+				if (selectedEntry.type !== "message" || selectedEntry.message.role !== "user") {
+					throw new Error("Invalid entry ID for forking");
+				}
+				targetLeafId = selectedEntry.parentId;
+				selectedText = extractUserMessageText(selectedEntry.message.content);
 			}
-			const sessionDir = this.session.sessionManager.getCustomSessionDir();
-			if (!targetLeafId) {
-				const sessionManager = SessionManager.create(this.cwd, sessionDir);
-				sessionManager.newSession({ parentSession: currentSessionFile });
+
+			const previousSessionFile = this.session.sessionFile;
+			if (gate) await gate.drain();
+			if (this.session.sessionManager.isPersisted()) {
+				const currentSessionFile = this.session.sessionFile;
+				if (!currentSessionFile) {
+					throw new Error("Persisted session is missing a session file");
+				}
+				const sessionDir = this.session.sessionManager.getCustomSessionDir();
+				if (!targetLeafId) {
+					const sessionManager = SessionManager.create(this.cwd, sessionDir);
+					this.branchCopy(sessionManager, null, !!gate);
+					await this.teardownCurrent("fork", sessionManager.getSessionFile());
+					this.apply(
+						await this.createRuntime({
+							cwd: this.cwd,
+							agentDir: this.services.agentDir,
+							sessionManager,
+							sessionStartEvent: { type: "session_start", reason: "fork", previousSessionFile },
+						}),
+					);
+					await this.finishSessionReplacement(options?.withSession);
+					return { cancelled: false, selectedText };
+				}
+
+				if (!existsSync(currentSessionFile)) {
+					throw new Error("This session has not been saved yet. Send a message before cloning or forking it.");
+				}
+				// Keep the cwd the session runs in; it differs from the header's after "continue in current cwd".
+				const sessionManager = SessionManager.open(currentSessionFile, sessionDir, this.cwd);
+				const forkedSessionPath = this.branchCopy(sessionManager, targetLeafId, !!gate);
+				if (!forkedSessionPath) {
+					throw new Error("Failed to create forked session");
+				}
 				await this.teardownCurrent("fork", sessionManager.getSessionFile());
 				this.apply(
 					await this.createRuntime({
-						cwd: this.cwd,
+						cwd: sessionManager.getCwd(),
 						agentDir: this.services.agentDir,
 						sessionManager,
 						sessionStartEvent: { type: "session_start", reason: "fork", previousSessionFile },
@@ -313,19 +373,12 @@ export class AgentSessionRuntime {
 				return { cancelled: false, selectedText };
 			}
 
-			if (!existsSync(currentSessionFile)) {
-				throw new Error("This session has not been saved yet. Send a message before cloning or forking it.");
-			}
-			// Keep the cwd the session runs in; it differs from the header's after "continue in current cwd".
-			const sessionManager = SessionManager.open(currentSessionFile, sessionDir, this.cwd);
-			const forkedSessionPath = sessionManager.createBranchedSession(targetLeafId);
-			if (!forkedSessionPath) {
-				throw new Error("Failed to create forked session");
-			}
+			const sessionManager = this.session.sessionManager;
 			await this.teardownCurrent("fork", sessionManager.getSessionFile());
+			this.branchCopy(sessionManager, targetLeafId, !!gate);
 			this.apply(
 				await this.createRuntime({
-					cwd: sessionManager.getCwd(),
+					cwd: this.cwd,
 					agentDir: this.services.agentDir,
 					sessionManager,
 					sessionStartEvent: { type: "session_start", reason: "fork", previousSessionFile },
@@ -333,25 +386,9 @@ export class AgentSessionRuntime {
 			);
 			await this.finishSessionReplacement(options?.withSession);
 			return { cancelled: false, selectedText };
+		} finally {
+			gate?.release();
 		}
-
-		const sessionManager = this.session.sessionManager;
-		await this.teardownCurrent("fork", sessionManager.getSessionFile());
-		if (!targetLeafId) {
-			sessionManager.newSession({ parentSession: previousSessionFile });
-		} else {
-			sessionManager.createBranchedSession(targetLeafId);
-		}
-		this.apply(
-			await this.createRuntime({
-				cwd: this.cwd,
-				agentDir: this.services.agentDir,
-				sessionManager,
-				sessionStartEvent: { type: "session_start", reason: "fork", previousSessionFile },
-			}),
-		);
-		await this.finishSessionReplacement(options?.withSession);
-		return { cancelled: false, selectedText };
 	}
 
 	/**
@@ -362,58 +399,62 @@ export class AgentSessionRuntime {
 	 * @throws {MissingSessionCwdError} When the imported session cwd cannot be resolved and no override is provided.
 	 */
 	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
-		const resolvedPath = resolvePath(inputPath);
-		if (!existsSync(resolvedPath)) {
-			throw new SessionImportFileNotFoundError(resolvedPath);
-		}
-
-		const sessionDir = this.session.sessionManager.getSessionDir();
-		if (!existsSync(sessionDir)) {
-			mkdirSync(sessionDir, { recursive: true });
-		}
-
-		let destinationPath = join(sessionDir, basename(resolvedPath));
-		const sourceAlreadyStored = pathsEqual(destinationPath, resolvedPath);
-		if (!sourceAlreadyStored) {
-			const { name, ext } = parse(destinationPath);
-			let suffix = 1;
-			while (existsSync(destinationPath)) {
-				destinationPath = join(sessionDir, `${name}-${suffix++}${ext}`);
-			}
-		}
-		const beforeResult = await this.emitBeforeSwitch("resume", destinationPath);
-		if (beforeResult.cancelled) {
-			return beforeResult;
-		}
-
-		const previousSessionFile = this.session.sessionFile;
-		if (!sourceAlreadyStored) {
-			copyFileSync(resolvedPath, destinationPath, constants.COPYFILE_EXCL);
-		}
-
-		const sessionManager = SessionManager.open(
-			destinationPath,
-			this.session.sessionManager.getCustomSessionDir(),
-			cwdOverride,
-		);
+		const gate = this.session.beginOwnerTransition();
 		try {
-			assertSessionCwdExists(sessionManager, this.cwd);
-		} catch (error) {
-			// The import did not happen; drop the copy so a retry with a cwd override or a fork leaves no stray file.
-			if (!sourceAlreadyStored) rmSync(destinationPath, { force: true });
-			throw error;
+			const resolvedPath = resolvePath(inputPath);
+			if (!existsSync(resolvedPath)) {
+				throw new SessionImportFileNotFoundError(resolvedPath);
+			}
+
+			const sessionDir = this.session.sessionManager.getSessionDir();
+
+			let destinationPath = join(sessionDir, basename(resolvedPath));
+			const sourceAlreadyStored = pathsEqual(destinationPath, resolvedPath);
+			if (!sourceAlreadyStored) {
+				const { name, ext } = parse(destinationPath);
+				let suffix = 1;
+				while (existsSync(destinationPath)) {
+					destinationPath = join(sessionDir, `${name}-${suffix++}${ext}`);
+				}
+			}
+			const beforeResult = await this.emitBeforeSwitch("resume", destinationPath);
+			if (beforeResult.cancelled) {
+				return beforeResult;
+			}
+
+			const previousSessionFile = this.session.sessionFile;
+			if (gate) await gate.drain();
+			if (!sourceAlreadyStored) {
+				mkdirSync(sessionDir, { recursive: true });
+				copyFileSync(resolvedPath, destinationPath, constants.COPYFILE_EXCL);
+			}
+
+			const sessionManager = SessionManager.open(
+				destinationPath,
+				this.session.sessionManager.getCustomSessionDir(),
+				cwdOverride,
+			);
+			try {
+				assertSessionCwdExists(sessionManager, this.cwd);
+			} catch (error) {
+				// The import did not happen; drop the copy so a retry with a cwd override or a fork leaves no stray file.
+				if (!sourceAlreadyStored) rmSync(destinationPath, { force: true });
+				throw error;
+			}
+			await this.teardownCurrent("resume", sessionManager.getSessionFile());
+			this.apply(
+				await this.createRuntime({
+					cwd: sessionManager.getCwd(),
+					agentDir: this.services.agentDir,
+					sessionManager,
+					sessionStartEvent: { type: "session_start", reason: "resume", previousSessionFile },
+				}),
+			);
+			await this.finishSessionReplacement();
+			return { cancelled: false };
+		} finally {
+			gate?.release();
 		}
-		await this.teardownCurrent("resume", sessionManager.getSessionFile());
-		this.apply(
-			await this.createRuntime({
-				cwd: sessionManager.getCwd(),
-				agentDir: this.services.agentDir,
-				sessionManager,
-				sessionStartEvent: { type: "session_start", reason: "resume", previousSessionFile },
-			}),
-		);
-		await this.finishSessionReplacement();
-		return { cancelled: false };
 	}
 
 	/**
@@ -422,14 +463,7 @@ export class AgentSessionRuntime {
 	 * is saved would lose the login (#11692).
 	 */
 	async dispose(): Promise<void> {
-		await this.session.abort();
-		await emitSessionShutdownEvent(this.session.extensionRunner, {
-			type: "session_shutdown",
-			reason: "quit",
-		});
-		this.beforeSessionInvalidate?.();
-		this.session.dispose();
-		await this.services.modelRuntime.settleCredentialWrites();
+		await this.teardownCurrent("quit");
 	}
 }
 
@@ -446,6 +480,7 @@ export async function createAgentSessionRuntime(
 		agentDir: string;
 		sessionManager: SessionManager;
 		sessionStartEvent?: SessionStartEvent;
+		subagentHost?: AgentSession["subagentHost"];
 	},
 ): Promise<AgentSessionRuntime> {
 	assertSessionCwdExists(options.sessionManager, options.cwd);

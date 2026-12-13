@@ -158,6 +158,7 @@ export async function runChildAgent(
 				? SessionManager.create(cwd, sessionDir ? resolve(cwd, sessionDir) : getDefaultSessionDir(cwd, agentDir))
 				: SessionManager.inMemory(cwd);
 		const { session } = await createAgentSession({
+			subagentHost: "worker",
 			...services,
 			subagentAgentDir: environment.agentDir,
 			blockSubagentToolImages: environment.blockToolImages,

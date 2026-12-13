@@ -65,9 +65,11 @@ export interface CacheWarmRequest {
 	options: ModelsSimpleStreamOptions;
 }
 
+type PrefixCheck = () => boolean | Promise<boolean>;
+
 interface ActiveRun extends CacheWarmRequest {
 	/** False once the session's model or messages no longer match the request. */
-	isCurrent: () => boolean;
+	isCurrent: PrefixCheck;
 	ttlMs: number;
 	delayMs: number;
 	/** Latest safe time to send this refresh, leaving half the original expiry margin. */
@@ -88,6 +90,9 @@ interface ActiveRun extends CacheWarmRequest {
  */
 export class CacheWarmer {
 	private run?: ActiveRun;
+	private generation = Symbol();
+	private readonly replays = new Set<{ done: Promise<void>; draining: boolean }>();
+	private drains = 0;
 	private inactive: CacheWarmingStatus;
 	private readonly models: Pick<ModelRuntime, "streamSimple">;
 	private readonly sessionManager: Pick<SessionManager, "appendUsage" | "getBranch">;
@@ -114,7 +119,10 @@ export class CacheWarmer {
 		if (this.getMode() === "off") return { state: "inactive", reason: "cache warming disabled" };
 		const run = this.run;
 		if (!run) return this.inactive;
-		if (!run.isCurrent()) return { state: "inactive", reason: "conversation context changed" };
+		const current = run.isCurrent();
+		if (current === false) return { state: "inactive", reason: "conversation context changed" };
+		// Status is synchronous; refresh independently awaits the authoritative check.
+		if (typeof current !== "boolean") void current.catch(() => {});
 		const decision = this.evaluate(run);
 		const refreshing = run.timer === undefined;
 		if (!decision.economicsAvailable && !refreshing) {
@@ -128,8 +136,20 @@ export class CacheWarmer {
 		};
 	}
 
+	/** Capture before asynchronous request preparation; a newer request or drain invalidates the callback. */
+	captureStart(): (request: CacheWarmRequest, isCurrent: PrefixCheck) => void {
+		const generation = Symbol();
+		this.generation = generation;
+		const eligible = this.drains === 0;
+		return (request, isCurrent) => {
+			if (eligible && this.generation === generation) this.start(request, isCurrent);
+		};
+	}
+
 	/** Keep the prompt cache entry written by `request` warm while `isCurrent` holds. */
-	start(request: CacheWarmRequest, isCurrent: () => boolean): void {
+	start(request: CacheWarmRequest, isCurrent: PrefixCheck): void {
+		if (this.drains > 0) return;
+		this.generation = Symbol();
 		this.clearRun();
 		const mode = this.getMode();
 		if (mode === "off") {
@@ -192,7 +212,20 @@ export class CacheWarmer {
 	}
 
 	cancel(): void {
+		this.generation = Symbol();
 		this.stop("inactive");
+	}
+
+	/** Fence old requests immediately and retain the owner until all dispatched replay receipts settle. */
+	async drain(): Promise<void> {
+		this.drains++;
+		const pending = Array.from(this.replays, (replay) => {
+			replay.draining = true;
+			return replay.done;
+		});
+		this.cancel();
+		await Promise.all(pending);
+		this.drains--;
 	}
 
 	private clearRun(): void {
@@ -227,8 +260,7 @@ export class CacheWarmer {
 
 	private async refresh(run: ActiveRun): Promise<void> {
 		run.timer = undefined;
-		if (!this.validateRun(run)) return;
-		if (this.refreshDeadlineMissed(run)) return;
+		if (!(await this.validateRun(run)) || this.run !== run || this.refreshDeadlineMissed(run)) return;
 		const decision = this.evaluate(run);
 		const { warmCost, missCost, continuationProbability } = decision;
 		let action = decision.action;
@@ -243,7 +275,7 @@ export class CacheWarmer {
 		} catch {
 			// Extension failures fall back to pi's own decision.
 		}
-		if (!this.validateRun(run) || this.refreshDeadlineMissed(run)) return;
+		if (!(await this.validateRun(run)) || this.run !== run || this.refreshDeadlineMissed(run)) return;
 		const extensionOverride = action !== decision.action;
 		if (action === "stop") {
 			const reason = extensionOverride
@@ -256,12 +288,18 @@ export class CacheWarmer {
 		}
 
 		run.extensionOverride = extensionOverride;
+		const completion = Promise.withResolvers<void>();
+		const replay = { done: completion.promise, draining: false };
+		this.replays.add(replay);
 		try {
 			const message = await this.models
 				.streamSimple(run.model, run.context, getCacheWarmingRequestOptions(run.options, run.controller.signal))
 				.result();
-			if (!this.validateRun(run)) return;
-			if (message.stopReason !== "error" && message.stopReason !== "aborted") {
+			const current = !replay.draining && (await this.validateRun(run)) && this.run === run;
+			if (!current && !replay.draining) return;
+			const successful = message.stopReason !== "error" && message.stopReason !== "aborted";
+			// Even an aborted replay can return billable usage during an owner drain.
+			if (successful || (replay.draining && (message.usage.totalTokens > 0 || message.usage.cost.total > 0))) {
 				const entry = this.sessionManager.appendUsage(
 					"cache_warm",
 					message.provider,
@@ -273,6 +311,9 @@ export class CacheWarmer {
 			}
 		} catch {
 			// Cache warming is best-effort and must not affect the active agent run.
+		} finally {
+			this.replays.delete(replay);
+			completion.resolve();
 		}
 		if (this.run === run) this.schedule(run);
 	}
@@ -283,9 +324,31 @@ export class CacheWarmer {
 		return true;
 	}
 
-	private validateRun(run: ActiveRun): boolean {
+	private async validateRun(run: ActiveRun): Promise<boolean> {
 		if (this.run !== run) return false;
-		const reason = this.getModeStopReason(run) ?? (!run.isCurrent() ? "conversation context changed" : undefined);
+		let current = false;
+		try {
+			const check = run.isCurrent();
+			if (typeof check === "boolean") {
+				current = check;
+			} else {
+				// Never hold a returned receipt hostage to a stale asynchronous check.
+				const { signal } = run.controller;
+				const cancelled = Promise.withResolvers<boolean>();
+				const abort = () => cancelled.resolve(false);
+				signal.addEventListener("abort", abort, { once: true });
+				if (signal.aborted) abort();
+				try {
+					current = await Promise.race([check, cancelled.promise]);
+				} finally {
+					signal.removeEventListener("abort", abort);
+				}
+			}
+		} catch {
+			// A failed prefix check cannot authorize replay.
+		}
+		if (this.run !== run) return false;
+		const reason = this.getModeStopReason(run) ?? (!current ? "conversation context changed" : undefined);
 		if (!reason) return true;
 		this.stop(reason);
 		return false;

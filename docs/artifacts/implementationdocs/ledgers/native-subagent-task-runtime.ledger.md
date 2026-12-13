@@ -31,3 +31,133 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:9e086d76-c1a8-4f44-9472-81911018d558:final:93% -->
 2026-12-13 03:05 UTC — Completed settings authority only. From `packages/coding-agent`, `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/settings-manager.test.ts`: 61 passed. Executable evidence covers cold fallback and reload refusal, verified saves and authority isolation; unreadable storage simulated. Changes: `src/core/settings-{defaults,schema,manager}.ts`, test above and ledger. No blockers or deviations. Session integration, commands and wider release checks remain with parent.
+
+## 1b — Generation activation plumbing
+
+<!-- implementationsubagent-confidence:7338cf3b-869c-4014-8c56-f90421822a67:initial:90% -->
+2026-12-13 03:07 UTC — In progress against `docs/artifacts/implementationdocs/native-subagent-task-runtime.md`; read full design and ledger. SDK, child and CLI factories converge on AgentSession; reload can defer UI reset via callback. Runtime suite supports focused replacement and failure tests alongside legacy fixture and root tsc. No code edits or blockers yet.
+
+<!-- implementationsubagent-confidence:7338cf3b-869c-4014-8c56-f90421822a67:milestone-1:89% -->
+2026-12-13 03:08 UTC — `packages/coding-agent/src/{main,core/{agent-session,agent-session-runtime,agent-session-services,sdk,subagents/child},modes/interactive/interactive-mode}.ts`: host forwarding, worker legacy defaults, gated reload and deferred UI reset in place. All host reload routes use session.reload. Next: exercise frozen publication, veto, restart and replacement, then tsc.
+
+<!-- implementationsubagent-confidence:7338cf3b-869c-4014-8c56-f90421822a67:milestone-2:89% -->
+2026-12-13 03:11 UTC — Added host matrix, verified-save, replacement, preflight, race and failure cases to `packages/coding-agent/test/suite/agent-session-runtime.test.ts`. Duplicate helper edit anchor resolved with unique context. Focused suite and typecheck ready.
+
+<!-- implementationsubagent-confidence:7338cf3b-869c-4014-8c56-f90421822a67:milestone-3:92% -->
+2026-12-13 03:11 UTC — Both focused suites passed (94 passed, one skip), root tsc --noEmit passed. Strengthen UI veto coverage via actual interactive handler with stubbed editor host; retain pre-yield editor capture.
+
+<!-- implementationsubagent-confidence:7338cf3b-869c-4014-8c56-f90421822a67:final:93% -->
+2026-12-13 03:12 UTC — Completed 1b generation plumbing. Final `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-runtime.test.ts test/suite/agent-session-subagents.test.ts` from `packages/coding-agent`: 95 passed, 1 skipped; root `env -u HF_TOKEN node node_modules/typescript/bin/tsc --noEmit --pretty false` passed. Includes interactive handler veto without terminal, legacy fixture and SDK host matrix; CLI wiring typechecked, not launched. No blockers/deviations. Manager busy checks, cache lifecycle, controls and dispatch remain later pieces.
+
+## 1c — Standalone manager
+
+<!-- implementationsubagent-confidence:e495bd1b-c608-4430-9729-d50d75a99546:initial:90% -->
+2026-12-13 03:13 UTC — In progress. Read full design `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. New standalone module and test only; existing role union, injected guard, fake timers and deferred workers provide focused validation. No blockers.
+
+<!-- implementationsubagent-confidence:e495bd1b-c608-4430-9729-d50d75a99546:milestone-1:88% -->
+2026-12-13 03:15 UTC — Initial `packages/coding-agent/src/core/subagents/task-manager.ts` lifecycle in place. Review flagged stale fence release and reservation closures retaining execution references; harden before fake-clock checks. No scope change.
+
+<!-- implementationsubagent-confidence:e495bd1b-c608-4430-9729-d50d75a99546:milestone-2:89% -->
+2026-12-13 03:17 UTC — Single-use fence and ID-only ticket implemented. Added `packages/coding-agent/test/subagent-task-manager.test.ts` for admission, drain, races, nested workers, events, waits and retention. Ready for supplied checks.
+
+<!-- implementationsubagent-confidence:e495bd1b-c608-4430-9729-d50d75a99546:milestone-3:88% -->
+2026-12-13 03:17 UTC — Vitest 13 passed. Root tsc TS1294 at task-manager.ts:170–171: constructor parameter properties incompatible with erasableSyntaxOnly. Use ordinary class fields and repeat both checks.
+
+<!-- implementationsubagent-confidence:e495bd1b-c608-4430-9729-d50d75a99546:milestone-4:90% -->
+2026-12-13 03:17 UTC — Replaced parameter properties, kept reservations busy through guard release, limited metadata to reason codes. Added foreground abort vs completed sibling and descendant-held lease test. Ready for final validation.
+
+<!-- implementationsubagent-confidence:e495bd1b-c608-4430-9729-d50d75a99546:final:92% -->
+2026-12-13 03:18 UTC — 1c completed. HF_TOKEN unset: from packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/subagent-task-manager.test.ts` passed 14/14; root `node node_modules/typescript/bin/tsc --noEmit` passed. Fake clock and promise checks exercise manager state and negative paths with injected guard, not production adapters. Only two new files above and ledger changed; no deviations/blockers. Owner lease integration, real role guard, hooks and delivery verification remain later pieces.
+
+## 1c.1 — Owner lifecycle scope review
+
+<!-- implementationsubagent-confidence:9072885a-1525-42c2-b803-1a9cadeb0f13:initial:79% -->
+2026-12-13 03:20:13 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and cumulative ledger. Scope exceeds a single medium-to-small piece: raw synchronous SessionManager lease, cache replay cancellation/receipt drain, AgentSession generation publication/navigation and runtime replacement/quit have independently testable state and failure paths. Stopped before implementation under decomposition rule.
+
+<!-- implementationsubagent-confidence:9072885a-1525-42c2-b803-1a9cadeb0f13:final:79% -->
+2026-12-13 03:20:13 UTC — Needs decomposition. Only this ledger changed; no implementation or checks run. Request raw lease and movement tests first, then cache drain with fake clock, session generation integration, and runtime transition/quit fences with copy and shutdown tests. All acceptance work remains pending narrower assignment; no other deviations.
+
+## 1c.1 — Raw SessionManager lease
+
+<!-- implementationsubagent-confidence:3b05f10e-4c67-4209-b4a2-16b848769e36:initial:91% -->
+2026-12-13 03:30 UTC — In progress. Read full design `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Six movement paths and nested file initialization identified. Private synchronous operations allow capability-only access without ambient authorization. Plan focused in-memory tests and root tsc. No blockers.
+
+<!-- implementationsubagent-confidence:3b05f10e-4c67-4209-b4a2-16b848769e36:milestone-1:90% -->
+2026-12-13 03:31 UTC — Edit tool rejected overlapping index anchors without changes. Confirmed all three call sites; merge anchors and proceed with private methods.
+
+<!-- implementationsubagent-confidence:3b05f10e-4c67-4209-b4a2-16b848769e36:milestone-2:91% -->
+2026-12-13 03:31 UTC — `packages/coding-agent/src/core/session-manager.ts` now checks per-lease identity at each private operation, including nested new-session paths. No ambient unlock. Next exercise raw, leased, stale and reentrant paths.
+
+<!-- implementationsubagent-confidence:3b05f10e-4c67-4209-b4a2-16b848769e36:milestone-3:91% -->
+2026-12-13 03:32 UTC — Added `packages/coding-agent/test/session-manager/movement-lease.test.ts` with all six operations, legacy comparison, revocation and deferred denial. Ready for focused checks.
+
+<!-- implementationsubagent-confidence:3b05f10e-4c67-4209-b4a2-16b848769e36:final:94% -->
+2026-12-13 03:32 UTC — Completed raw lease only. HF_TOKEN unset: `node ../../node_modules/vitest/dist/cli.js --run test/session-manager/movement-lease.test.ts` from packages/coding-agent passed 5/5; root `node node_modules/typescript/bin/tsc --noEmit` passed. In-memory tests cover movement and missing-file initialization, not persisted file migration. Only files above and ledger changed; no blockers/deviations. Session integration and cache lifecycle remain separate.
+
+## 1c.1 — Cache replay drain
+
+<!-- implementationsubagent-confidence:b0db52c2-354f-40fb-a812-85b68ce260ea:initial:91% -->
+2026-12-13 03:33 UTC — In progress. Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. ActiveRun identity and fakeRuntime support stale callback, delayed response and receipt tests. Only cache-warmer source/test and ledger planned; integration deferred.
+
+<!-- implementationsubagent-confidence:b0db52c2-354f-40fb-a812-85b68ce260ea:milestone-1:89% -->
+2026-12-13 03:34 UTC — `packages/coding-agent/src/core/cache-warmer.ts` now fences delayed starts, checks prefix identity and tracks replay completion through accounting. Review concurrent drains and delayed post-response checks in fake-clock tests next.
+
+<!-- implementationsubagent-confidence:b0db52c2-354f-40fb-a812-85b68ce260ea:milestone-2:90% -->
+2026-12-13 03:35 UTC — Added abort-aware prefix checks, overlapping drain fence and `packages/coding-agent/test/cache-warmer.test.ts` cases for delayed callbacks, fresh replay, late decisions and racing receipts. Ready for focused validation.
+
+<!-- implementationsubagent-confidence:b0db52c2-354f-40fb-a812-85b68ce260ea:final:93% -->
+2026-12-13 03:35 UTC — Completed cache drain API only. HF_TOKEN unset: `node ../../node_modules/vitest/dist/cli.js --run test/cache-warmer.test.ts` from packages/coding-agent passed 16/16; root `node node_modules/typescript/bin/tsc --noEmit` passed. Eligible fake replay and deferred results verify stale suppression and one receipt before drain resolves. No deviations or blockers; lifecycle callers and real provider behavior outside this piece.
+
+## 1c.1 — AgentSession generation ownership
+
+<!-- implementationsubagent-confidence:11a0344d-7f6c-4c2d-9521-d110df3a7635:initial:90% -->
+2026-12-13 03:37 UTC — In progress. Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Existing lease, manager fence and replay drain fit session lifecycle and real runtime suite. Plan AgentSession and runtime suite only; runtime caller wiring deferred. No blockers.
+
+<!-- implementationsubagent-confidence:11a0344d-7f6c-4c2d-9521-d110df3a7635:milestone-1:89% -->
+2026-12-13 03:39 UTC — First source edit rejected (duplicate cache type anchor); use exact indentation to distinguish config and field. No changes applied. SDK warming starts synchronously; session owns invalidation via drain.
+
+<!-- implementationsubagent-confidence:11a0344d-7f6c-4c2d-9521-d110df3a7635:milestone-2:89% -->
+2026-12-13 03:39 UTC — `packages/coding-agent/src/core/agent-session.ts` now leases managed generations, gates navigation/reload and defers disposal through drain. Next test veto, publication, cache invalidation and cleanup with real sessions.
+
+<!-- implementationsubagent-confidence:11a0344d-7f6c-4c2d-9521-d110df3a7635:milestone-3:89% -->
+2026-12-13 03:40 UTC — Added host, reservation, veto, generation, stale replay and shutdown receipt cases to `packages/coding-agent/test/suite/agent-session-runtime.test.ts`. Ready for requested suites and root typecheck.
+
+<!-- implementationsubagent-confidence:11a0344d-7f6c-4c2d-9521-d110df3a7635:milestone-4:87% -->
+2026-12-13 03:41 UTC — Root tsc passed. Suites: 95 passed, 1 skipped, three new assertions failed: navigation targets user parent (not necessarily null); manager rejects cancelled foreground completion (task-manager.ts:587). Correct test expectations and recheck.
+
+<!-- implementationsubagent-confidence:11a0344d-7f6c-4c2d-9521-d110df3a7635:milestone-5:91% -->
+2026-12-13 03:42 UTC — Corrected expectations. 98 passed, 1 skipped; root tsc passed. Review: keep parent abort synchronous as well as task abort during delayed disposal; add immediate assertion and repeat validation.
+
+<!-- implementationsubagent-confidence:11a0344d-7f6c-4c2d-9521-d110df3a7635:final:93% -->
+2026-12-13 03:42 UTC — Completed AgentSession ownership only. Immediate parent abort confirmed alongside task abort and delayed accounting. HF_TOKEN unset: from packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-runtime.test.ts test/suite/agent-session-subagents.test.ts` 98 passed, 1 skipped; root `node node_modules/typescript/bin/tsc --noEmit` passed. Real managers and controlled tasks, no paid calls. Only source/test above and ledger changed. No deviations/blockers. Runtime callers must hold beginOwnerTransition through replacement and await shutdown before reuse; dispatch/child accounting deferred.
+
+## 1c.1 — Runtime transition callers
+
+<!-- implementationsubagent-confidence:a4200df0-42a8-4a95-b6a8-750f09321573:initial:90% -->
+2026-12-13 03:44 UTC — In progress. Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Existing gate, manager shutdown and movement capability support guarded runtime transitions. Plan `packages/coding-agent/src/core/agent-session-runtime.ts`, runtime suite and ledger only. Deferred hook and task tests plus root check provide focused validation. No blockers.
+
+<!-- implementationsubagent-confidence:a4200df0-42a8-4a95-b6a8-750f09321573:milestone-1:89% -->
+2026-12-13 03:46 UTC — Runtime now holds gate across hooks, leases copy targets, drains before teardown and awaits shutdown. Review identified same-path import needs the drain outside copy condition. Next: fix that path and exercise busy/veto/races, generation changes and delayed quit cleanup. Repeated ledger anchor disambiguated.
+
+<!-- implementationsubagent-confidence:a4200df0-42a8-4a95-b6a8-750f09321573:milestone-2:89% -->
+2026-12-13 03:46 UTC — Fixed same-path drain. `packages/coding-agent/test/suite/agent-session-runtime.test.ts` covers busy methods, delayed veto, both fork variants and shutdown ordering; typed reload seam replaces prototype indexes. Ready for focused suite and root check.
+
+<!-- implementationsubagent-confidence:a4200df0-42a8-4a95-b6a8-750f09321573:milestone-3:79% -->
+2026-12-13 03:46:50 UTC — HF_TOKEN unset: from packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-runtime.test.ts` passed 31/31. Root `npm run check` stopped before tsc at check:ts-imports on pre-existing .js references in `src/core/subagents/task-manager.ts`, `test/session-manager/movement-lease.test.ts`, `test/subagent-task-manager.test.ts` (coding-agent). Fixes outside scope. Biome --write also formatted `packages/coding-agent/test/cache-warmer.test.ts` unexpectedly. Two informational private session index diagnostics remain, not interactive prototype accesses. Stopped per protocol.
+
+<!-- implementationsubagent-confidence:a4200df0-42a8-4a95-b6a8-750f09321573:final:79% -->
+2026-12-13 03:47 UTC — Blocked on required root validation. Preserved runtime source, suite, this ledger and root check formatting side effect. Parent must resolve out-of-scope imports, review cache test formatting and rerun checks including typechecking. No Git mutations.
+
+## 1c.1 — Runtime transition validation recovery
+
+<!-- implementationsubagent-confidence:19aaee83-fa5a-4dea-ab24-1fe738e28eb0:initial:92% -->
+2026-12-13 03:52 UTC — In progress. Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Two test imports and two private accesses identified. Typed test seam and import fixes are bounded; four focused suites and root check provide direct validation. No implementation changes planned.
+
+<!-- implementationsubagent-confidence:19aaee83-fa5a-4dea-ab24-1fe738e28eb0:milestone-1:92% -->
+2026-12-13 03:52 UTC — Fixed `.ts` imports in `packages/coding-agent/test/{session-manager/movement-lease,subagent-task-manager}.test.ts` and typed both accesses in `packages/coding-agent/test/suite/agent-session-runtime.test.ts` preserving method receiver and usage signature. Ready for validation.
+
+<!-- implementationsubagent-confidence:19aaee83-fa5a-4dea-ab24-1fe738e28eb0:milestone-2:94% -->
+2026-12-13 03:52 UTC — Supplied HF_TOKEN-unset Vitest command from `packages/coding-agent` passed 66/66 across runtime, movement lease, task manager and cache warmer, including busy gate, fork and quit ordering. Root checks pending.
+
+<!-- implementationsubagent-confidence:19aaee83-fa5a-4dea-ab24-1fe738e28eb0:final:97% -->
+2026-12-13 03:53 UTC — Completed transition validation recovery. Root `env -u HF_TOKEN npm run check` exited 0: Biome checked 1,466 files with no fixes or diagnostics, import checks, both typechecks and browser smoke passed. Together with 66/66 focused tests this clears prior blockers. Only three tests above and ledger changed; no deviations, remaining work or blockers for this handoff.

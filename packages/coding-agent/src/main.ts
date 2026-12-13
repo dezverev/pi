@@ -796,6 +796,7 @@ export async function main(args: string[], options?: MainOptions) {
 		agentDir,
 		sessionManager,
 		sessionStartEvent,
+		subagentHost,
 		projectTrustContext,
 	}) => {
 		const isInitialRuntime = sessionStartEvent === undefined;
@@ -902,6 +903,7 @@ export async function main(args: string[], options?: MainOptions) {
 			services,
 			sessionManager,
 			sessionStartEvent,
+			subagentHost,
 			model: sessionOptions.model,
 			thinkingLevel: sessionOptions.thinkingLevel,
 			scopedModels: sessionOptions.scopedModels,
@@ -923,6 +925,7 @@ export async function main(args: string[], options?: MainOptions) {
 	};
 	time("createRuntime");
 	const runtime = await createAgentSessionRuntime(createRuntime, {
+		subagentHost: appMode,
 		cwd: sessionManager.getCwd(),
 		agentDir,
 		sessionManager,

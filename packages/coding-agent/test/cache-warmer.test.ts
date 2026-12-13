@@ -314,6 +314,95 @@ describe("cache warming", () => {
 		failed.warmer.cancel();
 	});
 
+	it("invalidates delayed starts and timers, then warms only a fresh request", async () => {
+		vi.useFakeTimers();
+		const { warmer, calls, events } = fakeRuntime();
+		warmer.start(request(), current);
+		const stale = warmer.captureStart();
+		await warmer.drain();
+		stale(request(), current);
+		warmer.onAgentSettled();
+		await vi.advanceTimersByTimeAsync(540_000);
+		expect(events).toHaveLength(0);
+		warmer.captureStart()(request(openaiModel), current);
+		stale(request(), current);
+		await vi.advanceTimersByTimeAsync(270_000);
+		expect(calls.map((call) => call.model)).toEqual([openaiModel]);
+		warmer.cancel();
+	});
+
+	it.each([true, false])(
+		"discards an old async prefix result (%s) without affecting a fresh timer",
+		async (result) => {
+			vi.useFakeTimers();
+			const prefix = Promise.withResolvers<boolean>();
+			const check = vi.fn(() => prefix.promise);
+			const { warmer, calls, events } = fakeRuntime();
+			warmer.start(request(), check);
+			await vi.advanceTimersByTimeAsync(270_000);
+			expect(check).toHaveBeenCalledOnce();
+			await warmer.drain();
+			warmer.start(request(openaiModel), current);
+			prefix.resolve(result);
+			await vi.advanceTimersByTimeAsync(270_000);
+			expect(events).toHaveLength(1);
+			expect(calls.map((call) => call.model)).toEqual([openaiModel]);
+			warmer.cancel();
+		},
+	);
+
+	it("rejects a late extension decision after drain", async () => {
+		vi.useFakeTimers();
+		const decision = Promise.withResolvers<CacheWarmingAction>();
+		const { warmer, calls, events } = fakeRuntime({ decide: () => decision.promise });
+		warmer.start(request(), current);
+		await vi.advanceTimersByTimeAsync(270_000);
+		expect(events).toHaveLength(1);
+		await warmer.drain();
+		decision.resolve("warm");
+		await vi.advanceTimersByTimeAsync(540_000);
+		expect(calls).toHaveLength(0);
+	});
+
+	it.each(["length", "aborted"] as const)("awaits a racing %s receipt exactly once across drains", async (reason) => {
+		vi.useFakeTimers();
+		const result = Promise.withResolvers<AssistantMessage>();
+		const { warmer, calls, appendUsage, warmedEntries } = fakeRuntime({ result: () => result.promise });
+		warmer.start(request(), current);
+		await vi.advanceTimersByTimeAsync(270_000);
+		const settled = vi.fn(() => warmedEntries.length);
+		const first = warmer.drain().then(settled);
+		const second = warmer.drain().then(settled);
+		expect(calls[0].options?.signal?.aborted).toBe(true);
+		warmer.start(request(), current);
+		const during = warmer.captureStart();
+		await vi.advanceTimersByTimeAsync(270_000);
+		expect(settled).not.toHaveBeenCalled();
+		expect(appendUsage).not.toHaveBeenCalled();
+		result.resolve(response(adaptiveModel, reason));
+		expect(await Promise.all([first, second])).toEqual([1, 1]);
+		during(request(), current);
+		await vi.advanceTimersByTimeAsync(540_000);
+		expect(calls).toHaveLength(1);
+		expect(appendUsage).toHaveBeenCalledOnce();
+		expect(warmedEntries[0].usage).toEqual(warmUsage);
+	});
+
+	it("drains a returned receipt even while a post-response prefix check is pending", async () => {
+		vi.useFakeTimers();
+		const prefix = Promise.withResolvers<boolean>();
+		const { warmer, calls, appendUsage } = fakeRuntime();
+		warmer.start(request(), () => (calls.length ? prefix.promise : true));
+		await vi.advanceTimersByTimeAsync(270_000);
+		expect(calls).toHaveLength(1);
+		expect(appendUsage).not.toHaveBeenCalled();
+		await warmer.drain();
+		expect(appendUsage).toHaveBeenCalledOnce();
+		prefix.resolve(true);
+		await vi.advanceTimersByTimeAsync(540_000);
+		expect(appendUsage).toHaveBeenCalledOnce();
+	});
+
 	it("formats status and usage entries", () => {
 		const decision: CacheWarmingDecision = {
 			phase: "idle",
