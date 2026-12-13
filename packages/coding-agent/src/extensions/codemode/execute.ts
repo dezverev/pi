@@ -519,7 +519,7 @@ export async function executeCodemode(
 	// Show the script as running before its first nested call, so the row's timer starts.
 	publish();
 
-	const transport = takeTaskTransport(input, toolCallId);
+	const transport = takeTaskTransport(input, toolCallId, source);
 	transport?.bindSource(source);
 	let touchedTask = false;
 	let ambiguousExport = false;

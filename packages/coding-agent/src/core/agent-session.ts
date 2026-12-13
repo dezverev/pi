@@ -58,7 +58,7 @@ import {
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
-import { bindTaskTransport, isCodemodeExecutor } from "../extensions/codemode/identity.ts";
+import { bindForkSource, bindTaskTransport, isCodemodeExecutor } from "../extensions/codemode/identity.ts";
 import { showSubagentModelPicker } from "../modes/interactive/components/subagent-model-selector.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
@@ -590,6 +590,8 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _manualSidetask?: AbortController;
+	private _forkScripts?: WeakMap<AssistantMessage, Set<string>>;
+	private _manualFork?: { assistant?: AssistantMessage; issued: IssuedContext };
 	private _queueInputsInFlight = 0;
 	private _promptPreflightCount = 0;
 	private _agentRunAbortRequested = false;
@@ -1105,9 +1107,48 @@ export class AgentSession {
 		context: BeforeToolCallContext,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
+		const { toolCall, args, assistantMessage } = context;
+		if (this._forkScripts) {
+			if (
+				parentToolCallId !== undefined &&
+				toolCall.name === "sidetask" &&
+				args &&
+				typeof args === "object" &&
+				"contextMode" in args &&
+				args.contextMode === "fork"
+			) {
+				const key = this._taskBatches?.get(assistantMessage)?.get(parentToolCallId);
+				if (
+					!(key?.nested && key.authorized && !key.closed) &&
+					!this._forkScripts.get(assistantMessage)?.has(parentToolCallId)
+				)
+					throw new Error("Unauthorized nested sidetask fork");
+			}
+			if (
+				!this._taskTools &&
+				parentToolCallId === undefined &&
+				toolCall.name === "codemode" &&
+				args &&
+				typeof args === "object"
+			) {
+				const executor = this.getToolDefinition(toolCall.name)?.execute;
+				const original = toolCall.arguments.code;
+				const id = toolCall.id;
+				if (
+					executor &&
+					isCodemodeExecutor(executor) &&
+					assistantMessage.content.filter((b) => b.type === "toolCall" && b.id === id).length === 1
+				) {
+					const scripts = this._forkScripts.get(assistantMessage) ?? new Set<string>();
+					this._forkScripts.set(assistantMessage, scripts);
+					bindForkSource(args, (outerId, source) => {
+						if (outerId === id && source === original && toolCall.arguments.code === original) scripts.add(id);
+					});
+				}
+			}
+		}
 		this._foreground?.issue(context);
 		const control = this._issueTaskCall(context, parentToolCallId);
-		const { toolCall, args } = context;
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
 			return undefined;
@@ -1140,6 +1181,7 @@ export class AgentSession {
 		const { toolCall, assistantMessage } = context;
 		const tools = this._taskTools;
 		const key = this._taskBatches?.get(assistantMessage)?.get(parentToolCallId ?? toolCall.id);
+		if (parentToolCallId === undefined) this._forkScripts?.get(assistantMessage)?.delete(toolCall.id);
 		if (key && parentToolCallId === undefined) key.closed = true;
 		try {
 			const filtered = await this._filterToolResult(context, parentToolCallId, !!key);
@@ -3085,7 +3127,11 @@ export class AgentSession {
 				throw new Error("Cannot queue or expand /sidetask. Submit it directly when idle.");
 			const action = text.trim().slice("/sidetask".length).trim() || "status";
 			if (options?.images?.length) throw new Error("Usage: /sidetask run <task> (text only)");
-			if (/^run(?:\s|$)/u.test(action)) return this._runManualSidetask(text.trim(), options);
+			if (
+				/^run(?:\s|$)/u.test(action) ||
+				(this.effectiveSubagentExecution.tasks.contextForking && /^fork(?:\s|$)/u.test(action))
+			)
+				return this._runManualSidetask(text.trim(), options);
 			if (action !== "status") this._assertNoManualSidetask();
 			if (
 				!this._toolRegistry.has("sidetask") ||
@@ -3427,8 +3473,10 @@ export class AgentSession {
 
 	private async _runManualSidetask(text: string, options?: PromptOptions): Promise<void> {
 		this._assertNoManualSidetask();
-		const task = /^\/sidetask\s+run\s+(.+)$/su.exec(text)?.[1]?.trim();
-		if (!task) throw new Error("Usage: /sidetask run <task> (text only)");
+		const fork = /^\/sidetask\s+fork(?:\s|$)/u.test(text);
+		const contextMode = fork ? "fork" : "explicit";
+		const task = /^\/sidetask\s+(?:run|fork)\s+(.+)$/su.exec(text)?.[1]?.trim();
+		if (!task) throw new Error(`Usage: /sidetask ${fork ? "fork" : "run"} <task> (text only)`);
 		if (
 			!this.isIdle ||
 			this._promptPreflightCount ||
@@ -3467,9 +3515,18 @@ export class AgentSession {
 			const model = this.model;
 			if (!model) throw new Error(formatNoModelSelectedMessage());
 			const id = crypto.randomUUID();
+			const warning =
+				"Fork cutoff: last eligible parent request, excluding its answer. Copied text may contain sensitive data and costs input tokens.";
+			if (fork) {
+				const issued = this.getIssuedContext();
+				if (!issued) throw new Error("No eligible issuing request for fork. Use /sidetask run instead.");
+				this._manualFork = { issued };
+			}
 			if (this._taskTools) {
-				const ticket = this._taskTools.reserveManualSidetask(task, id, signal);
+				const ticket = this._taskTools.reserveManualSidetask(task, id, signal, contextMode);
 				try {
+					signal.throwIfAborted();
+					if (fork) await ui.notify(warning, "info");
 					signal.throwIfAborted();
 					if (options?.manualTaskReceipt) await options.manualTaskReceipt(ticket.id);
 					else {
@@ -3488,7 +3545,7 @@ export class AgentSession {
 				type: "toolCall" as const,
 				id,
 				name: "sidetask",
-				arguments: { task, contextMode: "explicit" },
+				arguments: { task, contextMode },
 			};
 			// This issuer belongs only to the hook pipeline, never to agent state or the session log.
 			const assistantMessage: AssistantMessage = {
@@ -3508,6 +3565,11 @@ export class AgentSession {
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 				},
 			};
+			if (this._manualFork) {
+				this._manualFork.assistant = assistantMessage;
+				await ui.notify(warning, "info");
+				signal.throwIfAborted();
+			}
 			this._foreground?.startRun(false);
 			// RPC waits only for foreground ownership, not hooks or the worker's execution deadline.
 			if (options?.source === "rpc" && options.preflightResult) {
@@ -3538,6 +3600,7 @@ export class AgentSession {
 				);
 			throw error;
 		} finally {
+			this._manualFork = undefined;
 			this._manualSidetask = undefined;
 			if (rpcStarted) this._emit({ type: "agent_settled", aborted: signal.aborted }, true);
 			this._resolveIdleWaitIfIdle();
@@ -3546,7 +3609,12 @@ export class AgentSession {
 
 	/** @internal Read verified preferences or save a single control without changing this generation. */
 	async subagentExecutionStatus(
-		change?: SubagentExecutionSnapshot["mode"] | number | boolean | { backgroundExecution: boolean },
+		change?:
+			| SubagentExecutionSnapshot["mode"]
+			| number
+			| boolean
+			| { backgroundExecution: boolean }
+			| { contextForking: boolean },
 	) {
 		if (this.subagentHost === "worker") throw new Error("Subagent preferences belong to the parent session.");
 		const effective = this.effectiveSubagentExecution;
@@ -3562,7 +3630,12 @@ export class AgentSession {
 			try {
 				saved = await this.settingsManager.saveSubagentExecution(
 					typeof change === "object"
-						? { subagentTasks: { backgroundExecution: change.backgroundExecution } }
+						? {
+								subagentTasks:
+									"contextForking" in change
+										? { contextForking: change.contextForking }
+										: { backgroundExecution: change.backgroundExecution },
+							}
 						: typeof change === "boolean"
 							? { subagentTasks: { sidetask: change } }
 							: typeof change === "number"
@@ -3576,7 +3649,7 @@ export class AgentSession {
 		const describe = (snapshot: SubagentExecutionSnapshot) =>
 			snapshot.mode === "legacy"
 				? "legacy"
-				: `managed (limit ${snapshot.tasks.maxConcurrentTasks}, sidetask ${snapshot.tasks.sidetask ? "on" : "off"}, background ${snapshot.tasks.backgroundExecution ? "on" : "off"})`;
+				: `managed (limit ${snapshot.tasks.maxConcurrentTasks}, sidetask ${snapshot.tasks.sidetask ? "on" : "off"}, background ${snapshot.tasks.backgroundExecution ? "on" : "off"}${snapshot.tasks.contextForking ? ", context forking on" : ""})`;
 		const reload =
 			describe(effective) === describe(saved) ? "No /reload required." : "Run /reload or restart to apply.";
 		const collision = this._extensionRunner.getCommand("subagents")
@@ -3586,6 +3659,7 @@ export class AgentSession {
 			mode: saved.mode,
 			sidetask: effective.mode === "managed" ? saved.tasks.sidetask : undefined,
 			backgroundExecution: effective.mode === "managed" ? saved.tasks.backgroundExecution : undefined,
+			contextForking: effective.mode === "managed" ? saved.tasks.contextForking : undefined,
 			maxConcurrentTasks: effective.mode === "managed" ? saved.tasks.maxConcurrentTasks : undefined,
 			message: `Subagent execution: effective ${describe(effective)}, saved ${describe(saved)}. ${reload}${collision}`,
 		};
@@ -5311,6 +5385,7 @@ export class AgentSession {
 				}),
 			) ?? [];
 		if (!candidate.tasks.sidetask || !this._foreground) return controls;
+		if (candidate.tasks.contextForking) this._forkScripts = new WeakMap();
 		const registration = this._baseToolDefinitions;
 		return [
 			...controls,
@@ -5333,7 +5408,13 @@ export class AgentSession {
 						parentThinking: route?.thinkingLevel ?? this.thinkingLevel,
 					};
 				},
-				(assistant) => this.getIssuedContext(assistant),
+				(assistant) =>
+					this._manualFork && assistant === this._manualFork.assistant
+						? this._manualFork.issued
+						: assistant
+							? this.getIssuedContext(assistant)
+							: undefined,
+				candidate.tasks.contextForking,
 				() => ({ manager: this._taskManager, leafId: this.sessionManager.getLeafId() }),
 			),
 		];
@@ -5352,6 +5433,7 @@ export class AgentSession {
 		if (this._taskTools) this.agent.onInvalidToolCall = undefined;
 		this._taskTools = undefined;
 		this._taskBatches = undefined;
+		this._forkScripts = undefined;
 		const autoResizeImages = this.settingsManager.getImageAutoResize();
 		const shellCommandPrefix = this.settingsManager.getShellCommandPrefix();
 		const shellPath = this.settingsManager.getShellPath();

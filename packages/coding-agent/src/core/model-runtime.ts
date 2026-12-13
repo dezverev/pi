@@ -181,6 +181,8 @@ const destinations = new WeakMap<
 	RequestSnapshot,
 	{
 		owner: ModelRuntime;
+		provider: string;
+		id: string;
 		digest: string;
 		tenant: string;
 		transport: NonNullable<ReturnType<typeof verifiedHttpTransport>>;
@@ -792,6 +794,11 @@ export class ModelRuntime implements Models {
 	}
 
 	/** Check issuance before preparing evidence. The stream rechecks after auth and at fetch. */
+	inheritedPhysicalModel(snapshot: RequestSnapshot) {
+		const bound = destinations.get(snapshot);
+		return bound?.owner === this ? this.getPhysicalModel(bound.provider, bound.id) : undefined;
+	}
+
 	issuedForInheritance(snapshot: RequestSnapshot): boolean {
 		return destinations.get(snapshot)?.owner === this;
 	}
@@ -925,7 +932,7 @@ export class ModelRuntime implements Models {
 				(inherited && !bound)
 			)
 				refuseInheritance();
-			if (!bound) destinations.set(snapshot, { owner: this, dispatch, digest, tenant, transport });
+			if (!bound) destinations.set(snapshot, { owner: this, provider, id, dispatch, digest, tenant, transport });
 			return transport.fetch(endpoint.href, {
 				method: "POST",
 				body: init.body,

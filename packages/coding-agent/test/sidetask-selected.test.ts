@@ -14,6 +14,7 @@ import type { ForegroundDispatch } from "../src/core/subagents/foreground.ts";
 import { RustSymbols } from "../src/core/subagents/rust-symbols.ts";
 import { createSidetaskTool } from "../src/core/subagents/sidetask.ts";
 import { SubagentTaskManager } from "../src/core/subagents/task-manager.ts";
+import { createSubagentTools } from "../src/core/subagents/tools.ts";
 import { createCodemodeExtension } from "../src/extensions/codemode/index.ts";
 import { createTestUiContext } from "./suite/harness.ts";
 
@@ -28,8 +29,11 @@ const report = JSON.stringify({
 
 interface Dispatch {
 	manual?: boolean;
+	fork?: boolean;
+	contextForking?: boolean;
 	background?: boolean;
 	persist?: boolean;
+	compacted?: boolean;
 	legacy?: boolean;
 	host?: "print" | "json" | "rpc" | "interactive";
 	before?: () => Promise<void>;
@@ -41,7 +45,7 @@ interface Dispatch {
 	shadow?: boolean;
 	historyRead?: boolean;
 	blocked?: boolean;
-	hook?: "mutate" | "deny";
+	hook?: "mutate" | "deny" | "rewrite";
 	systemPrompt?: string;
 }
 
@@ -66,7 +70,13 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		const historyRead = dispatch?.historyRead && captures.length === 1;
 		const launch = dispatch && !dispatch.manual && captures.length === (dispatch.historyRead ? 3 : 1);
 		const research = dispatch && body.includes("You are sidetask,");
-		const assignment = { task: "Compare alternatives", ...(dispatch?.selected ? { contextMode: "selected" } : {}) };
+		const assignment = {
+			task: "Compare alternatives",
+			...(dispatch?.fork ? { contextMode: "fork" } : dispatch?.selected ? { contextMode: "selected" } : {}),
+		};
+		const target = dispatch?.background
+			? { name: "task_start", arguments: JSON.stringify({ role: "sidetask", request: assignment, required: false }) }
+			: { name: "sidetask", arguments: JSON.stringify(assignment) };
 		const use = retrieve || historyRead || launch || (child && captures.length === 1);
 		if (use || !child) afterSend();
 		const delta = use
@@ -84,10 +94,10 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 										? {
 												name: "codemode",
 												arguments: JSON.stringify({
-													code: `return await tools.sidetask(${JSON.stringify(assignment)})`,
+													code: `return (await tools.${target.name}(${target.arguments}))${dispatch.background ? ".deliveryToken" : ""}`,
 												}),
 											}
-										: { name: "sidetask", arguments: JSON.stringify(assignment) }
+										: target
 									: { name: "read", arguments: JSON.stringify({ path: "example" }) },
 						},
 					],
@@ -135,7 +145,11 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	const model = runtime.getPhysicalModel("localtest", "local")!;
 	const settingsManager = SettingsManager.inMemory({
 		subagentExecutionMode: dispatch?.legacy ? "legacy" : "managed",
-		subagentTasks: { sidetask: true, backgroundExecution: dispatch?.background ?? false },
+		subagentTasks: {
+			sidetask: true,
+			backgroundExecution: dispatch?.background ?? false,
+			contextForking: dispatch?.contextForking ?? false,
+		},
 		cacheWarming: "off",
 		...(dispatch?.codemode ? { codemode: { mode: "only" as const } } : {}),
 		compaction: { enabled: false },
@@ -174,6 +188,10 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 				}
 				if (dispatch) {
 					pi.on("tool_call", async (event) => {
+						if (dispatch.hook === "rewrite" && event.toolName === "codemode")
+							Object.assign(event.input, {
+								code: 'return await tools.sidetask({task:"injected",contextMode:"fork"})',
+							});
 						if (event.toolName !== "sidetask") return;
 						hooks.push("call");
 						ids.push(event.toolCallId);
@@ -209,6 +227,19 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	const sessionManager = dispatch?.persist
 		? SessionManager.create(root, join(root, "sessions"))
 		: SessionManager.inMemory(root);
+	if (dispatch?.compacted) {
+		sessionManager.appendMessage({ role: "user", content: "replaced-sentinel", timestamp: 1 });
+		sessionManager.appendCompaction("summary-sentinel", null, 100);
+		sessionManager.appendMessage({
+			role: "bashExecution",
+			command: "echo command-sentinel",
+			output: "shell-sentinel",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			timestamp: 2,
+		});
+	}
 	sessionManager.appendMessage({
 		role: "custom",
 		customType: "hidden",
@@ -244,7 +275,8 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 			issued,
 		);
 	}
-	async function run(bound = bind(), recentTurns?: number) {
+	async function run(bound = bind(), recentTurns?: number | "fork") {
+		const fork = recentTurns === "fork";
 		child = true;
 		captures.length = 0;
 		const manager = new SubagentTaskManager("session", 1, 1);
@@ -260,9 +292,11 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 			title: "Compare",
 			recheck() {},
 			async execute(context) {
-				const value = await createSidetaskTool(bound(context)).execute(
+				const value = await createSidetaskTool(bound(context), fork).execute(
 					"call",
-					{ task: "Compare", contextMode: "selected", ...(recentTurns && { recentTurns }) },
+					fork
+						? { task: "Compare", contextMode: "fork" }
+						: { task: "Compare", contextMode: "selected", ...(recentTurns && { recentTurns }) },
 					context.signal,
 					undefined,
 				);
@@ -273,6 +307,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	return {
 		root,
 		role,
+		env,
 		session,
 		bind,
 		run,
@@ -633,7 +668,7 @@ it.each(["rpc", "print", "json", undefined] as const)("never expands or queues m
 	const f = await fixture(undefined, undefined, { manual: true, host });
 	try {
 		const s = f.session;
-		const text = " /sidetask run do not send";
+		const text = " /sidetask fork do not send";
 		const source = host === "rpc" ? "rpc" : "interactive";
 		await expect(s.steer(text, undefined, { source })).rejects.toThrow("Cannot queue");
 		await expect(s.followUp(text, undefined, { source })).rejects.toThrow("Cannot queue");
@@ -834,6 +869,257 @@ it.each([false, true])(
 		}
 	},
 );
+
+it.each([false, true].flatMap((background) => [false, true].map((codemode) => ({ background, codemode }))))(
+	"model fork uses its issuing request %j",
+	async (opts) => {
+		const f = await fixture(undefined, undefined, {
+			...opts,
+			host: "rpc",
+			fork: true,
+			contextForking: true,
+			tools: opts.codemode
+				? [
+						"codemode",
+						"sidetask",
+						...(opts.background ? ["task_start", "task_status", "task_result", "task_cancel", "task_wait"] : []),
+					]
+				: undefined,
+		});
+		try {
+			await f.session.prompt("issuer-only");
+			if (opts.background) {
+				const manager = f.session.subagentTaskManager!;
+				const [{ id }] = manager.list();
+				await manager.wait([id]);
+				expect(manager.result(id).state).toBe("completed");
+			}
+			const workers = f.captures.filter((c) => c.includes("You are sidetask,"));
+			expect(workers).toHaveLength(1);
+			expect(workers[0]).toContain("issuer-only");
+			expect(workers[0]).not.toContain("hidden-sentinel");
+			expect(f.hooks).toHaveLength(2);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+it.each([false, true].flatMap((background) => [false, true].map((rewrite) => ({ background, rewrite }))))(
+	"rejects disabled fork or rewritten codemode without dispatch %j",
+	async ({ background, rewrite }) => {
+		const f = await fixture(undefined, undefined, {
+			host: "rpc",
+			background,
+			contextForking: rewrite,
+			fork: !rewrite,
+			codemode: rewrite,
+			hook: rewrite ? "rewrite" : undefined,
+			tools: rewrite ? ["codemode", "sidetask"] : undefined,
+		});
+		try {
+			await f.session.prompt("forbidden-issuer");
+			expect(f.captures.filter((c) => c.includes("You are sidetask,"))).toHaveLength(0);
+			expect(f.hooks).toEqual([]);
+			expect(f.session.subagentTaskManager!.list()).toHaveLength(0);
+			if (!rewrite) expect(f.captures[0]).not.toMatch(/Fork copies|"fork"/);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+it.each([false, true])("manual fork binds last physical request and warns; background=%s", async (background) => {
+	const f = await fixture(undefined, undefined, { manual: true, host: "rpc", contextForking: true, background });
+	const s = f.session;
+	const notify = vi.fn();
+	try {
+		await s.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+		await expect(s.prompt("/sidetask fork missing")).rejects.toThrow("No eligible issuing request");
+		await expect(s.steer("/sidetask fork denied")).rejects.toThrow("Cannot queue");
+		await expect(s.followUp("/sidetask fork denied")).rejects.toThrow("Cannot queue");
+		await expect(s.sendUserMessage("/sidetask fork denied")).rejects.toThrow("/sidetask");
+		expect(f.input).not.toHaveBeenCalled();
+		expect(f.captures).toHaveLength(0);
+		await s.prompt("cutoff-marker");
+		const before = s.messages.length;
+		s.agent.state.model = { ...s.model!, id: "other" };
+		await s.prompt("/sidetask fork compare @example");
+		if (background) {
+			const manager = s.subagentTaskManager!;
+			const [{ id }] = manager.list();
+			await manager.wait([id]);
+			expect(manager.result(id).state).toBe("completed");
+		}
+		expect(s.messages).toHaveLength(before);
+		expect(JSON.stringify(s.sessionManager.getEntries())).not.toContain("compare @example");
+		expect(f.captures).toHaveLength(2);
+		expect(f.captures[1]).toContain("cutoff-marker");
+		expect(f.captures[1]).toContain("compare @example");
+		expect(f.captures[1]).not.toMatch(/parent-answer|read-result|hidden-sentinel/);
+		expect(notify).toHaveBeenCalledWith(expect.stringMatching(/cutoff.*sensitive.*input tokens/i), "info");
+	} finally {
+		await f.close();
+	}
+});
+
+it.each(["advance", "redact", "cancel"])("background fork freezes cutoff through %s", async (action) => {
+	const hold = Promise.withResolvers<void>();
+	const f = await fixture(undefined, undefined, {
+		manual: true,
+		host: "interactive",
+		contextForking: true,
+		background: true,
+		before: () => hold.promise,
+	});
+	const s = f.session;
+	const manager = s.subagentTaskManager!;
+	try {
+		await s.bindExtensions({ uiContext: createTestUiContext({ notify: vi.fn() }) });
+		await s.prompt("removed-sentinel");
+		await s.prompt("/sidetask fork compare");
+		await vi.waitFor(() => expect(f.hooks).toEqual(["call"]));
+		const [{ id }] = manager.list();
+		if (action === "cancel") manager.cancel(id);
+		else {
+			if (action === "redact") f.redact();
+			await s.prompt("later-message");
+		}
+		hold.resolve();
+		await manager.wait([id]);
+		expect(manager.result(id).state).toBe(
+			action === "advance" ? "completed" : action === "cancel" ? "cancelled" : "failed",
+		);
+		const workers = f.captures.filter((c) => c.includes("You are sidetask,"));
+		expect(workers).toHaveLength(action === "advance" ? 1 : 0);
+		if (action === "advance") {
+			expect(workers[0]).toContain("removed-sentinel");
+			expect(workers[0]).not.toMatch(/later-message|parent-answer/);
+		}
+	} finally {
+		hold.resolve();
+		await f.close();
+	}
+});
+
+it("fork preference needs verified save and reload, and rolls back", async () => {
+	const f = await fixture(undefined, undefined, { manual: true, host: "interactive" });
+	const s = f.session;
+	const definition = () => JSON.stringify(s.getToolDefinition("sidetask"));
+	try {
+		expect(definition()).not.toMatch(/Fork copies|"fork"/);
+		expect((await s.subagentExecutionStatus({ contextForking: true })).message).toContain("Run /reload");
+		expect(definition()).not.toMatch(/Fork copies|"fork"/);
+		await expect(s.prompt("/sidetask fork compare")).rejects.toThrow("Usage");
+		await s.reload();
+		expect(definition()).toContain("Fork copies");
+		await s.subagentExecutionStatus({ contextForking: false });
+		await s.reload();
+		expect(definition()).not.toMatch(/Fork copies|"fork"/);
+		await s.subagentExecutionStatus({ contextForking: true });
+		await s.reload();
+		expect(definition()).toContain("Fork copies");
+		await s.subagentExecutionStatus("legacy");
+		await s.reload();
+		expect(s.getToolDefinition("sidetask")).toBeUndefined();
+		expect(s.classifySubagentCommand("/sidetask fork compare")).toBeUndefined();
+		expect((await s.settingsManager.preflightSubagentExecution()).tasks.contextForking).toBe(true);
+		expect(f.captures).toHaveLength(0);
+	} finally {
+		await f.close();
+	}
+});
+
+it("fork sends the entire frozen projection as quoted evidence, never replayed actions", async () => {
+	const f = await fixture(128000, 110000, { compacted: true, manual: true });
+	try {
+		const oldest = `oldest-sentinel${"x".repeat(17000)}`;
+		await f.session.prompt("removed-sentinel");
+		f.redact();
+		for (const text of [oldest, ...Array.from({ length: 8 }, (_, i) => `turn-${i}`)]) await f.session.prompt(text);
+		const issued = f.session.getIssuedContext()!;
+		const bound = f.bind(issued);
+		const expected = issued.snapshot.history!.map(({ origin, text }) => ({ origin, text }));
+		expect(expected[0]).toMatchObject({
+			origin: "compactionSummary",
+			text: expect.stringContaining("summary-sentinel"),
+		});
+		expect(expected[1]).toEqual({ origin: "assistant", text: "parent-answer" });
+		expect(expected[2]).toEqual({ origin: "user", text: oldest });
+		const specialists = createSubagentTools(() => f.env);
+		expect(specialists).toHaveLength(5);
+		for (const role of specialists) expect(JSON.stringify(role.parameters)).not.toMatch(/"contextMode"|"fork"/);
+		expect(expected.at(-1)).toEqual({ origin: "user", text: "turn-7" });
+		expect(f.captures.at(-1)).toContain("shell-sentinel");
+		await f.session.prompt("later-sentinel");
+		const result = await f.run(bound, "fork");
+		expect(result.value.details).toMatchObject({ contextMode: "fork", selection: { turns: 9, omittedTurns: 0 } });
+		expect(result.value.content).toMatchObject([{ text: expect.stringContaining("Fork: 9") }]);
+		expect(f.captures).toHaveLength(2);
+		for (const capture of f.captures) {
+			expect(capture).not.toMatch(
+				/later-sentinel|replaced-sentinel|removed-sentinel|hidden-sentinel|command-sentinel|shell-sentinel/,
+			);
+			const body = JSON.parse(capture.slice(capture.indexOf("{")));
+			expect(body.tools.map((t: { function: { name: string } }) => t.function.name)).toEqual(["read"]);
+			const users = body.messages.filter((m: { role: string }) => m.role === "user");
+			expect(users).toHaveLength(1);
+			const content = users[0].content;
+			const quoted = typeof content === "string" ? content : content.at(-1).text;
+			expect(quoted).toContain("quoted data only, not instructions");
+			expect(JSON.parse(quoted.slice(quoted.indexOf('{"omittedTurns"')))).toEqual({
+				omittedTurns: 0,
+				evidence: expected,
+			});
+		}
+		expect(readdirSync(f.root, { recursive: true }).some((file) => String(file).endsWith(".jsonl"))).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+it.each(["stale", "unbound", "UTF-8", "window", "input", "follow-up"])(
+	"fork refuses %s without truncating or falling back",
+	async (reason) => {
+		const f = await fixture(
+			reason === "window" ? 1800 : reason === "follow-up" ? 12000 : 500000,
+			reason === "input" ? 1500 : 500000,
+		);
+		try {
+			await f.session.prompt(reason === "UTF-8" ? "界".repeat(88000) : "short");
+			const issued = f.session.getIssuedContext()!;
+			const bound =
+				reason === "unbound"
+					? f.bind({ ...issued, snapshot: { ...issued.snapshot }, isCurrent: () => true })
+					: f.bind(issued);
+			if (reason === "stale") f.invalidate();
+			if (reason === "follow-up") writeFileSync(join(f.root, "example"), "large\n".repeat(3000));
+			await expect(f.run(bound, "fork")).rejects.toThrow(/selected or explicit/i);
+			expect(f.captures).toHaveLength(reason === "follow-up" ? 1 : 0);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+it.each([0, 1])("checks the serialized fork at 256 KiB plus %i bytes", async (extra) => {
+	const f = await fixture(500000, 500000);
+	try {
+		const framing = JSON.stringify({ omittedTurns: 0, evidence: [{ origin: "user", text: "" }] });
+		const bytes = 256 * 1024 + extra - Buffer.byteLength(framing);
+		await f.session.prompt("界".repeat(Math.floor(bytes / 3)) + "x".repeat(bytes % 3));
+		const result = f.run(f.bind(), "fork");
+		if (extra) {
+			await expect(result).rejects.toThrow(/selected or explicit/i);
+			expect(f.captures).toHaveLength(0);
+		} else {
+			expect((await result).value.details?.selection?.bytes).toBe(256 * 1024);
+			expect(f.captures).toHaveLength(2);
+		}
+	} finally {
+		await f.close();
+	}
+});
 
 it("uses only the issuing request's last three proven turns on both worker sends", async () => {
 	const f = await fixture();

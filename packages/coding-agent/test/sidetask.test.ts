@@ -21,6 +21,21 @@ function execute(raw: string) {
 	return createSidetaskTool(async () => child(raw)).execute("id", { task: "Compare" }, undefined, undefined);
 }
 
+it("keeps fork opt-in per sidetask factory", async () => {
+	const runner = vi.fn(async () => child(JSON.stringify(report)));
+	const enabled = createSidetaskTool(runner, true);
+	const disabled = createSidetaskTool(runner);
+	expect(JSON.stringify(enabled.parameters)).toContain('"fork"');
+	expect(JSON.stringify(disabled.parameters)).not.toContain('"fork"');
+	const input = { task: "compare", contextMode: "fork" as const };
+	await expect(disabled.execute("id", input, undefined, undefined)).rejects.toThrow(/assignment/);
+	await expect(enabled.execute("id", { ...input, recentTurns: 1 }, undefined, undefined)).rejects.toThrow(
+		/assignment/,
+	);
+	expect(runner).not.toHaveBeenCalled();
+	await expect(enabled.execute("id", input, undefined, undefined)).rejects.toThrow(/receipt/);
+});
+
 describe("explicit sidetask", () => {
 	it("passes only literal assignment fields, fixed instructions and signal; forwards activity", async () => {
 		const input = {

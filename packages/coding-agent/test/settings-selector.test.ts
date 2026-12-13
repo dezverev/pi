@@ -97,6 +97,7 @@ describe("SettingsSelectorComponent", () => {
 				maxConcurrentTasks: mode === "managed" ? 16 : undefined,
 				sidetask: mode === "managed" ? false : undefined,
 				backgroundExecution: mode === "managed" ? false : undefined,
+				contextForking: mode === "managed" ? false : undefined,
 				message: "Saved; run /reload",
 			};
 			const config = {
@@ -112,7 +113,8 @@ describe("SettingsSelectorComponent", () => {
 				.mockResolvedValueOnce(undefined)
 				.mockResolvedValueOnce({ ...execution, maxConcurrentTasks: 1, message: "Saved limit 1" })
 				.mockResolvedValueOnce({ ...execution, sidetask: true, message: "Saved sidetask" })
-				.mockResolvedValueOnce({ ...execution, backgroundExecution: true, message: "Saved background" });
+				.mockResolvedValueOnce({ ...execution, backgroundExecution: true, message: "Saved background" })
+				.mockResolvedValueOnce({ ...execution, contextForking: true, message: "Saved fork" });
 			const list = new SettingsSelectorComponent(config, {
 				onSubagentExecutionChange,
 			} as unknown as SettingsCallbacks).getSettingsList();
@@ -122,6 +124,7 @@ describe("SettingsSelectorComponent", () => {
 			expect(render()).toContain("Saved; run /reload");
 			expect(render().includes("Background subagent tasks")).toBe(mode === "managed");
 			expect(render().includes("Use sidetask")).toBe(mode === "managed");
+			expect(render().includes("Sidetask context forking")).toBe(mode === "managed");
 			expect(render().includes("Max concurrent subagent tasks")).toBe(mode === "managed");
 			list.handleInput("\r");
 			await Promise.resolve();
@@ -143,6 +146,11 @@ describe("SettingsSelectorComponent", () => {
 				await Promise.resolve();
 				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith({ backgroundExecution: true });
 				expect(render()).toContain("Saved background");
+				list.selectItem("context-forking");
+				list.handleInput("\r");
+				await Promise.resolve();
+				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith({ contextForking: true });
+				expect(render()).toContain("Saved fork");
 			}
 		},
 	);

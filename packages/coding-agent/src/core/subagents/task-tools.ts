@@ -581,10 +581,10 @@ export class TaskTools {
 		);
 	}
 
-	reserveManualSidetask(task: string, id: string, signal: AbortSignal) {
+	reserveManualSidetask(task: string, id: string, signal: AbortSignal, contextMode: "explicit" | "fork") {
 		const { dispatch, hooks } = this.host;
 		if (!dispatch.reserveManualSidetask || !this.canLaunch("sidetask")) throw new Error("Task permission denied");
-		return dispatch.reserveManualSidetask(task, id, hooks, signal);
+		return dispatch.reserveManualSidetask(task, id, hooks, signal, contextMode);
 	}
 
 	private requireDelivery(outer: BatchCall) {

@@ -10,6 +10,7 @@ type Execution = Parameters<ToolDef["execute"]>;
 type Result = Awaited<ReturnType<ToolDef["execute"]>>;
 export type NativeTarget = {
 	tool: ToolDef;
+	contextForking?: boolean;
 	prepare(
 		callId: string,
 		input: object,
@@ -70,7 +71,7 @@ function canonicalResult(native: TaskResult<Result>, filtered: Result): TaskResu
 }
 
 export function reserveTarget(
-	{ tool, prepare }: NativeTarget,
+	{ tool, prepare, contextForking }: NativeTarget,
 	args: unknown,
 	assistant: Assistant | undefined,
 	turnId: string,
@@ -89,7 +90,7 @@ export function reserveTarget(
 			Object.keys(value).some((key) => !Object.hasOwn(tool.parameters.properties, key))
 		)
 			throw new Error(`Invalid ${role} input`);
-		if (role === "sidetask") validateSidetask(value);
+		if (role === "sidetask") validateSidetask(value, contextForking);
 	}
 	validate(input);
 	freezeInput(input);

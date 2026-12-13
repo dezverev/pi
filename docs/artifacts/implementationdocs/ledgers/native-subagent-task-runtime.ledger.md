@@ -1329,3 +1329,40 @@ Complementary existing tests in the changed suite: live scout model/progress and
 2026-12-13 11:24 UTC — Corrected both fixture issues. Root npm run check passed without fixes and isolated RPC suite 39/39, including same-run denial with distinct calls and fresh recovery reservation.
 <!-- implementationsubagent-confidence:763521c0-aa6f-4d48-9c1c-da8a01fd279b:final:94% -->
 2026-12-13 11:24 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/rpc-prompt-response-semantics.test.ts` passed 39/39. In-process RPC verifies terminal inspection, explicit flags, ordinary cancellation denial and sticky failure. Model delivery simulated at manager acknowledgment seam, not live provider. Three files above and ledger only; no deviations, blockers or remaining work for this piece.
+
+### Stage 3 parent verification — bd4a67031
+
+- Three-lens blockers and majors addressed in d555be48c, 3746a6db3 and bd4a67031: lost handoff recovery, mode and codemode authority, overlapping preflight, any-termination precedence, malformed control attempts, bounded exports, delivery capability across repeated preparation, exception privacy and RPC UI shutdown. Parent ran all 37 MCP tests with TMPDIR=/tmp.
+- Rebuilt offline and compiled standalone as in Stage 1. Ran real isolated tmux and JSONL RPC processes for both ./pi-test.sh and packages/coding-agent/dist/zzpi 1.9.1 (Darwin arm64). All four loopback SSE runs: 15 parent tools with guidance, two concurrent sidetask workers each with read only, parent read sample.txt before completion, no extra model calls while parked, list/detail and independent optional cancellation, required report retrieved twice, same evidence in both, final answer. Exactly 9 provider requests per run. Tmux showed 2 active / 0 ready, expanded read history, cancellation and completion, then 0 active / 1 ready (uncollected cancellation). RPC verified task outcome, one settlement, EOF exit 0. Scripted calls only; no live model choice or forced kill guarantees.
+
+## 4a — Fork worker policy
+<!-- implementationsubagent-confidence:df23cc67-bec2-4948-90b1-db53f6f54f37:initial:90% -->
+2026-12-13 11:28 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Shared worker stream, schema factory and isolated loopback fixture support bounded opt-in and focused checks. No host activation.
+<!-- implementationsubagent-confidence:df23cc67-bec2-4948-90b1-db53f6f54f37:milestone-1:89% -->
+2026-12-13 11:29 UTC — `packages/coding-agent/src/core/subagents/{sidetask,child,selected-context}.ts` now support opt-in indivisible evidence via inherited guards. Next verify schema, worker captures and refusals.
+<!-- implementationsubagent-confidence:df23cc67-bec2-4948-90b1-db53f6f54f37:milestone-2:88% -->
+2026-12-13 11:30 UTC — Added `packages/coding-agent/test/{sidetask,sidetask-selected}.test.ts` cases. Isolated four suites 76 passed, two fixture failures: redacted user leaves eligible assistant fragment; specialist factory reads environment at construction. Assert fragment and supply real fixture env.
+<!-- implementationsubagent-confidence:df23cc67-bec2-4948-90b1-db53f6f54f37:milestone-3:93% -->
+2026-12-13 11:31 UTC — Corrected fixtures. Isolated four suites 78/78; root npm run check passed (formatted four, template suggestion). Add exact inclusive byte boundary, address template and recheck.
+<!-- implementationsubagent-confidence:df23cc67-bec2-4948-90b1-db53f6f54f37:final:94% -->
+2026-12-13 11:31 UTC — Completed worker policy. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two); packages/coding-agent Vitest sidetask-selected, sidetask, sidetask-worker, inherited-destination passed 80/80. Loopback verified immutable quoted summary and full history, exclusions, stale/unbound refusal, 256 KiB vs +1, follow-up limits, tools and no transcript. Default and specialist schemas checked. Three sources, two tests above and ledger only. No deviations/blockers; host activation separate.
+
+## 4a — Fork dispatch activation
+<!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:initial:89% -->
+2026-12-13 11:33 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing worker flag, generation factory and loopback harness support a single opt-in activation and focused checks. No blockers.
+<!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:milestone-1:87% -->
+2026-12-13 11:36 UTC — `packages/coding-agent/src/{core/{agent-session,model-runtime,subagents/{foreground,detached,task-tools}},modes/interactive/{interactive-mode,components/settings-selector}}.ts` wired candidate, issuer physical binding, warning and toggle. Next exercise actual loopback calls and rollback.
+<!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:milestone-2:87% -->
+2026-12-13 11:36 UTC — `packages/coding-agent/test/{settings-selector,sidetask-selected}.test.ts` now cover live opt-in, rollback, manual and model dispatch including nested/held tasks. Ready for focused checks.
+<!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:milestone-3:86% -->
+2026-12-13 11:36 UTC — Isolated pair 81 passed, two codemode fixtures failed with no worker. Existing selected fixture explicitly activates codemode. Include callable set and recheck.
+<!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:milestone-4:91% -->
+2026-12-13 11:36 UTC — Explicit activation corrected both cases: isolated pair passed 83/83, root npm run check passed (formatted five). Review disabled and hook gates then full focused checks.
+<!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:milestone-5:89% -->
+2026-12-13 11:38 UTC — Guarded foreground nested forks against rewritten outer source via `src/extensions/codemode/{identity,execute}.ts` and session, including foreground-only hosts. Added rewrite and disabled probes. Ready for root and full focused validation.
+<!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:milestone-6:92% -->
+2026-12-13 11:38 UTC — Root check passed (formatted two), isolated four supplied suites 430 passed, one optional skip. Final review: verify explicit rejection messages, active queue guard and persistence.
+<!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:milestone-7:92% -->
+2026-12-13 11:39 UTC — Unified manual precheck before reserve, no issuer fallback; added enabled queue, no command history and direct legacy rollback with dormant preference assertions. Final checks next.
+<!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:final:93% -->
+2026-12-13 11:39 UTC — Completed 4a dispatch. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two); packages/coding-agent Vitest sidetask-selected, settings-selector, suite/agent-session-subagents and rpc-prompt-response-semantics passed 430, one optional skip. Loopback, real codemode and session tests verified foreground/background, issuer and manual cutoff, denial, cancellation, redaction, rollback and legacy baseline; no standalone hosts or paid calls. Nine sources, two tests above and ledger only. No deviations or blockers. Docs and release checks separate.

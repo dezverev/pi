@@ -126,14 +126,20 @@ export class ForegroundDispatch {
 		return reserveTarget(target, args, assistant, this.turn(assistant), callId, hooks, required, signal);
 	}
 
-	reserveManualSidetask(task: string, id: string, hooks: DetachedHooks, signal: AbortSignal) {
+	reserveManualSidetask(
+		task: string,
+		id: string,
+		hooks: DetachedHooks,
+		signal: AbortSignal,
+		contextMode: "explicit" | "fork",
+	) {
 		const target = this.targets.get("sidetask");
 		if (!target) throw new Error("Missing native sidetask");
-		return reserveTarget(target, { task, contextMode: "explicit" }, undefined, id, id, hooks, false, signal);
+		return reserveTarget(target, { task, contextMode }, undefined, id, id, hooks, false, signal);
 	}
 
-	private register(tool: ToolDef, prepare: NativeTarget["prepare"]): ToolDef {
-		this.targets.set(tool.name, { tool, prepare });
+	private register(tool: ToolDef, prepare: NativeTarget["prepare"], contextForking = false): ToolDef {
+		this.targets.set(tool.name, { tool, prepare, contextForking });
 		return {
 			...tool,
 			execute: async (callId, args, signal, onUpdate, ctx) => {
@@ -162,66 +168,75 @@ export class ForegroundDispatch {
 	sidetask(
 		environment: () => ChildEnvironment,
 		getAuthority: (manual: boolean) => ReturnType<Parameters<ForegroundServices["admitSidetask"]>[1]>,
-		issuer: (assistant: BeforeToolCallContext["assistantMessage"]) => IssuedContext | undefined,
+		issuer: (assistant?: Assistant) => IssuedContext | undefined,
+		contextForking: boolean,
 		current: () => { manager?: SubagentTaskManager; leafId: string | null },
 	): ToolDef {
 		const definition = createSidetaskTool(async () => {
 			throw new Error("Sidetask requires admission");
-		});
-		return this.register(defineTool(definition), (callId, input, turnId, assistant, detached) => {
-			validateSidetask(input);
-			const manual = !assistant && detached === true && input.contextMode === "explicit";
-			if (!assistant && !manual) throw new Error("Missing sidetask call authorization");
-			const authority = () => getAuthority(manual);
-			const { manager, leafId } = current();
-			if (!manager) throw new Error("Sidetask requires managed execution");
-			const env = environment();
-			const bind = this.services.admitSidetask(
-				env,
-				authority,
-				assistant && input.contextMode === "selected" ? issuer(assistant) : undefined,
-			);
-			const check = () => {
-				if (current().manager !== manager || !authority().enabled || environment().cwd !== env.cwd)
-					throw new Error("Sidetask no longer callable");
-				if (detached) bind.recheck(input.contextMode === "selected" ? (input.recentTurns ?? 3) : undefined);
-			};
-			if (detached) check();
-			return {
-				manager,
-				request: {
-					owner: manager.owner,
-					runId: manual ? callId : this.runId,
-					goalId: manual ? undefined : this.goalId,
-					leafId: leafId ?? undefined,
-					turnId,
-					callId,
-					role: "sidetask",
-					title: input.title ?? definition.label,
-					model: bind.model,
-					thinking: bind.thinking,
-					cwd: env.cwd,
-					recheck: check,
-				},
-				execute: async (context, _token, _ctx, onUpdate) => {
-					const value = await createSidetaskTool(bind(context)).execute(
+		}, contextForking);
+		return this.register(
+			defineTool(definition),
+			(callId, input, turnId, assistant, detached) => {
+				validateSidetask(input, contextForking);
+				const fork = input.contextMode === "fork";
+				const manual = !assistant && detached === true && (fork || input.contextMode === "explicit");
+				if (!assistant && !manual) throw new Error("Missing sidetask call authorization");
+				const issued = fork || input.contextMode === "selected" ? issuer(assistant) : undefined;
+				const physical = fork && issued?.runtime.inheritedPhysicalModel(issued.snapshot);
+				if (fork && !physical) throw new Error("No eligible issuing request for fork. Use explicit context.");
+				const authority = () => {
+					const current = getAuthority(manual);
+					return physical ? { ...current, parentModel: physical } : current;
+				};
+				const { manager, leafId } = current();
+				if (!manager) throw new Error("Sidetask requires managed execution");
+				const env = environment();
+				const bind = this.services.admitSidetask(env, authority, issued);
+				const check = () => {
+					if (current().manager !== manager || !authority().enabled || environment().cwd !== env.cwd)
+						throw new Error("Sidetask no longer callable");
+					if (detached || fork)
+						bind.recheck(fork ? "fork" : input.contextMode === "selected" ? (input.recentTurns ?? 3) : undefined);
+				};
+				if (detached || fork) check();
+				return {
+					manager,
+					request: {
+						owner: manager.owner,
+						runId: manual ? callId : this.runId,
+						goalId: manual ? undefined : this.goalId,
+						leafId: leafId ?? undefined,
+						turnId,
 						callId,
-						input,
-						context.signal,
-						(update) => {
-							try {
-								onUpdate?.(update);
-							} catch {
-								/* Observers cannot interrupt research. */
-							}
-						},
-					);
-					return value.details.status === "blocked"
-						? { state: "blocked", reason: "sidetask_blocked", value }
-						: { state: "completed", value };
-				},
-			};
-		});
+						role: "sidetask",
+						title: input.title ?? definition.label,
+						model: bind.model,
+						thinking: bind.thinking,
+						cwd: env.cwd,
+						recheck: check,
+					},
+					execute: async (context, _token, _ctx, onUpdate) => {
+						const value = await createSidetaskTool(bind(context), contextForking).execute(
+							callId,
+							input,
+							context.signal,
+							(update) => {
+								try {
+									onUpdate?.(update);
+								} catch {
+									/* Observers cannot interrupt research. */
+								}
+							},
+						);
+						return value.details.status === "blocked"
+							? { state: "blocked", reason: "sidetask_blocked", value }
+							: { state: "completed", value };
+					},
+				};
+			},
+			contextForking,
+		);
 	}
 
 	wrap(

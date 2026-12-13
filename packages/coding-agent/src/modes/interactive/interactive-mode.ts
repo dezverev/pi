@@ -838,7 +838,9 @@ export class InteractiveMode {
 			slashCommands.push({
 				name: "sidetask",
 				description: "Read-only independent assignment",
-				argumentHint: "[on|off|toggle|status|model|globalmodel|thinking|config|run <task>]",
+				argumentHint: this.session.effectiveSubagentExecution?.tasks.contextForking
+					? "[on|off|toggle|status|model|globalmodel|thinking|config|run <task>|fork <task>]"
+					: "[on|off|toggle|status|model|globalmodel|thinking|config|run <task>]",
 			});
 		}
 		if (!this.session.extensionRunner.getCommand("subagents")) {

@@ -147,7 +147,7 @@ export function admitSidetask(
 		async ({ instructions, prompt, selectedTurns }, signal, onProgress) => {
 			if (selectedTurns !== undefined && (!issued || source !== "parent"))
 				throw new Error(
-					"Selected context requires the issuing parent without role or project overrides. Use explicit context.",
+					"Inherited context requires the issuing parent without role or project overrides. Use explicit context.",
 				);
 			const selected = selectedTurns !== undefined && issued ? selectedContext(issued, selectedTurns) : undefined;
 			const task: ResearchTask = {
@@ -197,7 +197,7 @@ export function admitSidetask(
 	return Object.assign(bind, {
 		model: `${reference.provider}/${reference.model}`,
 		thinking: effort,
-		recheck(selectedTurns?: number) {
+		recheck(selectedTurns?: number | "fork") {
 			const latest = sidetaskSelection({
 				...current(),
 				issuingRuntime: selectedTurns !== undefined ? issued?.runtime : undefined,
@@ -210,7 +210,7 @@ export function admitSidetask(
 			)
 				throw new Error("sidetask profile changed after admission");
 			if (selectedTurns !== undefined) {
-				if (!issued || source !== "parent") throw new Error("Selected context requires the issuing parent");
+				if (!issued || source !== "parent") throw new Error("Inherited context requires the issuing parent");
 				selectedContext(issued, selectedTurns);
 			}
 		},
@@ -445,7 +445,7 @@ async function executeChild(
 							signal.throwIfAborted();
 							checkSession();
 							if (model.provider !== provider || model.id !== id || (options?.reasoning ?? "off") !== expected)
-								throw new Error("Selected worker profile changed");
+								throw new Error("Inherited worker profile changed");
 							return task.selected!.stream(model, context, options);
 						}
 					: undefined,

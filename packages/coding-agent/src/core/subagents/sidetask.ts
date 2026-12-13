@@ -11,20 +11,25 @@ import type { ChildActivity } from "./activity.ts";
 import type { ChildResult } from "./child.ts";
 
 const text = (maxLength: number) => Type.String({ minLength: 1, maxLength, pattern: "\\S" });
-const parameters = Type.Object(
-	{
-		title: Type.Optional(text(120)),
-		task: text(16_000),
-		contextMode: Type.Optional(Type.Union([Type.Literal("explicit"), Type.Literal("selected")])),
-		recentTurns: Type.Optional(
-			Type.Integer({ minimum: 1, maximum: 8, description: "Selected only; defaults to 3." }),
-		),
-		context: Type.Optional(text(16_000)),
-		relevantPaths: Type.Optional(Type.Array(text(512), { maxItems: 32 })),
-		expectedOutcome: Type.Optional(text(2_000)),
-	},
-	{ additionalProperties: false },
-);
+function assignmentSchema(fork: boolean) {
+	const modes = [Type.Literal("explicit"), Type.Literal("selected")] as const;
+	return Type.Object(
+		{
+			title: Type.Optional(text(120)),
+			task: text(16_000),
+			contextMode: Type.Optional(fork ? Type.Union([...modes, Type.Literal("fork")]) : Type.Union([...modes])),
+			recentTurns: Type.Optional(
+				Type.Integer({ minimum: 1, maximum: 8, description: "Selected only; defaults to 3." }),
+			),
+			context: Type.Optional(text(16_000)),
+			relevantPaths: Type.Optional(Type.Array(text(512), { maxItems: 32 })),
+			expectedOutcome: Type.Optional(text(2_000)),
+		},
+		{ additionalProperties: false },
+	);
+}
+const parameters = assignmentSchema(false);
+const forkParameters = assignmentSchema(true);
 
 const items = Type.Array(text(2_000), { maxItems: 32 });
 const outputSchema = Type.Object(
@@ -46,13 +51,13 @@ export interface SelectionStats {
 	characters: number;
 	bytes: number;
 }
-type Details = ChildActivity & { contextMode: "explicit" | "selected"; selection?: SelectionStats } & (
+type Details = ChildActivity & { contextMode: "explicit" | "selected" | "fork"; selection?: SelectionStats } & (
 		| { status: "running" }
 		| { status: Report["status"]; truncated: boolean; durationMs: number }
 	);
 
 export type SidetaskRunner = (
-	assignment: { instructions: string; prompt: string; selectedTurns?: number },
+	assignment: { instructions: string; prompt: string; selectedTurns?: number | "fork" },
 	signal: AbortSignal | undefined,
 	onProgress: (activity: ChildActivity) => void,
 ) => Promise<ChildResult & { selection?: SelectionStats }>;
@@ -71,9 +76,13 @@ function parseReport(raw: string): Report {
 	return report;
 }
 
-function renderReport(report: Report, selection?: SelectionStats) {
+function renderReport(report: Report, mode: Details["contextMode"], selection?: SelectionStats) {
 	const sections = [`Sidetask: ${report.status}`];
-	if (selection)
+	if (selection && mode === "fork")
+		sections.push(
+			`Fork: ${selection.turns} turn(s), ${selection.bytes} bytes; all eligible text included, excluded content omitted.`,
+		);
+	else if (selection)
 		sections.push(
 			`Selected dialogue: ${selection.turns} turn(s), ${selection.bytes} bytes; older turns omitted: ${selection.omittedTurns}. Non-dialogue content excluded.`,
 		);
@@ -90,31 +99,39 @@ function renderReport(report: Report, selection?: SelectionStats) {
 	return { body: prefix + marker, truncated: true };
 }
 
-export function validateSidetask(args: unknown): asserts args is Static<typeof parameters> {
-	if (!Value.Check(parameters, args) || (args.recentTurns !== undefined && args.contextMode !== "selected"))
+export function validateSidetask(args: unknown, contextForking = false): asserts args is Static<typeof parameters> {
+	if (
+		!Value.Check(contextForking === true ? forkParameters : parameters, args) ||
+		(args.recentTurns !== undefined && args.contextMode !== "selected")
+	)
 		throw new Error("Invalid sidetask assignment");
 }
 
-export function createSidetaskTool(run: SidetaskRunner) {
+export function createSidetaskTool(run: SidetaskRunner, contextForking = false) {
+	const fork = contextForking === true;
 	return {
 		name: "sidetask",
 		label: "Sidetask",
-		description:
-			"Assign independent read-only analysis requiring judgment, not scouting, implementation, debugging or review. Default explicit attaches no history or files. Selected copies recent eligible dialogue as quoted evidence (may contain sensitive data and costs input tokens); older turns and excluded content omitted.",
+		description: `Assign independent read-only analysis requiring judgment, not scouting, implementation, debugging or review. Default explicit attaches no history or files. Selected copies recent eligible dialogue as quoted evidence (may contain sensitive data and costs input tokens); older turns and excluded content omitted.${
+			fork
+				? " Fork copies all eligible active text including labelled compaction background as quoted evidence; may contain sensitive data and costs input tokens."
+				: ""
+		}`,
 		promptGuidelines: [
 			"Use sidetask only for independent read-only judgment such as comparing designs. Specialist workflows take precedence for factual orientation, debugging, implementation and review. Prefer explicit context; selected dialogue may contain sensitive data and costs input tokens. Check blockers, verify evidence and make the final decision yourself.",
 		],
-		parameters,
+		parameters: assignmentSchema(fork),
 		outputSchema,
 		async execute(_id, args, signal, onUpdate): Promise<AgentToolResult<Details>> {
-			validateSidetask(args);
+			validateSidetask(args, fork);
 			signal?.throwIfAborted();
 			const contextMode = args.contextMode ?? "explicit";
 			const { status, text, ...activity } = await run(
 				{
 					instructions,
 					prompt: JSON.stringify({ ...args, contextMode }),
-					selectedTurns: contextMode === "selected" ? (args.recentTurns ?? 3) : undefined,
+					selectedTurns:
+						contextMode === "fork" ? "fork" : contextMode === "selected" ? (args.recentTurns ?? 3) : undefined,
 				},
 				signal,
 				(snapshot) =>
@@ -128,8 +145,9 @@ export function createSidetaskTool(run: SidetaskRunner) {
 				throw new Error(`Sidetask ${status === "completed" ? "incomplete" : status}: ${text}`);
 			}
 			const report = parseReport(text);
-			if (contextMode === "selected" && !activity.selection) throw new Error("Missing selected context receipt");
-			const { body, truncated } = renderReport(report, activity.selection);
+			if (contextMode !== "explicit" && !activity.selection)
+				throw new Error(`Missing ${contextMode} context receipt`);
+			const { body, truncated } = renderReport(report, contextMode, activity.selection);
 			return {
 				content: [{ type: "text", text: body }],
 				structuredContent: report,
