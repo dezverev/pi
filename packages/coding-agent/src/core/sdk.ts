@@ -307,8 +307,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const initialActiveToolNames = (selectedToolNames ?? defaultToolNames).filter((name) => !isExcludedTool?.(name));
 
 	// Create convertToLlm wrapper that filters images if blockImages is enabled (defense-in-depth)
-	const convertToLlmWithBlockImages = (messages: AgentMessage[]): Message[] => {
-		const converted = convertToLlm(messages);
+	const filterImages = (converted: Message[]): Message[] => {
 		// Check setting dynamically so mid-session changes take effect
 		if (!settingsManager.getBlockImages()) {
 			return converted;
@@ -341,6 +340,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return msg;
 		});
+	};
+
+	const convertToLlmWithBlockImages = (messages: AgentMessage[]): Message[] => {
+		const converted = filterImages(convertToLlm(messages));
+		session.requestProvenance?.converted(messages, converted);
+		return converted;
 	};
 
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
@@ -446,7 +451,39 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					}
 				} else cacheWarmer.start(request, cacheContextIsCurrent(model));
 			}
-			return modelRuntime.streamSimple(model, context, requestOptions);
+			const provenance = session.requestProvenance;
+			const pending = provenance?.prepareSend();
+			if (!pending) return modelRuntime.streamSimple(model, context, requestOptions);
+			const transformHeaders = requestOptions.transformHeaders;
+			let transformedHeaders = false;
+			if (transformHeaders)
+				requestOptions.transformHeaders = (headers) => {
+					transformedHeaders = !!extensionRunnerRef.current?.hasHandlers("before_provider_headers");
+					return transformHeaders(headers);
+				};
+			const response = modelRuntime.streamSimple(model, context, requestOptions, (messages, prepared) => {
+				if (
+					agent.prepareRequest !== prepareRequest ||
+					agent.transformContext !== transformContext ||
+					agent.convertToLlm !== convertToLlmWithBlockImages ||
+					agent.streamFunction !== streamFunction ||
+					prepared.onPayload !== transformProviderPayload ||
+					extensionRunnerRef.current?.hasHandlers("before_provider_request")
+				)
+					return;
+				// Preserve late payload handlers but revoke issuance before any such transformation.
+				prepared.onPayload = (payload) => {
+					if (extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();
+					return transformProviderPayload(payload);
+				};
+				const snapshot = pending.send(messages);
+				return transformedHeaders ? undefined : snapshot;
+			});
+			void response.result().then((message) => {
+				if (signal?.aborted || extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();
+				else pending.bind(message);
+			}, pending.failed);
+			return response;
 		},
 		onPayload: transformProviderPayload,
 		onResponse: handleProviderResponse,
@@ -455,8 +492,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		transformContext: async (messages, signal) => {
 			if (signal && session.subagentTaskManager) pendingWarmStarts.set(signal, cacheWarmer.captureStart());
 			const runner = extensionRunnerRef.current;
-			if (!runner) return messages;
-			return runner.emitContext(messages);
+			const trace = session.requestProvenance?.transform(messages);
+			if (!runner) {
+				trace?.cloned(messages);
+				return messages;
+			}
+			return runner.emitContext(messages, trace);
 		},
 		steeringMode: settingsManager.getSteeringMode(),
 		followUpMode: settingsManager.getFollowUpMode(),
@@ -480,7 +521,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		sessionManager.appendThinkingLevelChange(thinkingLevel);
 	}
 
-	const session = new AgentSession({
+	const session: AgentSession = new AgentSession({
 		agent,
 		sessionManager,
 		settingsManager,
@@ -510,6 +551,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				: undefined,
 	});
 
+	// Only the SDK's audited request path can preserve provenance. A custom adapter
+	// delegating to one of these functions is not proof of an unchanged mapping.
+	const { prepareRequest, transformContext, streamFunction } = agent;
 	const extensionsResult = resourceLoader.getExtensions();
 
 	return {

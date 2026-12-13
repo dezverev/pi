@@ -1,0 +1,305 @@
+import { createHash } from "node:crypto";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, Message } from "@earendil-works/pi-ai/compat";
+import type { SessionProjection } from "./session-manager.ts";
+import { subagentName } from "./subagents/names.ts";
+
+interface Position {
+	readonly entryId: string;
+	readonly block: number;
+}
+export interface OuterResultPosition extends Position {
+	readonly toolCallId: string;
+}
+export interface ProvenText extends Position {
+	readonly origin: "user" | "assistant" | "toolResult" | "compactionSummary";
+	readonly text: string;
+}
+export interface RequestSnapshot {
+	readonly history?: readonly ProvenText[];
+	readonly proof?: OuterResultPosition & { readonly sha256: string };
+}
+
+// Require the entire consecutive batch, both before hooks and at send. A result with a
+// reused ID or a changed tool name cannot borrow another call's permission.
+function paired(messages: readonly AgentMessage[]): Map<AgentMessage, AssistantMessage> {
+	const seen = new Set<string>();
+	const returned = new Set<string>();
+	const ambiguous = new Set<string>();
+	for (const message of messages) {
+		if (message.role === "toolResult") {
+			if (returned.has(message.toolCallId)) ambiguous.add(message.toolCallId);
+			returned.add(message.toolCallId);
+		}
+		if (message.role !== "assistant") continue;
+		for (const block of message.content) {
+			if (block.type !== "toolCall") continue;
+			if (seen.has(block.id)) ambiguous.add(block.id);
+			seen.add(block.id);
+		}
+	}
+	const results = new Map<AgentMessage, AssistantMessage>();
+	for (const [index, message] of messages.entries()) {
+		if (message.role !== "assistant" || message.stopReason !== "toolUse") continue;
+		const calls = message.content.filter((block) => block.type === "toolCall");
+		const batch = messages.slice(index + 1, index + 1 + calls.length);
+		if (messages[index + calls.length + 1]?.role === "toolResult") continue;
+		if (
+			calls.every((call, i) => {
+				const result = batch[i];
+				return (
+					call.id &&
+					!ambiguous.has(call.id) &&
+					result?.role === "toolResult" &&
+					result.toolCallId === call.id &&
+					result.toolName === call.name
+				);
+			})
+		)
+			for (const result of batch) results.set(result, message);
+	}
+	return results;
+}
+
+interface Origin {
+	entryId: string;
+	role: AgentMessage["role"];
+	history: boolean;
+	tool?: { id: string; name: string; assistant: Origin };
+	positions?: WeakMap<object, number>;
+	scalar?: boolean;
+}
+
+/** Single-use side table. No message decorations, text matching or transcript replay. */
+class ProjectionTrace {
+	private readonly origins = new WeakMap<object, Origin>();
+	private readonly input: WeakRef<AgentMessage[]>;
+	private output?: WeakRef<Message[]>;
+	private valid = true;
+	private readonly history: boolean;
+	private readonly target?: OuterResultPosition;
+
+	constructor(projection: SessionProjection, history: boolean, target?: OuterResultPosition) {
+		this.history = history;
+		this.target = target;
+		this.input = new WeakRef(projection.messages);
+		const pairs = paired(projection.messages);
+		const ids = new Set<string>();
+		const lastDialogue = projection.messages.findLastIndex((m) => m.role === "assistant" || m.role === "user");
+		const currentBatch = new Set(projection.messages.slice(lastDialogue + 1));
+		for (const {
+			sourceEntry: { id: entryId, type },
+			messages,
+		} of projection.entries) {
+			if (ids.has(entryId)) this.valid = false;
+			ids.add(entryId);
+			for (const message of messages) {
+				if (this.origins.has(message)) this.valid = false;
+				const origin: Origin = { entryId, role: message.role, history: false };
+				this.origins.set(message, origin);
+				if (type === "compaction" && message.role === "compactionSummary") origin.history = history;
+				if (type !== "message") continue;
+				if (
+					message.role === "user" ||
+					(message.role === "assistant" &&
+						message.stopReason === "stop" &&
+						!message.content.some((b) => b.type === "toolCall"))
+				)
+					origin.history = history;
+				if (message.role === "toolResult" && !message.isError) {
+					const call = pairs.get(message);
+					const assistant = call && this.origins.get(call);
+					if (!assistant) continue;
+					origin.tool = { id: message.toolCallId, name: message.toolName, assistant };
+					origin.history =
+						history &&
+						!currentBatch.has(message) &&
+						!message.nestedCalls &&
+						(["read", "grep", "find", "ls", "edit", "write"].includes(message.toolName) ||
+							!!subagentName(message.toolName));
+				}
+			}
+		}
+	}
+
+	failed = () => {
+		this.valid = false;
+	};
+
+	// Called synchronously on the runner's one structuredClone, before the first handler.
+	cloned = (messages: AgentMessage[]) => {
+		const input = this.input.deref();
+		if (!input || input.length !== messages.length) return this.failed();
+		for (const [index, message] of messages.entries()) {
+			const origin = this.origins.get(input[index]);
+			if (!origin || message.role !== origin.role) return this.failed();
+			this.origins.delete(input[index]);
+			this.origins.set(message, origin);
+			if (!origin.history && !(origin.tool && origin.entryId === this.target?.entryId)) continue;
+			if (message.role === "compactionSummary") origin.scalar = true;
+			else if (message.role === "user" || message.role === "assistant" || message.role === "toolResult") {
+				if (typeof message.content === "string") origin.scalar = true;
+				else {
+					origin.positions = new WeakMap();
+					for (const [i, block] of message.content.entries())
+						if (block.type === "text") {
+							if (origin.positions.has(block)) return this.failed();
+							origin.positions.set(block, i);
+						}
+				}
+			}
+		}
+	};
+
+	matches(messages: AgentMessage[]) {
+		return this.input.deref() === messages;
+	}
+
+	converted(input: AgentMessage[], output: Message[]) {
+		const seen = new Set<Origin>();
+		let i = 0;
+		for (const message of input) {
+			const origin = this.origins.get(message);
+			if (message.role === "system" && !origin) {
+				i++;
+				continue;
+			}
+			if (!origin || seen.has(origin) || origin.role !== message.role) return this.failed();
+			seen.add(origin);
+			// Check before image filtering: the filter alone may introduce text blocks.
+			if (
+				(origin.history || origin.positions) &&
+				(message.role === "user" || message.role === "assistant" || message.role === "toolResult")
+			) {
+				if (typeof message.content === "string") {
+					if (!origin.scalar) return this.failed();
+				} else
+					for (const block of message.content) {
+						if (block.type === "text" && !origin.positions?.has(block)) return this.failed();
+					}
+			}
+			if (message.role === "bashExecution" && message.excludeFromContext) continue;
+			const converted = output[i++];
+			if (!converted) return this.failed();
+			this.origins.set(converted, origin);
+		}
+		if (i !== output.length || this.output) return this.failed();
+		this.output = new WeakRef(output);
+	}
+
+	finish(messages: Message[]): RequestSnapshot | undefined {
+		if (!this.valid || this.output?.deref() !== messages) return;
+		const history: ProvenText[] | undefined = this.history ? [] : undefined;
+		let proof: RequestSnapshot["proof"];
+		const pairs = paired(messages);
+		for (const message of messages) {
+			const origin = this.origins.get(message);
+			if (!origin || (!origin.history && !origin.tool)) continue;
+			const { entryId, role } = origin;
+			if (role !== "user" && role !== "assistant" && role !== "toolResult" && role !== "compactionSummary") continue;
+			if (message.role !== (role === "compactionSummary" ? "user" : role)) return;
+			if (message.role === "toolResult") {
+				const call = pairs.get(message);
+				if (
+					!call ||
+					!origin.tool ||
+					this.origins.get(call) !== origin.tool.assistant ||
+					message.isError ||
+					message.toolCallId !== origin.tool.id ||
+					message.toolName !== origin.tool.name
+				)
+					continue;
+			}
+			if (
+				message.role === "assistant" &&
+				(message.stopReason !== "stop" || message.content.some((b) => b.type === "toolCall"))
+			)
+				return;
+			if (typeof message.content === "string") {
+				if (!origin.scalar) return;
+				history?.push(Object.freeze({ entryId, block: 0, origin: role, text: message.content }));
+				continue;
+			}
+			const used = new Set<number>();
+			for (const part of message.content) {
+				if (part.type !== "text") continue;
+				const block = role === "compactionSummary" ? 0 : origin.positions?.get(part);
+				// Synthetic image placeholders have no input text identity.
+				if (block === undefined) continue;
+				if (used.has(block) || typeof part.text !== "string") return;
+				used.add(block);
+				if (origin.history) history?.push(Object.freeze({ entryId, block, origin: role, text: part.text }));
+				if (
+					this.target?.entryId === entryId &&
+					this.target.block === block &&
+					origin.tool?.id === this.target.toolCallId
+				) {
+					proof = Object.freeze({ ...this.target, sha256: createHash("sha256").update(part.text).digest("hex") });
+				}
+			}
+		}
+		return Object.freeze({ history: history && Object.freeze(history), proof });
+	}
+}
+
+/** One active parent request per session. Only the latest issuance can be inherited. */
+export class RequestProvenance {
+	private readonly history: boolean;
+	private readonly background: boolean;
+	private target?: OuterResultPosition;
+	private active?: ProjectionTrace;
+	private issued?: WeakRef<AssistantMessage>;
+	private snapshot?: RequestSnapshot;
+
+	constructor(tasks: { sidetask: boolean; backgroundExecution: boolean }) {
+		this.history = tasks.sidetask;
+		this.background = tasks.backgroundExecution;
+	}
+
+	watchOuterResult(target?: OuterResultPosition) {
+		if (this.background)
+			this.target = target && { entryId: target.entryId, block: target.block, toolCallId: target.toolCallId };
+	}
+	invalidate() {
+		this.active = undefined;
+		this.issued = undefined;
+		this.snapshot = undefined;
+	}
+	begin(projection: SessionProjection) {
+		this.invalidate();
+		if (this.history || this.target) this.active = new ProjectionTrace(projection, this.history, this.target);
+	}
+	transform(messages: AgentMessage[]) {
+		if (!this.active?.matches(messages)) this.invalidate();
+		return this.active;
+	}
+	converted(input: AgentMessage[], output: Message[]) {
+		this.active?.converted(input, output);
+	}
+	prepareSend() {
+		const trace = this.active;
+		if (!trace) return;
+		return {
+			send: (messages: Message[]) => {
+				if (this.active !== trace) return;
+				this.snapshot = trace.finish(messages);
+				return this.snapshot;
+			},
+			failed: () => {
+				if (this.active === trace) this.invalidate();
+			},
+			bind: (message: AssistantMessage) => {
+				if (this.active !== trace) return;
+				this.active = undefined;
+				if (message.stopReason === "stop" || message.stopReason === "toolUse") this.issued = new WeakRef(message);
+				else this.invalidate();
+			},
+		};
+	}
+	forIssue(message: AssistantMessage) {
+		return this.issued?.deref() === message ? this.snapshot : undefined;
+	}
+	get latest() {
+		return this.issued ? this.snapshot : undefined;
+	}
+}

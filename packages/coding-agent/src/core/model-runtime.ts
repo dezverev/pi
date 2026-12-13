@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import {
 	type AnyModel,
@@ -57,6 +58,7 @@ import {
 	type SimpleStreamOptions,
 	type StreamOptions,
 } from "@earendil-works/pi-ai";
+import { trustedOpenAICompletions } from "@earendil-works/pi-ai/compat";
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
 import { personalizeOpenRouterCatalog } from "@earendil-works/pi-ai/providers/openrouter";
 import {
@@ -83,6 +85,7 @@ import {
 	validateExtensionProvider,
 } from "./provider-composer.ts";
 import { withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
+import type { RequestSnapshot } from "./request-provenance.ts";
 import { RuntimeCredentials } from "./runtime-credentials.ts";
 import {
 	createVirtualModel,
@@ -170,6 +173,21 @@ function mergeHeaders(
 		merged[name] = value;
 	}
 	return merged;
+}
+
+// Neither the capability nor any credential material is a property of a snapshot.
+const destinations = new WeakMap<
+	RequestSnapshot,
+	{
+		owner: ModelRuntime;
+		digest: string;
+		tenant: string;
+		dispatch: NonNullable<ReturnType<typeof trustedOpenAICompletions>>;
+	}
+>();
+const nativeFetch = globalThis.fetch;
+function refuseInheritance(): never {
+	throw new Error("Unverified inherited context destination; use explicit context instead");
 }
 
 /** Configured pi-ai Models collection used by coding-agent and SDK consumers. */
@@ -675,6 +693,7 @@ export class ModelRuntime implements Models {
 		options: TOptions | undefined,
 	): Promise<{
 		provider: Provider;
+		authSource?: string;
 		model: TModel;
 		options: Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
 	}> {
@@ -705,6 +724,7 @@ export class ModelRuntime implements Models {
 				: undefined;
 		return {
 			provider,
+			authSource: resolution.source,
 			model: requestModel,
 			options: {
 				...providerOptions,
@@ -752,7 +772,126 @@ export class ModelRuntime implements Models {
 		this.workerGuard = check;
 	}
 
-	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
+	/** Worker-only stream seam. Use on the issuing parent runtime, never a role runtime.
+	 * No virtual routing, provider callbacks, or fallback to ordinary dispatch. */
+	streamInherited(
+		snapshot: RequestSnapshot,
+		model: Model<Api>,
+		context: Context,
+		options?: ModelsSimpleStreamOptions,
+	): AssistantMessageEventStream {
+		return lazyStream(
+			model,
+			async () => {
+				if (
+					destinations.get(snapshot)?.owner !== this ||
+					isVirtualModel(model) ||
+					options?.transformHeaders ||
+					options?.onPayload ||
+					options?.fetch ||
+					options?.apiKey !== undefined ||
+					options?.headers ||
+					options?.env
+				)
+					refuseInheritance();
+				const prepared = await this.prepareRequest(model, options);
+				const request = prepared.options as SimpleStreamOptions;
+				if (prepared.provider !== this.models.getProvider(prepared.model.provider)) refuseInheritance();
+				const dispatch = this.verifiedDispatch(snapshot, prepared.model, prepared.authSource, request, true);
+				if (!dispatch) refuseInheritance();
+				return dispatch(prepared.model, normalizeContext(context), request);
+			},
+			undefined,
+			options?.signal,
+		);
+	}
+
+	private verifiedDispatch(
+		snapshot: RequestSnapshot,
+		model: Model<Api>,
+		source: string | undefined,
+		request: SimpleStreamOptions,
+		inherited: boolean,
+	) {
+		const dispatch = trustedOpenAICompletions();
+		const { provider, api, id, baseUrl } = model;
+		const physical = this.getPhysicalModel(provider, id);
+		const config = this.config.getProvider(provider);
+		// Only plain models.json providers whose composer delegates directly to compat.
+		if (
+			!dispatch ||
+			!snapshot.history ||
+			api !== "openai-completions" ||
+			physical?.api !== api ||
+			physical.baseUrl !== baseUrl ||
+			config?.baseUrl !== baseUrl ||
+			!config.apiKey ||
+			config.apiKey.startsWith("!") ||
+			source !== "configured API key" ||
+			!request.apiKey ||
+			this.builtins.has(provider) ||
+			this.extensionProviders.has(provider) ||
+			this.nativeExtensionProviders.has(provider) ||
+			model.headers ||
+			model.compat ||
+			(inherited && request.onPayload) ||
+			request.fetch ||
+			Object.keys(request.headers ?? {}).length ||
+			globalThis.fetch !== nativeFetch
+		)
+			return;
+		const endpoint = URL.parse(`${baseUrl.replace(/\/$/, "")}/chat/completions`);
+		if (
+			!endpoint ||
+			!["http:", "https:"].includes(endpoint.protocol) ||
+			endpoint.username ||
+			endpoint.password ||
+			endpoint.search ||
+			endpoint.hash
+		)
+			return;
+		const apiKey = request.apiKey;
+		const digest = createHash("sha256")
+			.update(JSON.stringify([provider, api, id, endpoint.href, source, config.apiKey, apiKey]))
+			.digest("hex");
+		const matches = () => {
+			const bound = destinations.get(snapshot);
+			return bound?.owner === this && bound.dispatch === dispatch && bound.digest === digest;
+		};
+		if (inherited && !matches()) refuseInheritance();
+		// The OpenAI SDK invokes fetch anew on every retry. Check the actual wire URL,
+		// bearer and serialized model, and forbid automatic redirect replay.
+		request.fetch = async (input, init) => {
+			const headers = new Headers(init?.headers);
+			// The SDK can also obtain tenant routing from the process environment.
+			const tenant = createHash("sha256")
+				.update(JSON.stringify([headers.get("openai-organization"), headers.get("openai-project")]))
+				.digest("hex");
+			const bound = destinations.get(snapshot);
+			if (
+				String(input) !== endpoint.href ||
+				init?.method !== "POST" ||
+				typeof init.body !== "string" ||
+				JSON.parse(init.body).model !== id ||
+				headers.get("authorization") !== `Bearer ${apiKey}` ||
+				trustedOpenAICompletions() !== dispatch ||
+				globalThis.fetch !== nativeFetch ||
+				(bound && (bound.tenant !== tenant || !matches())) ||
+				(inherited && !bound)
+			)
+				refuseInheritance();
+			if (!bound) destinations.set(snapshot, { owner: this, dispatch, digest, tenant });
+			return nativeFetch(input, { ...init, redirect: "error" });
+		};
+		return dispatch;
+	}
+
+	streamSimple(
+		model: Model<Api>,
+		context: Context,
+		options?: ModelsSimpleStreamOptions,
+		beforeSend?: (messages: Message[], options: SimpleStreamOptions) => RequestSnapshot | undefined,
+	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
 		if (isVirtualModel(model)) {
 			// Requests outside the agent loop are routed here. Callers sized them before routing, so
@@ -796,6 +935,16 @@ export class ModelRuntime implements Models {
 							check();
 							return payload;
 						};
+				}
+				const snapshot = beforeSend?.(transcript.messages, request);
+				if (
+					snapshot &&
+					prepared.provider === this.models.getProvider(prepared.model.provider) &&
+					options?.apiKey === undefined &&
+					!options?.env
+				) {
+					const dispatch = this.verifiedDispatch(snapshot, prepared.model, prepared.authSource, request, false);
+					if (dispatch) return dispatch(prepared.model, transcript, request);
 				}
 				return prepared.provider.streamSimple(prepared.model, transcript, request);
 			},

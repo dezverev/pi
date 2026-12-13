@@ -491,3 +491,55 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:62195784-a515-47d6-9d3b-aa37d370a975:final:94% -->
 2026-12-13 05:35 UTC — Completed explicit execution. Root `env -u HF_TOKEN npm run check` passed (formatted two files); from `packages/coding-agent`, `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/sidetask.test.ts test/sidetask-profile.test.ts test/sidetask-worker.test.ts` passed 18/18. Actual faux requests verify role constraints, model/effort, tool ceiling, image refusal, loop, receipts and no persistent history; native identity sets supplied by test host. Five core files, worker test and ledger above only. No deviations or blockers. Root registration and host identity plumbing remain 2c; no live provider checks.
+
+## 2b — Request-local provenance transport
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:initial:88% -->
+2026-12-13 05:38 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Projection, runner clone and SDK converter lead to an identity-preserving normalized array at ModelRuntime. Faux session suite and root check support focused proof. No destination or activation work.
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:milestone-1:86% -->
+2026-12-13 05:40 UTC — Added `packages/coding-agent/src/core/request-provenance.ts` side table, pairing, optional digest and issuance seams. Next wire clone, conversion and pre-send observer, tighten ambiguous block rejection and test real requests.
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:milestone-2:86% -->
+2026-12-13 05:42 UTC — Wired `src/core/{agent-session,extensions/runner,sdk,model-runtime}.ts` and added real faux boundary cases in `test/suite/agent-session-subagents.test.ts` under coding-agent. Existing normalizeContext preserves array identity. Check hook, issuance and final request behavior next.
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:milestone-3:86% -->
+2026-12-13 05:42 UTC — Provenance subset 10 passed, one fixture expected an image placeholder but used top-level blockImages. `settings-manager.ts:1445` requires images.blockImages. Correct fixture and add current-batch coverage.
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:milestone-4:88% -->
+2026-12-13 05:42 UTC — Correct image fixture and issuance passed. 11 passed; new batch example returned error for ls (not a default parent tool). Explicitly select ls and recheck.
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:milestone-5:90% -->
+2026-12-13 05:43 UTC — Provenance tests 12/12 and root npm run check passed (formatted six files). Review found PowerShell is also native; strengthen with positive tool allowlist, identity-only clone mapping and negative proof cases before full suite.
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:milestone-6:90% -->
+2026-12-13 05:44 UTC — Added positive tool scope, duplicate result rejection, late handler/abort fence and same-text proof deletion, replacement, remap, unpair and custom payload tests. Ready for full supplied suite and root check.
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:milestone-7:92% -->
+2026-12-13 05:45 UTC — Supplied suite passed 146, skipped 1. Root npm run check passed (formatted three files). Final review: tie result pairing to the original assistant entry identity as well as the call ID/name, then repeat focused checks.
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:milestone-8:92% -->
+2026-12-13 05:45 UTC — Bound proof and history results to the same paired assistant origin on both passes. Added same-ID reassignment case. Ready for final validation after formatting.
+
+<!-- implementationsubagent-confidence:08e3589e-4e14-44f3-8d90-048f47472b91:final:93% -->
+2026-12-13 05:45 UTC — Completed transport only. Root `env -u HF_TOKEN npm run check` passed (formatted two files); from `packages/coding-agent`, `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-subagents.test.ts` passed 147, skipped 1. Actual faux sends cover projection, identity, proof-only, refusal and legacy paths. Five core files above, suite and ledger only. No blockers/deviations; no paid calls. Issuance/invalidation seams provided; destination verification, edit-triggered invalidation integration, role activation and delivery settlement remain separate.
+
+## 2b — Effective destination seam
+
+<!-- implementationsubagent-confidence:18f4d161-c0eb-48a1-81f1-6f219e6b4211:initial:88% -->
+2026-12-13 05:48 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Models-only configured auth, compat registry identity and injectable fetch support one guarded OpenAI completions path; verify with local SSE captures, SDK suite and root check. No registration or blockers.
+
+<!-- implementationsubagent-confidence:18f4d161-c0eb-48a1-81f1-6f219e6b4211:milestone-1:86% -->
+2026-12-13 05:50 UTC — `packages/ai/src/compat.ts` and `packages/coding-agent/src/core/{sdk,request-provenance,model-runtime}.ts` now bind via private WeakMap at fetch and provide streamInherited. Next offline AI build, local SDK test and negative cases. Prior ledger edit was a no-op.
+
+<!-- implementationsubagent-confidence:18f4d161-c0eb-48a1-81f1-6f219e6b4211:milestone-2:89% -->
+2026-12-13 05:51 UTC — AI package `npm run build:offline` passed. New `packages/coding-agent/test/inherited-destination.test.ts` passed 1/1 using actual parent SDK, local SSE, retry, 307 and same-label registry replacement. Add auth drift and post-auth override tests; root check next.
+
+<!-- implementationsubagent-confidence:18f4d161-c0eb-48a1-81f1-6f219e6b4211:milestone-3:91% -->
+2026-12-13 05:53 UTC — Root check passed (formatted three files). Preserved dynamic SDK hooks and added same-key source change, resolved key rotation, post-auth endpoint and virtual route checks. HF_TOKEN-unset focused pair passed 148, skipped 1. Review final dispatch and rerun checks.
+
+<!-- implementationsubagent-confidence:18f4d161-c0eb-48a1-81f1-6f219e6b4211:milestone-4:92% -->
+2026-12-13 05:54 UTC — Root check passed (formatted two files). Added wire tenant binding, forged snapshot, tenant change and re-registration checks; loopback Vitest passed 1/1. Final validation next.
+
+<!-- implementationsubagent-confidence:18f4d161-c0eb-48a1-81f1-6f219e6b4211:final:93% -->
+2026-12-13 05:55 UTC — Completed destination seam. Added post-auth provider identity fence. HF_TOKEN unset: root `npm run check` passed (formatted two files); from `packages/coding-agent`, `node ../../node_modules/vitest/dist/cli.js --run test/inherited-destination.test.ts test/suite/agent-session-subagents.test.ts` 148 passed, 1 skipped. Local built-in OpenAI completions with plain models.json API-key auth only; rejects unsupported sources/transforms. Four sources, loopback test and ledger above only. No blockers, deviations or paid calls. Next piece must use issuing parent runtime’s streamInherited for every inherited call; no role activation here.

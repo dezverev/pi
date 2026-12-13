@@ -162,6 +162,285 @@ describe("built-in subagents", () => {
 		return { ...harness, session };
 	}
 
+	function tracked(sidetask = true, extensions?: InlineExtension[]) {
+		return start({
+			tools: ["ls"],
+			settingsManager: SettingsManager.inMemory({
+				subagentExecutionMode: "managed",
+				subagentTasks: { sidetask, backgroundExecution: true },
+				images: { blockImages: true },
+			}),
+			extensions,
+		});
+	}
+
+	test("provenance follows only surviving projected blocks into the final normalized request", async () => {
+		let calls = 0;
+		const run = await tracked(true, [
+			(pi) => {
+				pi.on("context", async (event) => {
+					calls++;
+					const first = event.messages.find((m) => m.role === "user");
+					if (first && Array.isArray(first.content)) {
+						const block = first.content[0];
+						if (block.type === "text") block.text = "changed";
+						first.content.splice(1, 1);
+						first.content.reverse();
+					}
+					return { messages: event.messages.filter((m) => !(m.role === "user" && m.content === "removed")) };
+				});
+				pi.on("context_with_system", async (event) => {
+					const i = event.messages.findIndex((m) => m.role === "user" && m.content === "edited");
+					if (i >= 0) event.messages.push(...event.messages.splice(i, 1));
+				});
+			},
+		]);
+		const store = run.session.sessionManager;
+		const user = (content: string) => store.appendMessage({ role: "user", content, timestamp: 1 });
+		user("compacted");
+		const first = store.appendMessage({
+			role: "user",
+			timestamp: 1,
+			content: [
+				{ type: "text", text: "original" },
+				{ type: "text", text: "deleted" },
+				{ type: "image", mimeType: "image/png", data: PNG.toString("base64") },
+				{ type: "text", text: "same" },
+			],
+		});
+		const summary = store.appendCompaction("summary", first, 100);
+		store.appendCustomMessageEntry("secret", "same", false);
+		store.appendCustomMessageEntry("secret", "hidden", false);
+		store.appendMessage({
+			role: "bashExecution",
+			command: "secret",
+			output: "shell",
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			timestamp: 1,
+		});
+		const edit = user("old");
+		store.appendContextEdit(edit, { content: "edited" });
+		store.appendContextEdit(user("omitted"), null);
+		user("removed");
+		store.appendMessage(
+			fauxAssistantMessage([
+				{ type: "thinking", thinking: "private" },
+				{ type: "text", text: "answer", textSignature: "sig" },
+			]),
+		);
+		let sent: TranscriptContext | undefined;
+		run.setResponses([
+			(ctx) => {
+				sent = ctx;
+				return fauxAssistantMessage("subsequent answer");
+			},
+		]);
+		await run.session.prompt("fresh");
+		expect(calls).toBe(1);
+		expect(sent?.messages.filter((m) => m.role === "user").map((m) => contentText(m.content))).toEqual([
+			expect.stringContaining("summary"),
+			expect.stringMatching(/same.*Image reading is disabled\..*changed/s),
+			"same",
+			"hidden",
+			expect.stringContaining("shell"),
+			"fresh",
+			"edited",
+		]);
+		const transport = run.session.requestProvenance!;
+		const history = transport.latest?.history;
+		expect(history).toEqual([
+			{ entryId: summary, block: 0, origin: "compactionSummary", text: expect.stringContaining("summary") },
+			{ entryId: first, block: 3, origin: "user", text: "same" },
+			{ entryId: first, block: 0, origin: "user", text: "changed" },
+			expect.objectContaining({ origin: "assistant", text: "answer" }),
+			expect.objectContaining({ origin: "user", text: "fresh" }),
+			{ entryId: edit, block: 0, origin: "user", text: "edited" },
+		]);
+		expect(Object.isFrozen(history)).toBe(true);
+		const issue = run.session.messages.at(-1);
+		if (issue?.role !== "assistant") throw new Error("missing issue");
+		expect(transport.forIssue(issue)?.history).toBe(history);
+		expect(transport.forIssue({ ...issue })).toBeUndefined();
+		transport.invalidate();
+		expect(transport.latest).toBeUndefined();
+	});
+
+	test.each([true, false])(
+		"provenance separates outer result proof from paired history (sidetask %s)",
+		async (sidetask) => {
+			const run = await tracked(sidetask);
+			const store = run.session.sessionManager;
+			const result = (name: string, id: string, paired = true) => {
+				if (paired)
+					store.appendMessage(
+						fauxAssistantMessage([fauxToolCall(name, { secret: "args" }, { id })], { stopReason: "toolUse" }),
+					);
+				return store.appendMessage({
+					role: "toolResult",
+					toolCallId: id,
+					toolName: name,
+					content: [{ type: "text", text: id }],
+					isError: false,
+					details: { private: "details" },
+					timestamp: 1,
+				});
+			};
+			result("read", "unpaired", false);
+			result("bash", "shell");
+			result("powershell", "windows");
+			result("codemode", "script");
+			result("read", "visible");
+			const entryId = result("task_result", "receipt");
+			const target = { entryId, block: 0, toolCallId: "receipt" };
+			run.session.requestProvenance!.watchOuterResult(target);
+			let sent: TranscriptContext | undefined;
+			run.setResponses([
+				(ctx) => {
+					sent = ctx;
+					return fauxAssistantMessage("ok");
+				},
+			]);
+			await run.session.prompt("next");
+			expect(sent?.messages.filter((m) => m.role === "toolResult").map((m) => contentText(m.content))).toEqual([
+				"unpaired",
+				"shell",
+				"windows",
+				"script",
+				"visible",
+				"receipt",
+			]);
+			const snapshot = run.session.requestProvenance!.latest;
+			expect(snapshot?.proof).toEqual({ ...target, sha256: createHash("sha256").update("receipt").digest("hex") });
+			expect(snapshot?.history?.map((b) => b.text)).toEqual(sidetask ? ["visible", "next"] : undefined);
+		},
+	);
+
+	test.each(["delete", "replace", "unpair", "reassign", "remap"])(
+		"proof follows its own surviving block only: %s",
+		async (action) => {
+			const run = await tracked(false, [
+				(pi) => {
+					pi.on("context", async (event) => {
+						if (action === "unpair") return { messages: event.messages.filter((m) => m.role !== "assistant") };
+						if (action === "reassign") {
+							const [other, original] = event.messages.filter((m) => m.role === "assistant");
+							other.content = original.content;
+							return { messages: event.messages.filter((m) => m !== original) };
+						}
+						for (const m of event.messages)
+							if (m.role === "toolResult") {
+								if (action === "delete") m.content.shift();
+								if (action === "replace") m.content[0] = { type: "text", text: "same" };
+								if (action === "remap" && m.content[0].type === "text") {
+									m.content[0].text = "redacted";
+									m.content.reverse();
+								}
+							}
+					});
+				},
+			]);
+			const store = run.session.sessionManager;
+			const call = fauxToolCall("codemode", {});
+			if (action === "reassign")
+				store.appendMessage(fauxAssistantMessage([fauxToolCall("read", {})], { stopReason: "toolUse" }));
+			store.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+			const entryId = store.appendMessage({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				isError: false,
+				content: [
+					{ type: "text", text: "same" },
+					{ type: "text", text: "same" },
+				],
+				timestamp: 1,
+			});
+			const transport = run.session.requestProvenance!;
+			transport.watchOuterResult({ entryId, block: 0, toolCallId: call.id });
+			let text: string | undefined;
+			run.setResponses([
+				(ctx) => {
+					const result = ctx.messages.find((m) => m.role === "toolResult");
+					text = result && contentText(result.content);
+					return fauxAssistantMessage("done");
+				},
+			]);
+			await run.session.prompt("next");
+			expect(text).toContain("same");
+			expect(transport.latest?.history).toBeUndefined();
+			expect(transport.latest?.proof?.sha256).toEqual(
+				action === "remap" ? createHash("sha256").update("redacted").digest("hex") : undefined,
+			);
+		},
+	);
+
+	test("provenance excludes the current batch and binds only the issuing request", async () => {
+		const run = await tracked();
+		const sent: TranscriptContext[] = [];
+		run.setResponses([
+			(ctx) => {
+				sent.push(ctx);
+				return fauxAssistantMessage([fauxToolCall("ls", {})], { stopReason: "toolUse" });
+			},
+			(ctx) => {
+				sent.push(ctx);
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await run.session.prompt("list");
+		expect(sent[1].messages.at(-1)).toMatchObject({ role: "toolResult", toolName: "ls", isError: false });
+		expect(run.session.requestProvenance!.latest?.history?.map((b) => b.text)).toEqual(["list"]);
+	});
+
+	test.each([
+		"mapping",
+		"block",
+		"throw",
+		"system throw",
+		"payload",
+		"converter",
+		"custom payload",
+		"duplicate",
+		"role",
+	])("provenance refuses %s without repeating hooks", async (kind) => {
+		let count = 0;
+		const run = await tracked(true, [
+			(pi) => {
+				pi.on("context", async (event) => {
+					count++;
+					if (kind === "mapping") return { messages: structuredClone(event.messages) };
+					if (kind === "duplicate") return { messages: [...event.messages, ...event.messages] };
+					if (kind === "role") Object.assign(event.messages[0], { role: "custom" });
+					if (kind === "block")
+						for (const message of event.messages)
+							if (message.role === "user") message.content = [{ type: "text", text: "replacement" }];
+					if (kind === "throw") throw new Error("context failed");
+				});
+				if (kind === "system throw")
+					pi.on("context_with_system", async () => {
+						throw new Error("system failed");
+					});
+				if (kind === "payload") pi.on("before_provider_request", async () => ({ payload: {} }));
+			},
+		]);
+		const agent = run.session.agent;
+		const convert = agent.convertToLlm;
+		if (kind === "converter") agent.convertToLlm = (messages) => convert(messages);
+		if (kind === "custom payload") agent.onPayload = async () => ({});
+		run.setResponses([fauxAssistantMessage("ok")]);
+		await run.session.prompt("input");
+		expect(count).toBe(1);
+		expect(run.getPendingResponseCount()).toBe(0);
+		expect(run.session.requestProvenance!.latest).toBeUndefined();
+	});
+
+	bothModes("%s skips provenance without effective task features", async (mode) => {
+		const run = await start({ mode });
+		expect(run.session.requestProvenance).toBeUndefined();
+	});
+
 	test.each(["print", "json", "worker"] as const)(
 		"%s rejects mode commands before prompting",
 		async (subagentHost) => {

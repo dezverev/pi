@@ -124,6 +124,7 @@ import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
+import { RequestProvenance } from "./request-provenance.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
@@ -443,6 +444,11 @@ export class AgentSession {
 	private readonly workerTaskContext?: TaskContext;
 	private _effectiveSubagentExecution: SubagentExecutionSnapshot;
 	private _taskManager?: SubagentTaskManager;
+	private _requestProvenance?: RequestProvenance;
+	/** @internal SDK request transport and issuing-turn lookup. */
+	get requestProvenance(): RequestProvenance | undefined {
+		return this._requestProvenance;
+	}
 	private _foreground?: ForegroundDispatch;
 	private _movementLease?: SessionMovementLease;
 	private _ownerEpoch = 0;
@@ -642,6 +648,11 @@ export class AgentSession {
 
 	private _newTaskManager(snapshot: SubagentExecutionSnapshot): SubagentTaskManager {
 		const { SubagentTaskManager } = loadManaged();
+		this._requestProvenance?.invalidate();
+		this._requestProvenance =
+			snapshot.tasks.sidetask || snapshot.tasks.backgroundExecution
+				? new RequestProvenance(snapshot.tasks)
+				: undefined;
 		return new SubagentTaskManager(
 			this.sessionId,
 			++this._ownerEpoch,
@@ -969,6 +980,8 @@ export class AgentSession {
 			this._failedResponse = undefined;
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
+				if (previousPrepareRequest) this._requestProvenance?.invalidate();
+				else this._requestProvenance?.begin(projection);
 				const canonicalContext = {
 					...request.context,
 					messages: projection.messages,
@@ -1614,6 +1627,7 @@ export class AgentSession {
 					this._preflightsDrained = resolve;
 				})
 			: undefined;
+		this._requestProvenance?.invalidate();
 		const tasks = this._taskManager?.shutdown();
 		const warming = this._cacheWarmer?.drain();
 		this._abortForDisposal();
@@ -4442,6 +4456,8 @@ export class AgentSession {
 				if (this._movementLease) await this._cacheWarmer?.drain();
 				this._assertOpen();
 				gate?.release(true);
+				this._requestProvenance?.invalidate();
+				this._requestProvenance = undefined;
 				this._taskManager = candidate.mode === "managed" ? this._newTaskManager(candidate) : undefined;
 				const publish = this._taskManager?.fence();
 				await options?.beforeTeardown?.();

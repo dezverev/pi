@@ -1318,9 +1318,13 @@ export class ExtensionRunner {
 	 * only and Pi restores the prompt and tool state after each; `context_with_system`
 	 * handlers then see the full transcript and their output is used as returned.
 	 */
-	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
+	async emitContext(
+		messages: AgentMessage[],
+		observer?: { cloned(messages: AgentMessage[]): void; failed(): void },
+	): Promise<AgentMessage[]> {
 		const ctx = this.createContext();
 		let currentMessages = structuredClone(messages);
+		observer?.cloned(currentMessages);
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "context")) {
 			for (const handler of handlers) {
@@ -1337,6 +1341,7 @@ export class ExtensionRunner {
 					if (!returned) continue;
 					currentMessages = restoreSystemMessages(currentMessages, visibleSnapshot, returned);
 				} catch (err) {
+					observer?.failed();
 					const message = err instanceof Error ? err.message : String(err);
 					const stack = err instanceof Error ? err.stack : undefined;
 					this.emitError({
@@ -1359,6 +1364,7 @@ export class ExtensionRunner {
 					// Providers read the prompt and initial tools from the leading system message.
 					// Losing it is never intended; report it but honor the handler's output.
 					if (hadLeadingSystemMessage && currentMessages[0]?.role !== "system") {
+						observer?.failed();
 						this.emitError({
 							extensionPath: ext.path,
 							event: "context_with_system",
@@ -1368,6 +1374,7 @@ export class ExtensionRunner {
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);
 					const stack = err instanceof Error ? err.stack : undefined;
+					observer?.failed();
 					this.emitError({
 						extensionPath: ext.path,
 						event: "context_with_system",

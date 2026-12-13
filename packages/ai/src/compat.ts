@@ -190,6 +190,14 @@ const BUILTIN_APIS: [Api, ProviderStreams][] = [
 	["pi-messages", piMessagesApi()],
 ];
 
+const builtinCompletions = new WeakSet<ApiStreamSimpleFunction>();
+
+/** Return the actual built-in dispatch, never a same-label replacement or mutated registry entry. */
+export function trustedOpenAICompletions(): ApiStreamSimpleFunction | undefined {
+	const dispatch = getApiProvider("openai-completions")?.streamSimple;
+	return dispatch && builtinCompletions.has(dispatch) ? dispatch : undefined;
+}
+
 const builtinApiProviderInstances = new Map<Api, ReturnType<typeof getApiProvider>>();
 
 /**
@@ -201,6 +209,7 @@ export function registerBuiltInApiProviders(): void {
 	for (const [api, streams] of BUILTIN_APIS) {
 		if (!getApiProvider(api)) {
 			registerApiProvider({ api, stream: streams.stream, streamSimple: streams.streamSimple });
+			if (api === "openai-completions") builtinCompletions.add(getApiProvider(api)!.streamSimple);
 		}
 		builtinApiProviderInstances.set(api, getApiProvider(api));
 	}
