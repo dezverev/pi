@@ -1366,3 +1366,29 @@ Complementary existing tests in the changed suite: live scout model/progress and
 2026-12-13 11:39 UTC — Unified manual precheck before reserve, no issuer fallback; added enabled queue, no command history and direct legacy rollback with dormant preference assertions. Final checks next.
 <!-- implementationsubagent-confidence:7e728ef7-ca05-4f51-89da-6b9b54893d83:final:93% -->
 2026-12-13 11:39 UTC — Completed 4a dispatch. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two); packages/coding-agent Vitest sidetask-selected, settings-selector, suite/agent-session-subagents and rpc-prompt-response-semantics passed 430, one optional skip. Loopback, real codemode and session tests verified foreground/background, issuer and manual cutoff, denial, cancellation, redaction, rollback and legacy baseline; no standalone hosts or paid calls. Nine sources, two tests above and ledger only. No deviations or blockers. Docs and release checks separate.
+
+## Final review — inherited codemode source authorization
+<!-- implementationsubagent-confidence:a31a420d-8fba-4e79-8707-0d68715d0812:initial:92% -->
+2026-12-13 11:48 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing native script and task keys cover both hosts; loopback rewrite fixture and isolated checks available. No blockers.
+<!-- implementationsubagent-confidence:a31a420d-8fba-4e79-8707-0d68715d0812:milestone-1:91% -->
+2026-12-13 11:50 UTC — `packages/coding-agent/test/sidetask-selected.test.ts` loopback regression before fix: ten selected cases sent three requests instead of two; six launcher assertions expected internal error but codemode reports task_start (error); five passed. Adjust assertion and enable shared source guard.
+<!-- implementationsubagent-confidence:a31a420d-8fba-4e79-8707-0d68715d0812:milestone-2:94% -->
+2026-12-13 11:50 UTC — `packages/coding-agent/src/{core/agent-session,extensions/codemode/identity}.ts` bind inherited source whenever managed sidetask is enabled. Corrected launcher assertion. Loopback subset 33/33 including native success, injection, redirect and fake executor denial. Root and full pair next.
+<!-- implementationsubagent-confidence:a31a420d-8fba-4e79-8707-0d68715d0812:milestone-3:94% -->
+2026-12-13 11:51 UTC — Isolated root `npm run check` passed (formatted one file). Final post-format focused pair next.
+<!-- implementationsubagent-confidence:a31a420d-8fba-4e79-8707-0d68715d0812:final:96% -->
+2026-12-13 11:51 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root check passed; packages/coding-agent Vitest sidetask-selected and suite/agent-session-subagents 406 passed, one skipped. Loopback verified no target hook, admission or worker sends on injected requests and valid direct/native inheritance with both settings. Two sources, test above and ledger only. No deviations, blockers or remaining work for this piece.
+
+## Final review — Actual delivery dispatch
+<!-- implementationsubagent-confidence:90fe6b25-5424-42cd-ad63-87b8b5539f4f:initial:89% -->
+2026-12-13 11:55 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Pin builtin and faux identities at creation, gate snapshot at actual composed dispatch. Session and RPC fixtures plus isolated checks available.
+<!-- implementationsubagent-confidence:90fe6b25-5424-42cd-ad63-87b8b5539f4f:milestone-1:88% -->
+2026-12-13 11:57 UTC — `packages/ai/src/compat.ts` and `packages/coding-agent/src/core/{model-runtime,provider-composer}.ts` pin original implementations and observe lazy selection. Next preserve physical dispatch through virtual catalog wrappers and exercise replacements and real RPC faux sends.
+<!-- implementationsubagent-confidence:90fe6b25-5424-42cd-ad63-87b8b5539f4f:milestone-2:91% -->
+2026-12-13 11:59 UTC — Added physical wrapper pinning, `core/sdk.ts` dispatch requirement, `test/{suite/agent-session-subagents,rpc-prompt-response-semantics}.test.ts` dropping-provider cases and real faux RPC. Isolated subset 10/10 passed incl implementation fence. Root check next.
+<!-- implementationsubagent-confidence:90fe6b25-5424-42cd-ad63-87b8b5539f4f:milestone-3:92% -->
+2026-12-13 12:01 UTC — Isolated root npm run check passed (formatted four); supplied Vitest four suites 452 passed, one optional skip. Add explicit post-launch goal denial and final delegate guards before rechecking.
+<!-- implementationsubagent-confidence:90fe6b25-5424-42cd-ad63-87b8b5539f4f:milestone-4:93% -->
+2026-12-13 12:02 UTC — SDK checks pinned function identity via runtime; goal switch after real task_start denies review. Isolated goal and fence subset passed 15/15. Added native and re-registration checks in `test/inherited-destination.test.ts`. Final validation next.
+<!-- implementationsubagent-confidence:90fe6b25-5424-42cd-ad63-87b8b5539f4f:final:94% -->
+2026-12-13 12:03 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two); packages/coding-agent Vitest suite/agent-session-subagents, inherited-destination, sidetask-selected, rpc-prompt-response-semantics 453 passed, one optional skip. Registry/native/extension drops, goal and fence, native identity, real faux, loopback and legacy verified. Four sources, three tests above and ledger only; no paid calls, builds, deviations, blockers or remaining work.

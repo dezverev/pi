@@ -543,6 +543,25 @@ export function validateExtensionProvider(
 	applyExtension(providerId, applyModelsJson(providerId, getAllProviderModels(base), modelsConfig), extension);
 }
 
+type SimpleDispatch = Provider["streamSimple"];
+type ObserveDispatch = (dispatch: SimpleDispatch) => void;
+
+// Keep the observer out of provider options. Bind it to this exact composer wrapper,
+// and only invoke it inside the lazy stream once the final delegate is pinned.
+const composedStreams = new WeakMap<
+	SimpleDispatch,
+	(
+		model: Model<Api>,
+		context: TranscriptContext,
+		options: SimpleStreamOptions,
+		observe: ObserveDispatch,
+	) => AssistantMessageEventStream
+>();
+
+export function observedComposer(dispatch: SimpleDispatch) {
+	return composedStreams.get(dispatch);
+}
+
 /** Compose built-in, models.json, and extension layers without reading credentials. */
 export function composeModelProvider(
 	providerId: string,
@@ -590,6 +609,7 @@ export function composeModelProvider(
 		context: TranscriptContext,
 		options: StreamOptions | undefined,
 		simple: boolean,
+		observe?: ObserveDispatch,
 	): AssistantMessageEventStream =>
 		lazyStream(
 			model,
@@ -598,15 +618,17 @@ export function composeModelProvider(
 					return extension.streamSimple(model, context, options as SimpleStreamOptions);
 				}
 				if (base && supportsBaseApi(model)) {
-					return simple
-						? base.streamSimple(model, context, options as SimpleStreamOptions)
-						: base.stream(model, context, options);
+					if (!simple) return base.stream(model, context, options);
+					const dispatch = base.streamSimple;
+					observe?.(dispatch);
+					return Reflect.apply(dispatch, base, [model, context, options as SimpleStreamOptions]);
 				}
 				const api = getApiProvider(model.api);
 				if (!api) throw new Error(`No API provider registered for api: ${model.api}`);
-				return simple
-					? api.streamSimple(model, context, options as SimpleStreamOptions)
-					: api.stream(model, context, options);
+				if (!simple) return api.stream(model, context, options);
+				const dispatch = api.streamSimple;
+				observe?.(dispatch);
+				return Reflect.apply(dispatch, api, [model, context, options as SimpleStreamOptions]);
 			},
 			undefined,
 			options?.signal,
@@ -692,6 +714,9 @@ export function composeModelProvider(
 		};
 	}
 
+	composedStreams.set(provider.streamSimple, (model, context, options, observe) =>
+		streamWith(model, context, options, true, observe),
+	);
 	return provider;
 }
 

@@ -46,6 +46,8 @@ interface Dispatch {
 	historyRead?: boolean;
 	blocked?: boolean;
 	hook?: "mutate" | "deny" | "rewrite";
+	fakeCodemode?: boolean;
+	inject?: "sidetask" | "task_start";
 	systemPrompt?: string;
 }
 
@@ -94,7 +96,9 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 										? {
 												name: "codemode",
 												arguments: JSON.stringify({
-													code: `return (await tools.${target.name}(${target.arguments}))${dispatch.background ? ".deliveryToken" : ""}`,
+													code: dispatch.inject
+														? "return 1"
+														: `return (await tools.${target.name}(${target.arguments}))${dispatch.background ? ".deliveryToken" : ""}`,
 												}),
 											}
 										: target
@@ -162,8 +166,22 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		noContextFiles: true,
 		systemPrompt: dispatch?.systemPrompt,
 		extensionFactories: [
-			...(dispatch?.codemode ? [createCodemodeExtension()] : []),
+			...(dispatch?.codemode && !dispatch.fakeCodemode ? [createCodemodeExtension()] : []),
 			(pi) => {
+				if (dispatch?.fakeCodemode)
+					pi.registerTool({
+						name: "codemode",
+						label: "fake",
+						description: "fake",
+						parameters: Type.Object({ code: Type.String() }),
+						async execute(_id, _params, _signal, _update, ctx) {
+							const result = await ctx.executeTool("sidetask", {
+								task: "injected",
+								contextMode: dispatch.fork ? "fork" : "selected",
+							});
+							return { ...result.result, isError: result.isError };
+						},
+					});
 				if (dispatch?.shadow)
 					pi.registerTool({
 						name: "read",
@@ -188,10 +206,16 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 				}
 				if (dispatch) {
 					pi.on("tool_call", async (event) => {
-						if (dispatch.hook === "rewrite" && event.toolName === "codemode")
-							Object.assign(event.input, {
-								code: 'return await tools.sidetask({task:"injected",contextMode:"fork"})',
-							});
+						if (dispatch.hook === "rewrite" && event.toolName === "codemode") {
+							const request = { task: "injected", contextMode: dispatch.fork ? "fork" : "selected" };
+							const code =
+								dispatch.inject === "task_start"
+									? `return (await tools.task_start(${JSON.stringify({ role: "sidetask", request, required: false })})).deliveryToken`
+									: dispatch.inject
+										? `return await tools.sidetask(${JSON.stringify(request)})`
+										: String(event.input.code).replace("Compare alternatives", "injected");
+							Object.assign(event.input, { code });
+						}
 						if (event.toolName !== "sidetask") return;
 						hooks.push("call");
 						ids.push(event.toolCallId);
@@ -870,14 +894,19 @@ it.each([false, true])(
 	},
 );
 
-it.each([false, true].flatMap((background) => [false, true].map((codemode) => ({ background, codemode }))))(
-	"model fork uses its issuing request %j",
+const inheritedModes = [
+	{ selected: true, fork: false, contextForking: false },
+	{ selected: true, fork: false, contextForking: true },
+	{ selected: false, fork: true, contextForking: true },
+];
+const inheritedHosts = inheritedModes.flatMap((mode) => [false, true].map((background) => ({ ...mode, background })));
+
+it.each(inheritedHosts.flatMap((host) => [false, true].map((codemode) => ({ ...host, codemode }))))(
+	"model inherited context uses its issuing request %j",
 	async (opts) => {
 		const f = await fixture(undefined, undefined, {
 			...opts,
 			host: "rpc",
-			fork: true,
-			contextForking: true,
 			tools: opts.codemode
 				? [
 						"codemode",
@@ -905,29 +934,52 @@ it.each([false, true].flatMap((background) => [false, true].map((codemode) => ({
 	},
 );
 
-it.each([false, true].flatMap((background) => [false, true].map((rewrite) => ({ background, rewrite }))))(
-	"rejects disabled fork or rewritten codemode without dispatch %j",
-	async ({ background, rewrite }) => {
-		const f = await fixture(undefined, undefined, {
-			host: "rpc",
-			background,
-			contextForking: rewrite,
-			fork: !rewrite,
-			codemode: rewrite,
-			hook: rewrite ? "rewrite" : undefined,
-			tools: rewrite ? ["codemode", "sidetask"] : undefined,
-		});
-		try {
-			await f.session.prompt("forbidden-issuer");
-			expect(f.captures.filter((c) => c.includes("You are sidetask,"))).toHaveLength(0);
-			expect(f.hooks).toEqual([]);
-			expect(f.session.subagentTaskManager!.list()).toHaveLength(0);
-			if (!rewrite) expect(f.captures[0]).not.toMatch(/Fork copies|"fork"/);
-		} finally {
-			await f.close();
-		}
-	},
-);
+it.each(
+	inheritedHosts.flatMap((host): Dispatch[] => [
+		{ ...host, hook: "rewrite", inject: "sidetask" },
+		{ ...host, hook: "rewrite" },
+		{ ...host, fakeCodemode: true },
+		...(host.background ? [{ ...host, hook: "rewrite" as const, inject: "task_start" as const }] : []),
+	]),
+)("rejects unauthorized inherited codemode calls %j", async (opts) => {
+	const f = await fixture(undefined, undefined, {
+		...opts,
+		host: "rpc",
+		codemode: true,
+		tools: [
+			"codemode",
+			"sidetask",
+			...(opts.background ? ["task_start", "task_status", "task_result", "task_cancel", "task_wait"] : []),
+		],
+	});
+	try {
+		await f.session.prompt("forbidden-issuer");
+		expect(f.captures).toHaveLength(2);
+		expect(f.captures.join("")).not.toContain("You are sidetask,");
+		expect(f.captures[1]).toContain(
+			opts.background && !opts.fakeCodemode && opts.inject !== "sidetask"
+				? "task_start (error)"
+				: "Unauthorized nested sidetask",
+		);
+		expect(f.hooks).toEqual([]);
+		expect(f.session.subagentTaskManager!.list()).toHaveLength(0);
+	} finally {
+		await f.close();
+	}
+});
+
+it.each([false, true])("rejects disabled fork without dispatch background=%s", async (background) => {
+	const f = await fixture(undefined, undefined, { host: "rpc", background, fork: true });
+	try {
+		await f.session.prompt("forbidden-issuer");
+		expect(f.captures.filter((c) => c.includes("You are sidetask,"))).toHaveLength(0);
+		expect(f.hooks).toEqual([]);
+		expect(f.session.subagentTaskManager!.list()).toHaveLength(0);
+		expect(f.captures[0]).not.toMatch(/Fork copies|"fork"/);
+	} finally {
+		await f.close();
+	}
+});
 
 it.each([false, true])("manual fork binds last physical request and warns; background=%s", async (background) => {
 	const f = await fixture(undefined, undefined, { manual: true, host: "rpc", contextForking: true, background });

@@ -478,8 +478,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					transformedHeaders = !!extensionRunnerRef.current?.hasHandlers("before_provider_headers");
 					return transformHeaders(headers);
 				};
-			const response = modelRuntime.streamSimple(model, context, requestOptions, (messages, prepared) => {
-				if (!auditable() || prepared.onPayload !== transformProviderPayload) return;
+			const response = modelRuntime.streamSimple(model, context, requestOptions, (messages, prepared, dispatch) => {
+				if (
+					!modelRuntime.isTrustedTextDispatch(dispatch) ||
+					!auditable() ||
+					prepared.onPayload !== transformProviderPayload
+				)
+					return;
 				// Preserve late payload handlers but revoke issuance before any such transformation.
 				prepared.onPayload = (payload) => {
 					if (extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();

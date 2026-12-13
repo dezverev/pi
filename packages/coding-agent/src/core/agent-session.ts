@@ -58,7 +58,7 @@ import {
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
-import { bindForkSource, bindTaskTransport, isCodemodeExecutor } from "../extensions/codemode/identity.ts";
+import { bindInheritedSource, bindTaskTransport, isCodemodeExecutor } from "../extensions/codemode/identity.ts";
 import { showSubagentModelPicker } from "../modes/interactive/components/subagent-model-selector.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
@@ -590,7 +590,7 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _manualSidetask?: AbortController;
-	private _forkScripts?: WeakMap<AssistantMessage, Set<string>>;
+	private _inheritedScripts?: WeakMap<AssistantMessage, Set<string>>;
 	private _manualFork?: { assistant?: AssistantMessage; issued: IssuedContext };
 	private _queueInputsInFlight = 0;
 	private _promptPreflightCount = 0;
@@ -1108,21 +1108,21 @@ export class AgentSession {
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
 		const { toolCall, args, assistantMessage } = context;
-		if (this._forkScripts) {
+		if (this._inheritedScripts) {
 			if (
 				parentToolCallId !== undefined &&
 				toolCall.name === "sidetask" &&
 				args &&
 				typeof args === "object" &&
 				"contextMode" in args &&
-				args.contextMode === "fork"
+				(args.contextMode === "selected" || args.contextMode === "fork")
 			) {
 				const key = this._taskBatches?.get(assistantMessage)?.get(parentToolCallId);
 				if (
 					!(key?.nested && key.authorized && !key.closed) &&
-					!this._forkScripts.get(assistantMessage)?.has(parentToolCallId)
+					!this._inheritedScripts.get(assistantMessage)?.has(parentToolCallId)
 				)
-					throw new Error("Unauthorized nested sidetask fork");
+					throw new Error(`Unauthorized nested sidetask ${args.contextMode}`);
 			}
 			if (
 				!this._taskTools &&
@@ -1139,9 +1139,9 @@ export class AgentSession {
 					isCodemodeExecutor(executor) &&
 					assistantMessage.content.filter((b) => b.type === "toolCall" && b.id === id).length === 1
 				) {
-					const scripts = this._forkScripts.get(assistantMessage) ?? new Set<string>();
-					this._forkScripts.set(assistantMessage, scripts);
-					bindForkSource(args, (outerId, source) => {
+					const scripts = this._inheritedScripts.get(assistantMessage) ?? new Set<string>();
+					this._inheritedScripts.set(assistantMessage, scripts);
+					bindInheritedSource(args, (outerId, source) => {
 						if (outerId === id && source === original && toolCall.arguments.code === original) scripts.add(id);
 					});
 				}
@@ -1181,7 +1181,7 @@ export class AgentSession {
 		const { toolCall, assistantMessage } = context;
 		const tools = this._taskTools;
 		const key = this._taskBatches?.get(assistantMessage)?.get(parentToolCallId ?? toolCall.id);
-		if (parentToolCallId === undefined) this._forkScripts?.get(assistantMessage)?.delete(toolCall.id);
+		if (parentToolCallId === undefined) this._inheritedScripts?.get(assistantMessage)?.delete(toolCall.id);
 		if (key && parentToolCallId === undefined) key.closed = true;
 		try {
 			const filtered = await this._filterToolResult(context, parentToolCallId, !!key);
@@ -5385,7 +5385,7 @@ export class AgentSession {
 				}),
 			) ?? [];
 		if (!candidate.tasks.sidetask || !this._foreground) return controls;
-		if (candidate.tasks.contextForking) this._forkScripts = new WeakMap();
+		this._inheritedScripts = new WeakMap();
 		const registration = this._baseToolDefinitions;
 		return [
 			...controls,
@@ -5433,7 +5433,7 @@ export class AgentSession {
 		if (this._taskTools) this.agent.onInvalidToolCall = undefined;
 		this._taskTools = undefined;
 		this._taskBatches = undefined;
-		this._forkScripts = undefined;
+		this._inheritedScripts = undefined;
 		const autoResizeImages = this.settingsManager.getImageAutoResize();
 		const shellCommandPrefix = this.settingsManager.getShellCommandPrefix();
 		const shellPath = this.settingsManager.getShellPath();

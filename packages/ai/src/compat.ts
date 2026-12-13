@@ -159,10 +159,19 @@ function clearApiProviders(): void {
 	apiProviderRegistry.clear();
 }
 
+// Only wrappers created here around known implementations preserve message provenance.
+// Public registry writes (including same-API replacements) never confer this property.
+const textDispatches = new WeakSet<ApiStreamSimpleFunction>();
+
+export function isTrustedTextDispatch(dispatch: ApiStreamSimpleFunction): boolean {
+	return textDispatches.has(dispatch);
+}
+
 export function registerFauxProvider(options: RegisterFauxProviderOptions = {}): FauxProviderRegistration {
 	const core = createFauxCore(options);
 	const sourceId = `faux-provider-${Math.random().toString(36).slice(2, 10)}`;
 	registerApiProvider({ api: core.api, stream: core.stream, streamSimple: core.streamSimple }, sourceId);
+	textDispatches.add(getApiProvider(core.api)!.streamSimple);
 	return {
 		api: core.api,
 		models: core.models,
@@ -209,6 +218,7 @@ export function registerBuiltInApiProviders(): void {
 	for (const [api, streams] of BUILTIN_APIS) {
 		if (!getApiProvider(api)) {
 			registerApiProvider({ api, stream: streams.stream, streamSimple: streams.streamSimple });
+			textDispatches.add(getApiProvider(api)!.streamSimple);
 			if (api === "openai-completions") builtinCompletions.add(getApiProvider(api)!.streamSimple);
 		}
 		builtinApiProviderInstances.set(api, getApiProvider(api));

@@ -58,7 +58,7 @@ import {
 	type SimpleStreamOptions,
 	type StreamOptions,
 } from "@earendil-works/pi-ai";
-import { trustedOpenAICompletions } from "@earendil-works/pi-ai/compat";
+import { isTrustedTextDispatch, trustedOpenAICompletions } from "@earendil-works/pi-ai/compat";
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
 import { personalizeOpenRouterCatalog } from "@earendil-works/pi-ai/providers/openrouter";
 import {
@@ -80,6 +80,7 @@ import {
 	type CompatibilityRequestConfig,
 	composeModelProvider,
 	configuredRequestAuthStatus,
+	observedComposer,
 	type ProviderConfigInput,
 	resolveCompatibilityRequestConfig,
 	resolveConfiguredModelHeaders,
@@ -216,6 +217,8 @@ export class ModelRuntime implements Models {
 	private readonly models: MutableModels;
 	private readonly credentials: RuntimeCredentials;
 	private readonly defaultBuiltins: ReadonlyMap<string, Provider>;
+	private readonly physicalProviders = new WeakMap<Provider["streamSimple"], Provider>();
+	private readonly builtinStreams = new WeakSet<Provider["streamSimple"]>();
 	private readonly builtins = new Map<string, Provider>();
 	private readonly nativeExtensionProviders = new Map<string, Provider>();
 	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
@@ -250,6 +253,7 @@ export class ModelRuntime implements Models {
 		this.config = config;
 		this.modelsPath = modelsPath;
 		this.modelNetworkEnabled = modelNetworkEnabled;
+		for (const provider of providers) this.builtinStreams.add(provider.streamSimple);
 		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
 		this.models = createModels({ credentials, modelsStore });
@@ -316,14 +320,13 @@ export class ModelRuntime implements Models {
 		for (const providerId of this.config.getProviderIds()) {
 			const config = this.config.getProvider(providerId);
 			if (config?.oauth !== "radius" || !config.baseUrl) continue;
-			this.builtins.set(
-				providerId,
-				builtinProviderCatalog.radiusProvider({
-					id: providerId,
-					name: config.name ?? providerId,
-					gateway: config.baseUrl.replace(/\/v1\/?$/u, ""),
-				}),
-			);
+			const provider = builtinProviderCatalog.radiusProvider({
+				id: providerId,
+				name: config.name ?? providerId,
+				gateway: config.baseUrl.replace(/\/v1\/?$/u, ""),
+			});
+			this.builtinStreams.add(provider.streamSimple);
+			this.builtins.set(providerId, provider);
 		}
 	}
 
@@ -341,8 +344,11 @@ export class ModelRuntime implements Models {
 	private recomposeProvider(providerId: string): Provider | undefined {
 		const provider = this.composeProvider(providerId);
 		const virtualModels = [...(this.virtualModels.get(providerId)?.values() ?? [])].map((entry) => entry.model);
-		if (virtualModels.length > 0) this.models.setProvider(withVirtualModels(providerId, provider, virtualModels));
-		else if (provider) this.models.setProvider(provider);
+		if (virtualModels.length > 0) {
+			const catalog = withVirtualModels(providerId, provider, virtualModels);
+			if (provider) this.physicalProviders.set(catalog.streamSimple, provider);
+			this.models.setProvider(catalog);
+		} else if (provider) this.models.setProvider(provider);
 		else this.models.deleteProvider(providerId);
 		return provider;
 	}
@@ -944,11 +950,20 @@ export class ModelRuntime implements Models {
 		return dispatch;
 	}
 
+	/** Text mapping is independent of destination trust and provider names. */
+	isTrustedTextDispatch(dispatch: Provider["streamSimple"]): boolean {
+		return this.builtinStreams.has(dispatch) || isTrustedTextDispatch(dispatch);
+	}
+
 	streamSimple(
 		model: Model<Api>,
 		context: Context,
 		options?: ModelsSimpleStreamOptions,
-		beforeSend?: (messages: Message[], options: SimpleStreamOptions) => RequestSnapshot | undefined,
+		beforeSend?: (
+			messages: Message[],
+			options: SimpleStreamOptions,
+			dispatch: Provider["streamSimple"],
+		) => RequestSnapshot | undefined,
 	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
 		if (isVirtualModel(model)) {
@@ -994,17 +1009,27 @@ export class ModelRuntime implements Models {
 							return payload;
 						};
 				}
-				const snapshot = beforeSend?.(transcript.messages, request);
-				if (
-					snapshot &&
-					prepared.provider === this.models.getProvider(prepared.model.provider) &&
-					options?.apiKey === undefined &&
-					!options?.env
-				) {
-					const dispatch = this.verifiedDispatch(snapshot, prepared.model, prepared.authSource, request, false);
-					if (dispatch) return dispatch(prepared.model, transcript, request);
-				}
-				return prepared.provider.streamSimple(prepared.model, transcript, request);
+				if (!beforeSend || request.fetch)
+					return prepared.provider.streamSimple(prepared.model, transcript, request);
+				const observe = (dispatch: Provider["streamSimple"]) => {
+					if (prepared.provider !== this.models.getProvider(prepared.model.provider)) return;
+					const snapshot = beforeSend(transcript.messages, request, dispatch);
+					// Inheritance additionally requires destination binding at each fetch.
+					if (
+						snapshot &&
+						dispatch === trustedOpenAICompletions() &&
+						options?.apiKey === undefined &&
+						!options?.env
+					)
+						this.verifiedDispatch(snapshot, prepared.model, prepared.authSource, request, false);
+				};
+				const entry = prepared.provider.streamSimple;
+				const physical = this.physicalProviders.get(entry);
+				const dispatch = physical ? physical.streamSimple : entry;
+				const composed = observedComposer(dispatch);
+				if (composed) return composed(prepared.model, transcript, request, observe);
+				observe(dispatch);
+				return Reflect.apply(dispatch, physical ?? prepared.provider, [prepared.model, transcript, request]);
 			},
 			undefined,
 			options?.signal,

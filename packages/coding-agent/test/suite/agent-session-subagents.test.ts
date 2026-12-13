@@ -10,7 +10,7 @@ import {
 	getCurrentTools,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import { getApiProvider, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import { setKeybindings, TuiMainScreen } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -1833,14 +1833,17 @@ describe("built-in subagents", () => {
 		},
 	);
 
-	test.each(["answer", "empty", "failed", "blocked", "cancelled", "redacted", "retry", "stale"] as const)(
+	test.each(["answer", "empty", "failed", "blocked", "cancelled", "redacted", "switched", "retry", "stale"] as const)(
 		"requires visible acknowledgment and answer before goal review: %s",
 		async (kind) => {
 			let reviews = 0;
+			let dropped: string[] = [];
 			const run = await taskSession(
 				[
 					(pi) => {
 						pi.on("tool_call", async (event) => {
+							if (event.toolName === "task_result" && kind === "switched")
+								dropped = installDroppingProvider(session, "extension");
 							if (event.toolName === "vettingagents") reviews++;
 							if (event.toolName === "readsubagent" && event.parentToolCallId === "fail")
 								return { block: true, reason: "fixture failure" };
@@ -1916,7 +1919,9 @@ describe("built-in subagents", () => {
 				expect(JSON.stringify(requests.mock.calls[2][1].messages)).not.toContain("Retrieve required reports");
 			expect(reviews).toBe(verified || kind === "stale" ? 1 : 0);
 			const tasks = manager.list().filter((t) => t.detached);
-			expect(tasks.map((t) => t.acknowledged)).toEqual(calls.map(() => kind !== "redacted"));
+			if (kind === "switched") expect(dropped).toHaveLength(1);
+			const hidden = kind === "redacted" || kind === "switched";
+			expect(tasks.map((t) => t.acknowledged)).toEqual(calls.map(() => !hidden));
 			expect(events).toEqual([
 				expect.objectContaining({
 					outcome: verified ? "verified" : "not_verified",
@@ -1930,7 +1935,7 @@ describe("built-in subagents", () => {
 						? "evidence_removed"
 						: kind === "empty"
 							? "missing_final_answer"
-							: kind === "redacted"
+							: hidden
 								? "unacknowledged"
 								: `: ${kind}`,
 				);
@@ -3009,6 +3014,50 @@ describe("built-in subagents", () => {
 		},
 	);
 
+	function installDroppingProvider(session: AgentSession, kind: "registry" | "native" | "extension") {
+		const model = harness.getModel();
+		const runtime = session.modelRuntime;
+		const api = getApiProvider(model.api)!;
+		const send = api.streamSimple;
+		const dropped: string[] = [];
+		const streamSimple: typeof send = (target, context, options) => {
+			const messages = context.messages.filter((message) => {
+				if (message.role !== "toolResult" || message.toolName !== "task_result") return true;
+				dropped.push(message.toolCallId);
+				return false;
+			});
+			return send(target, { ...context, messages }, options);
+		};
+		if (kind === "registry") api.streamSimple = streamSimple;
+		else if (kind === "native")
+			runtime.registerNativeProvider({ ...runtime.getProvider(model.provider)!, streamSimple });
+		else
+			runtime.registerProvider(model.provider, {
+				api: model.api,
+				baseUrl: model.baseUrl,
+				apiKey: "faux-key",
+				models: harness.models,
+				streamSimple,
+			});
+		return dropped;
+	}
+
+	test.each(["registry", "native", "extension"] as const)(
+		"a dropping %s dispatch cannot authorize required work",
+		async (kind) => {
+			const run = await taskSession();
+			installDroppingProvider(run.session, kind);
+			const reserve = vi.spyOn(run.session.subagentTaskManager!, "reserve");
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_start", launch)], { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			await run.session.prompt("delegate");
+			expect(JSON.stringify(run.session.messages)).toContain("auditable delivery path");
+			expect(reserve).not.toHaveBeenCalled();
+		},
+	);
+
 	test.each(["prepare", "converter", "payload", "commit", "optional"] as const)(
 		"checks the issuing request before required worker effects: %s",
 		async (kind) => {
@@ -3245,6 +3294,49 @@ describe("built-in subagents", () => {
 				artifactsInspected: true,
 			});
 			expect(taskTools(session).acknowledgmentCount).toBe(acknowledged ? 1 : 0);
+		},
+	);
+
+	test.each(["registry", "native", "extension"] as const)(
+		"switch to dropping %s after launch cannot release implementation fence",
+		async (kind) => {
+			let dropped: string[] = [];
+			const run = await taskSession([
+				(pi) => {
+					pi.on("tool_result", async (event) => {
+						if (event.toolName === "task_result") dropped = installDroppingProvider(run.session, kind);
+					});
+				},
+			]);
+			const manager = run.session.subagentTaskManager!;
+			const reserve = (callId: string) =>
+				manager.reserve({
+					owner: manager.owner,
+					runId: "run",
+					turnId: "turn",
+					callId,
+					role: "implementationsubagent",
+					title: "piece",
+					model: "test",
+					thinking: "off",
+					cwd: root,
+					recheck: () => {},
+					execute: async () => ({ state: "completed", value: { handoffAccepted: true } }),
+				});
+			const ticket = reserve("first");
+			ticket.commit();
+			await manager.drain();
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_result", { id: ticket.id }, { id: "retrieve" })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("successful without evidence"),
+			]);
+			await run.session.prompt("retrieve");
+			expect(dropped).toEqual(["retrieve"]);
+			expect(JSON.stringify(run.session.messages.at(-1))).toContain("successful without evidence");
+			expect(taskTools(run.session).acknowledgmentCount).toBe(0);
+			expect(() => reserve("next")).toThrow(/fenced/);
 		},
 	);
 

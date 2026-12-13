@@ -73,6 +73,12 @@ it("binds inherited requests to the issuing SDK send, including retries and redi
 		const runtimeOptions = { modelsPath, authPath: join(root, "auth.json"), allowModelNetwork: false };
 		const runtime = await ModelRuntime.create(runtimeOptions);
 		const model = runtime.getPhysicalModel("localtest", "local")!;
+		// Native providers are trusted by their original implementation, not the provider object or API.
+		const native = runtime.getProvider("openai")!;
+		expect(runtime.isTrustedTextDispatch(native.streamSimple)).toBe(true);
+		const wrapped = vi.spyOn(native, "streamSimple");
+		expect(runtime.isTrustedTextDispatch(native.streamSimple)).toBe(false);
+		wrapped.mockRestore();
 		const settingsManager = SettingsManager.inMemory({
 			subagentExecutionMode: "managed",
 			subagentTasks: { sidetask: true },
@@ -206,6 +212,7 @@ it("binds inherited requests to the issuing SDK send, including retries and redi
 			onRetry = () => registerApiProvider({ api: "openai-completions", stream: api.stream, streamSimple: handler });
 			await deny(send({ maxRetries: 1 }));
 			registerBuiltInApiProviders(); // Must not bless an existing override.
+			expect(runtime.isTrustedTextDispatch(getApiProvider("openai-completions")!.streamSimple)).toBe(false);
 			await deny(send());
 			resetApiProviders(); // Even a fresh built-in is a different dispatch identity.
 			await deny(send());

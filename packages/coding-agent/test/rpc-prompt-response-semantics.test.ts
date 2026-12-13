@@ -3,11 +3,13 @@ import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import {
 	type AssistantMessage,
 	createAssistantMessageEventStream,
 	getModel,
 	type Model,
+	registerFauxProvider,
 } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
@@ -106,7 +108,8 @@ async function createRuntimeHost(options: {
 	const tempDir = join(tmpdir(), `pi-rpc-prompt-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 	mkdirSync(tempDir, { recursive: true });
 
-	const model = options.model ?? getModel("anthropic", "claude-sonnet-4-5");
+	const faux = options.launch ? registerFauxProvider() : undefined;
+	const model = faux?.getModel() ?? options.model ?? getModel("anthropic", "claude-sonnet-4-5");
 	if (!model) {
 		throw new Error("Test model not found");
 	}
@@ -120,17 +123,7 @@ async function createRuntimeHost(options: {
 				await options.parentGate;
 				const message = createAssistantMessage("done");
 				requests++;
-				if (options.launch && requests === 1) {
-					message.content = [
-						{
-							type: "toolCall",
-							name: "task_start",
-							id: "launch",
-							arguments: { role: "sidetask", request: { task: "compare" }, required: true },
-						},
-					];
-					message.stopReason = "toolUse";
-				} else if (options.poll && requests <= 2) {
+				if (options.poll && requests <= 2) {
 					message.content = [{ type: "toolCall", name: "task_status", id: `poll-${requests}`, arguments: {} }];
 					message.stopReason = "toolUse";
 				}
@@ -168,11 +161,27 @@ async function createRuntimeHost(options: {
 		resourceLoader: createTestResourceLoader({ extensionsResult: options.extensionsResult }),
 	};
 	// Required launches need the SDK's audited projection, conversion and send boundary.
-	if (options.launch)
-		vi.spyOn(config.modelRuntime, "streamSimple").mockImplementation((_model, context, request, beforeSend) => {
-			beforeSend?.(context.messages, request ?? {});
-			return streamFn();
+	if (faux) {
+		config.modelRuntime.registerProvider(model.provider, {
+			api: faux.api,
+			baseUrl: model.baseUrl,
+			apiKey: "test-key",
+			models: faux.models,
 		});
+		faux.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"task_start",
+						{ role: "sidetask", request: { task: "compare" }, required: true },
+						{ id: "launch" },
+					),
+				],
+				{ stopReason: "toolUse" },
+			),
+			...Array.from({ length: 4 }, () => fauxAssistantMessage("done")),
+		]);
+	}
 	const session = options.launch
 		? (await createAgentSession({ ...config, model, tools, agentDir: tempDir })).session
 		: new AgentSession({
@@ -203,6 +212,7 @@ async function createRuntimeHost(options: {
 				// ignore test cleanup failures
 			}
 			session.dispose();
+			faux?.unregister();
 			if (existsSync(tempDir)) {
 				rmSync(tempDir, { recursive: true });
 			}
