@@ -515,6 +515,45 @@
       "description": "Load implementationsubagent at startup and on /reload. Agent-directory setting only.",
       "default": true
     },
+    "subagentExecutionMode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "legacy"
+        },
+        {
+          "type": "string",
+          "const": "managed"
+        }
+      ],
+      "description": "Subagent execution mode. Agent-directory setting only.",
+      "default": "legacy"
+    },
+    "subagentTasks": {
+      "type": "object",
+      "properties": {
+        "sidetask": {
+          "type": "boolean",
+          "default": false
+        },
+        "backgroundExecution": {
+          "type": "boolean",
+          "default": false
+        },
+        "maxConcurrentTasks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "default": 3
+        },
+        "contextForking": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "description": "Managed task preferences. Agent-directory setting only.",
+      "additionalProperties": false
+    },
     "implementationGuidance": {
       "anyOf": [
         {
