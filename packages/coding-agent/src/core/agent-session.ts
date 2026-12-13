@@ -153,8 +153,10 @@ import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goa
 import { reserveImplementation } from "./subagents/implementation.ts";
 import { createForegroundDispatch, loadManaged } from "./subagents/load-managed.ts";
 import { parseSubagentCommand, subagentArgumentHint, subagentName } from "./subagents/names.ts";
+import { NativeLoadout } from "./subagents/native-loadout.ts";
 import { configureSubagentModel, configureSubagentThinking, describeSubagentProfile } from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
+import type { IssuedContext } from "./subagents/selected-context.ts";
 import type { SubagentTaskManager, TaskContext } from "./subagents/task-manager.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
@@ -449,6 +451,25 @@ export class AgentSession {
 	get requestProvenance(): RequestProvenance | undefined {
 		return this._requestProvenance;
 	}
+
+	/** @internal Pass the issuing assistant for model calls; omit only for the manual cutoff. */
+	getIssuedContext(assistant?: AssistantMessage): IssuedContext | undefined {
+		const provenance = this._requestProvenance;
+		if (!provenance) return;
+		const snapshot = assistant === undefined ? provenance.latest : provenance.forIssue(assistant);
+		const runtime = this._modelRuntime;
+		if (!snapshot?.history || !runtime.issuedForInheritance(snapshot)) return;
+		const isCurrent: IssuedContext["isCurrent"] = (candidate) =>
+			candidate === snapshot &&
+			provenance === this._requestProvenance &&
+			provenance.isCurrent(candidate) &&
+			!this._transitioning &&
+			this._reloadState === "ready" &&
+			!this._shutdownDrain &&
+			!this._disposed;
+		if (isCurrent(snapshot)) return Object.freeze({ snapshot, runtime, isCurrent });
+	}
+
 	private _foreground?: ForegroundDispatch;
 	private _movementLease?: SessionMovementLease;
 	private _ownerEpoch = 0;
@@ -555,6 +576,8 @@ export class AgentSession {
 	 * `setActiveToolsByName()` deactivates a tool or the next agent run starts.
 	 */
 	private _pendingToolNames = new Set<string>();
+	private readonly _nativeLoadout = new NativeLoadout();
+	private readonly _nativeCollisions = new Set<string>();
 	private _usesDefaultTools: boolean;
 	private _defaultToolModifiers: string[];
 	private readonly _excludedToolNames?: readonly string[];
@@ -634,7 +657,7 @@ export class AgentSession {
 
 		if (this._effectiveSubagentExecution.mode === "managed") {
 			this._taskManager = this._newTaskManager(this._effectiveSubagentExecution);
-			this._movementLease = this.sessionManager.acquireMovementLease();
+			this._movementLease = this.sessionManager.acquireMovementLease(() => this._requestProvenance?.invalidate());
 		}
 		try {
 			this._initializeRuntime();
@@ -1806,6 +1829,7 @@ export class AgentSession {
 		// A loadout that deactivates a tool replaces the restored one, whose pending tools are dropped.
 		// One that only adds tools, like activating tool_search, keeps them.
 		const active = new Set(this.getActiveToolNames());
+		this._nativeLoadout.record(this.sessionManager, previous, active);
 		if (previous.some((name) => !active.has(name))) this._pendingToolNames.clear();
 	}
 
@@ -1847,6 +1871,12 @@ export class AgentSession {
 	 */
 	private _isAllowedTool(name: string): boolean {
 		if (this._unloadedSubagents.has(name) || this._excludedTools?.(name)) return false;
+		// Background controls share one feature: never leave a launcher without trusted retrieval.
+		if (this._nativeCollisions.size && this._nativeLoadout.enabled.has(name)) {
+			if (this._nativeCollisions.has(name)) return false;
+			if (name.startsWith("task_") && [...this._nativeCollisions].some((key) => key.startsWith("task_")))
+				return false;
+		}
 		if (!this._allowedTools || this._allowedTools(name)) return true;
 		return !this._allowlistFiltersMcp && isMcpToolName(name);
 	}
@@ -2143,7 +2173,10 @@ export class AgentSession {
 						).includes(name)
 					: (this._allowedTools?.(name) ?? this._initialActiveToolNames.includes(name)));
 			const active = this.getActiveToolNames();
-			const restored = this._applySavedImplementationMode(active, implementationDefault);
+			const restored = this._applySavedImplementationMode(
+				this._reconcileNativeLoadout(active),
+				implementationDefault,
+			);
 			if (restored !== active) this._setActiveTools(restored);
 			return;
 		}
@@ -2168,7 +2201,7 @@ export class AgentSession {
 		// activated when they register. Excluded tools never register, so they are not kept pending.
 		this._pendingToolNames = new Set(names.filter((name) => this._isAllowedTool(name)));
 		// Ignores names that are not registered.
-		this._setActiveTools(this._applySavedImplementationMode(names));
+		this._setActiveTools(this._applySavedImplementationMode(this._reconcileNativeLoadout(names)));
 	}
 
 	// =========================================================================
@@ -3960,6 +3993,7 @@ export class AgentSession {
 		}
 
 		this._applyExtensionBindings(this._extensionRunner);
+		for (const name of this._nativeCollisions) this._reportNativeCollision(name);
 		this._updateImplementationStatus();
 		await this._extensionRunner.emit(this._sessionStartEvent);
 		this._extensionRunner.reportUnhandledMcpServers();
@@ -4188,6 +4222,26 @@ export class AgentSession {
 		);
 	}
 
+	private _reportNativeCollision(name: string): void {
+		this._extensionRunner.emitError({
+			extensionPath: `${BUILTIN_PATH_PREFIX}${name}`,
+			event: "register_tool",
+			error: `Native task tool collision: ${name} is disabled; remove the conflicting registration and reload.`,
+		});
+	}
+
+	private _reconcileNativeLoadout(names: string[]): string[] {
+		return this._nativeLoadout.reconcile(names, this._pendingToolNames, {
+			settings: this.settingsManager,
+			defaults: this._usesDefaultTools,
+			modifiers: this._defaultToolModifiers,
+			initial: this._initialActiveToolNames,
+			allowed: this._allowedTools,
+			registered: (name) => this._toolRegistry.has(name),
+			permitted: (name) => this._isAllowedTool(name),
+		});
+	}
+
 	private _refreshToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
 		// Tools that were already activated on registration. A tool whose exposure changes to
 		// `direct` or `model-only` (for example from `hidden`) is activated like a new tool.
@@ -4198,13 +4252,23 @@ export class AgentSession {
 		const allowedTools = this._allowedTools;
 
 		const registeredTools = this._extensionRunner.getAllRegisteredTools();
-		const allCustomTools = [
+		const candidates = [
 			...registeredTools,
 			...this._customTools.map((definition) => ({
 				definition,
 				sourceInfo: createSyntheticSourceInfo(`<sdk:${definition.name}>`, { source: "sdk" }),
 			})),
-		].filter(
+		];
+		const collisions: string[] = [];
+		for (const {
+			definition: { name },
+		} of candidates) {
+			if (this._nativeLoadout.enabled.has(name) && !this._nativeCollisions.has(name)) {
+				this._nativeCollisions.add(name);
+				collisions.push(name);
+			}
+		}
+		const allCustomTools = candidates.filter(
 			({ definition: { name } }) =>
 				this._isAllowedTool(name) && !(subagentName(name) && this._baseToolDefinitions.has(name)),
 		);
@@ -4288,7 +4352,8 @@ export class AgentSession {
 		// Pending tools that are registered now become active.
 		nextActiveToolNames.push(...this._pendingToolNames);
 
-		this._setActiveTools([...new Set(nextActiveToolNames)]);
+		this._setActiveTools(this._reconcileNativeLoadout([...new Set(nextActiveToolNames)]));
+		for (const name of collisions) this._reportNativeCollision(name);
 	}
 
 	/** Whether activating the tool declares it to the model. */
@@ -4302,11 +4367,46 @@ export class AgentSession {
 		return this._isDeclarable(name) && this._toolDefinitions.get(name)?.definition.defaultActive !== false;
 	}
 
+	private _createManagedToolDefinitions(
+		candidate: SubagentExecutionSnapshot,
+		environment: () => ChildEnvironment,
+	): ToolDefinition[] {
+		if (!candidate.tasks.sidetask || !this._foreground) return [];
+		const registration = this._baseToolDefinitions;
+		return [
+			this._foreground.sidetask(
+				environment,
+				() => {
+					const nativeCallable = new Set(
+						this._getCallableTools()
+							.filter(
+								({ name }) => registration.has(name) && this.getToolDefinition(name) === registration.get(name),
+							)
+							.map(({ name }) => name),
+					);
+					const route = this.routedModel;
+					return {
+						enabled: registration === this._baseToolDefinitions && nativeCallable.has("sidetask"),
+						nativeCallable,
+						parentModel: route?.model ?? this.model,
+						parentThinking: route?.thinkingLevel ?? this.thinkingLevel,
+					};
+				},
+				(assistant) => this.getIssuedContext(assistant),
+				() => ({ manager: this._taskManager, leafId: this.sessionManager.getLeafId() }),
+			),
+		];
+	}
+
 	private _buildRuntime(options: {
+		candidate?: SubagentExecutionSnapshot;
 		activeToolNames?: string[];
 		flagValues?: Map<string, boolean | string>;
 		includeAllExtensionTools?: boolean;
 	}): void {
+		const candidate = options.candidate ?? this.effectiveSubagentExecution;
+		let native: ToolDefinition[] = [];
+		this._nativeCollisions.clear();
 		const autoResizeImages = this.settingsManager.getImageAutoResize();
 		const shellCommandPrefix = this.settingsManager.getShellCommandPrefix();
 		const shellPath = this.settingsManager.getShellPath();
@@ -4371,8 +4471,31 @@ export class AgentSession {
 				};
 				registration.set(tool.name, definition);
 			}
+			if (candidate.mode === "managed") native = this._createManagedToolDefinitions(candidate, environment);
+			for (const tool of native) {
+				const definition: ToolDefinition = {
+					...tool,
+					execute: async (...args) => {
+						this._assertRuntimeReady();
+						if (
+							this.getToolDefinition(tool.name) !== definition ||
+							!this.getCallableToolNames().includes(tool.name)
+						)
+							throw new Error(`Stale or unavailable ${tool.name} registration`);
+						return tool.execute(...args);
+					},
+				};
+				registration.set(tool.name, definition);
+			}
 		}
 
+		this._nativeLoadout.begin(
+			this.sessionManager,
+			native.map((tool) => tool.name),
+			options.candidate
+				? (name) => (this._toolRegistry.has(name) ? this.getActiveToolNames().includes(name) : undefined)
+				: undefined,
+		);
 		const extensionsResult = this._resourceLoader.getExtensions();
 		if (options.flagValues) {
 			for (const [name, value] of options.flagValues) {
@@ -4451,7 +4574,8 @@ export class AgentSession {
 					: await this.settingsManager.preflightSubagentExecution();
 			this._assertReloadIdle();
 			this._assertOpen();
-			if (!gate && candidate.mode === "managed") this._movementLease = this.sessionManager.acquireMovementLease();
+			if (!gate && candidate.mode === "managed")
+				this._movementLease = this.sessionManager.acquireMovementLease(() => this._requestProvenance?.invalidate());
 			try {
 				if (this._movementLease) await this._cacheWarmer?.drain();
 				this._assertOpen();
@@ -4462,7 +4586,7 @@ export class AgentSession {
 				const publish = this._taskManager?.fence();
 				await options?.beforeTeardown?.();
 				this._assertOpen();
-				await this._rebuildForReload(options);
+				await this._rebuildForReload(candidate, options);
 				this._assertOpen();
 				this._effectiveSubagentExecution = candidate;
 				publish?.();
@@ -4491,7 +4615,10 @@ export class AgentSession {
 		}
 	}
 
-	private async _rebuildForReload(options?: { beforeSessionStart?: () => void | Promise<void> }): Promise<void> {
+	private async _rebuildForReload(
+		candidate: SubagentExecutionSnapshot,
+		options?: { beforeSessionStart?: () => void | Promise<void> },
+	): Promise<void> {
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
 		await emitSessionShutdownEvent(oldRunner, { type: "session_shutdown", reason: "reload" });
@@ -4513,6 +4640,7 @@ export class AgentSession {
 		// Tools the new extensions register later, such as MCP tools, are pending until then.
 		for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
 		this._buildRuntime({
+			candidate,
 			activeToolNames: this._applySavedImplementationMode([...this.getActiveToolNames(), ...addedDefaultTools]),
 			flagValues: previousFlagValues,
 			includeAllExtensionTools: true,
@@ -4978,6 +5106,7 @@ export class AgentSession {
 
 			// Update finalized context from the canonical session projection.
 			this._refreshFinalizedContext();
+			this._nativeLoadout.begin(this.sessionManager, [...this._nativeLoadout.enabled]);
 			this._restoreToolsFromTranscript();
 
 			// The selected context is installed; session_tree handlers may now prompt or navigate again.

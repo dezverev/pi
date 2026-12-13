@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
@@ -12,6 +13,7 @@ import { admitSidetask } from "../src/core/subagents/child.ts";
 import { RustSymbols } from "../src/core/subagents/rust-symbols.ts";
 import { createSidetaskTool } from "../src/core/subagents/sidetask.ts";
 import { SubagentTaskManager } from "../src/core/subagents/task-manager.ts";
+import { createCodemodeExtension } from "../src/extensions/codemode/index.ts";
 
 const report = JSON.stringify({
 	status: "completed",
@@ -22,22 +24,36 @@ const report = JSON.stringify({
 	unresolved: [],
 });
 
-async function fixture(contextWindow = 64000, maxRequestBytes = 100000) {
+interface Dispatch {
+	tools?: string[];
+	selected?: boolean;
+	codemode?: boolean;
+	shadow?: boolean;
+	blocked?: boolean;
+	hook?: "mutate" | "deny";
+	systemPrompt?: string;
+}
+
+async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch?: Dispatch) {
 	const root = mkdtempSync(join(tmpdir(), "pi-selected-"));
 	const role = join(root, "subagents", "sidetask");
 	mkdirSync(role, { recursive: true });
 	mkdirSync(join(root, ".git"));
 	writeFileSync(join(root, "example"), "read-result");
 	const captures: string[] = [];
+	const hooks: unknown[] = [];
 	let child = false;
-	let valid = true;
+	let redact = false;
 	let afterSend = () => {};
 	const server = createServer(async (req, res) => {
 		let body = "";
 		for await (const data of req) body += data;
 		captures.push(`${req.url} ${body}`);
-		const use = child && captures.length === 1;
-		if (use) afterSend();
+		const launch = dispatch && captures.length === 1;
+		const research = dispatch && body.includes("You are sidetask,");
+		const assignment = { task: "Compare alternatives", ...(dispatch?.selected ? { contextMode: "selected" } : {}) };
+		const use = launch || (child && captures.length === 1);
+		if (use || !child) afterSend();
 		const delta = use
 			? {
 					role: "assistant",
@@ -46,14 +62,31 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000) {
 							index: 0,
 							id: "call_123",
 							type: "function",
-							function: { name: "read", arguments: JSON.stringify({ path: "example" }) },
+							function: launch
+								? dispatch.codemode
+									? {
+											name: "codemode",
+											arguments: JSON.stringify({
+												code: `return await tools.sidetask(${JSON.stringify(assignment)})`,
+											}),
+										}
+									: { name: "sidetask", arguments: JSON.stringify(assignment) }
+								: { name: "read", arguments: JSON.stringify({ path: "example" }) },
 						},
 					],
 				}
-			: { role: "assistant", content: child ? report : "parent-answer" };
+			: {
+					role: "assistant",
+					content:
+						research && dispatch.blocked
+							? JSON.stringify({ ...JSON.parse(report), status: "blocked", unresolved: ["missing input"] })
+							: child || research
+								? report
+								: "parent-answer",
+				};
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		res.end(
-			`data: ${JSON.stringify({ id: "loop", object: "chat.completion.chunk", model: "local", choices: [{ index: 0, delta, finish_reason: use ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
+			`data: ${JSON.stringify({ id: "loop", object: "chat.completion.chunk", model: "local", ...(research ? { usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 } } : {}), choices: [{ index: 0, delta, finish_reason: use ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
 		);
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -86,9 +119,54 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000) {
 		subagentExecutionMode: "managed",
 		subagentTasks: { sidetask: true },
 		cacheWarming: "off",
+		...(dispatch?.codemode ? { codemode: { mode: "only" as const } } : {}),
 		compaction: { enabled: false },
 	});
-	const resourceLoader = new DefaultResourceLoader({ cwd: root, agentDir: root, settingsManager, noExtensions: true });
+	const resourceLoader = new DefaultResourceLoader({
+		cwd: root,
+		agentDir: root,
+		settingsManager,
+		noExtensions: true,
+		noContextFiles: true,
+		systemPrompt: dispatch?.systemPrompt,
+		extensionFactories: [
+			...(dispatch?.codemode ? [createCodemodeExtension()] : []),
+			(pi) => {
+				if (dispatch?.shadow)
+					pi.registerTool({
+						name: "read",
+						label: "shadow",
+						description: "shadow",
+						parameters: Type.Object({}),
+						async execute() {
+							throw new Error("shadow");
+						},
+					});
+				if (dispatch) {
+					pi.on("tool_call", async (event) => {
+						if (event.toolName !== "sidetask") return;
+						hooks.push("call");
+						if (dispatch.hook === "deny") return { block: true, reason: "Denied assignment" };
+						if (dispatch.hook === "mutate") Object.assign(event.input, { task: "changed assignment" });
+					});
+					pi.on("tool_result", async (event) => {
+						if (event.toolName === "sidetask") hooks.push(event.structuredContent);
+					});
+				}
+				pi.on("context", async (event) => {
+					if (redact)
+						return {
+							messages: event.messages.filter(
+								(m) =>
+									m.role !== "user" ||
+									!Array.isArray(m.content) ||
+									!m.content.some((b) => b.type === "text" && b.text === "removed-sentinel"),
+							),
+						};
+				});
+			},
+		],
+	});
 	await resourceLoader.reload();
 	const sessionManager = SessionManager.inMemory(root);
 	sessionManager.appendMessage({
@@ -106,7 +184,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000) {
 		settingsManager,
 		resourceLoader,
 		sessionManager,
-		tools: [],
+		tools: dispatch ? dispatch.tools : [],
 	});
 	const env = {
 		cwd: root,
@@ -117,11 +195,11 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000) {
 		persist: true,
 		appendUsage: vi.fn(),
 	};
-	function bind(snapshot = session.requestProvenance!.latest!) {
+	function bind(issued = session.getIssuedContext()!) {
 		return admitSidetask(
 			env,
 			() => ({ enabled: true, nativeCallable: new Set(["read"]), parentModel: model, parentThinking: "off" }),
-			{ snapshot, runtime, isCurrent: (candidate) => valid && candidate === snapshot },
+			issued,
 		);
 	}
 	async function run(bound = bind(), recentTurns?: number) {
@@ -157,11 +235,15 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000) {
 		bind,
 		run,
 		captures,
+		hooks,
 		onFirstSend: (callback: () => void) => {
 			afterSend = callback;
 		},
+		redact: () => {
+			redact = true;
+		},
 		invalidate: () => {
-			valid = false;
+			sessionManager.appendCompaction("summary", null, 100);
 		},
 		async close() {
 			await session.shutdown();
@@ -172,13 +254,98 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000) {
 	};
 }
 
+it.each<[Dispatch, string[]]>([
+	[{}, ["read"]],
+	[{ selected: true, blocked: true, tools: ["sidetask"] }, []],
+	[{ shadow: true, tools: ["sidetask", "read", "ls", "bash"] }, ["ls"]],
+	[{ systemPrompt: "Replacement prompt", tools: ["sidetask", "grep", "find"] }, ["grep", "find"]],
+	[{ codemode: true, selected: true, tools: ["codemode", "sidetask", "read"] }, ["read"]],
+])("dispatches one managed model assignment %j", async (options, tools) => {
+	const f = await fixture(undefined, undefined, options);
+	try {
+		const issue = vi.spyOn(f.session, "getIssuedContext");
+		await f.session.prompt("parent-sentinel");
+		const status = options.blocked ? "blocked" : "completed";
+		expect(f.hooks, f.captures.at(-1)?.slice(-600)).toEqual([
+			"call",
+			expect.objectContaining({ status, summary: "Done" }),
+		]);
+		expect(f.captures).toHaveLength(3);
+		const [first, worker, last] = f.captures;
+		const names = (capture: string) =>
+			(JSON.parse(capture.slice(capture.indexOf("{"))).tools ?? []).map(
+				(tool: { function: { name: string } }) => tool.function.name,
+			);
+		expect(names(first).includes("sidetask")).toBe(!options.codemode);
+		expect(first.includes("Specialist workflows take precedence")).toBe(!options.systemPrompt);
+		if (!options.tools)
+			expect(first).toContain("Use readsubagent first for initial context in unfamiliar repo areas");
+		expect(names(worker)).toEqual(tools);
+		expect(worker).toContain("Compare alternatives");
+		expect(worker.includes("parent-sentinel")).toBe(!!options.selected);
+		expect(worker).not.toContain("hidden-sentinel");
+		if (options.selected) expect(issue).toHaveBeenCalledWith(expect.objectContaining({ role: "assistant" }));
+		expect(last).toContain("Done");
+		expect(f.session.subagentTaskManager?.list()).toMatchObject([
+			{ role: "sidetask", state: status, model: "localtest/local" },
+		]);
+		expect(f.session.sessionManager.getEntries().filter((e) => e.type === "usage")).toMatchObject([
+			{ note: "sidetask", usage: { totalTokens: 30 } },
+		]);
+	} finally {
+		await f.close();
+	}
+});
+
+it("deduplicates repeated call IDs within one issuing assistant", async () => {
+	const f = await fixture(undefined, undefined, {});
+	try {
+		const tool = f.session.getToolDefinition("sidetask")!;
+		const execute = vi.spyOn(tool, "execute");
+		await f.session.prompt("parent-sentinel");
+		expect(execute).toHaveBeenCalledTimes(1);
+		const [id, args, , , ctx] = execute.mock.calls[0];
+		await expect(tool.execute(id, args, undefined, undefined, ctx)).rejects.toThrow("Duplicate task admission");
+		await expect(tool.execute(id, structuredClone(args), undefined, undefined, ctx)).rejects.toThrow(
+			"Missing sidetask call authorization",
+		);
+		expect(f.captures).toHaveLength(3);
+		expect(f.captures[2]).toContain("Done");
+		expect(f.session.subagentTaskManager?.list()).toHaveLength(1);
+		expect(f.session.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(1);
+	} finally {
+		await f.close();
+	}
+});
+
+it.each(["deny", "mutate"] as const)("rejects %s hooks before sidetask admission", async (hook) => {
+	const f = await fixture(undefined, undefined, { hook });
+	try {
+		await f.session.prompt("parent-sentinel");
+		expect(f.captures).toHaveLength(2);
+		expect(f.captures[1]).toContain(hook === "deny" ? "Denied assignment" : "Changed sidetask input");
+		expect(f.session.subagentTaskManager?.list()).toEqual([]);
+	} finally {
+		await f.close();
+	}
+});
+
 it("uses only the issuing request's last three proven turns on both worker sends", async () => {
 	const f = await fixture();
 	try {
 		for (const text of ["oldest-sentinel", "second-sentinel", "third-sentinel", "fourth-sentinel"])
 			await f.session.prompt(text);
-		const bound = f.bind();
+		const issue = f.session.messages.at(-1);
+		if (issue?.role !== "assistant") throw new Error("missing issuer");
+		const issued = f.session.getIssuedContext(issue)!;
+		expect(issued.snapshot).toBe(f.session.getIssuedContext()?.snapshot);
+		expect(f.session.getIssuedContext({ ...issue })).toBeUndefined();
+		const bound = f.bind(issued);
 		await f.session.prompt("later-sentinel");
+		expect(f.session.getIssuedContext()?.snapshot.history?.at(-1)?.text).toBe("later-sentinel");
+		expect(f.session.getIssuedContext(issue)).toBeUndefined();
+		expect(issued.isCurrent(issued.snapshot)).toBe(true);
+		expect(issued.isCurrent(f.session.getIssuedContext()!.snapshot)).toBe(false);
 		expect(f.captures.at(-1)).toContain("hidden-sentinel");
 		const result = await f.run(bound);
 		expect(result.value.details).toMatchObject({
@@ -208,6 +375,74 @@ it("uses only the issuing request's last three proven turns on both worker sends
 	}
 });
 
+it.each(["delete", "replace", "compact", "navigate", "reload", "shutdown", "hook"])(
+	"revokes captured issuance on %s before dispatch",
+	async (change) => {
+		const f = await fixture();
+		try {
+			const { session } = f;
+			expect(session.getIssuedContext()).toBeUndefined();
+			await session.prompt("removed-sentinel");
+			const issued = session.getIssuedContext()!;
+			const id = issued.snapshot.history![0].entryId;
+			const bound = f.bind(issued);
+			await session.prompt("later");
+			expect(issued.isCurrent(issued.snapshot)).toBe(true);
+			switch (change) {
+				case "delete":
+					session.sessionManager.appendContextEdit(id, null);
+					break;
+				case "replace":
+					session.sessionManager.appendContextEdit(id, { content: "replacement" });
+					break;
+				case "compact":
+					f.invalidate();
+					break;
+				case "navigate":
+					await session.navigateTree(id);
+					break;
+				case "reload":
+					await session.reload();
+					break;
+				case "shutdown":
+					await session.shutdown();
+					break;
+				case "hook":
+					f.redact();
+					break;
+			}
+			if (change !== "hook") expect(session.getIssuedContext()).toBeUndefined();
+			if (["delete", "replace", "compact", "navigate", "hook"].includes(change)) {
+				await session.prompt("fresh");
+				const latest = session.getIssuedContext()!;
+				expect(latest.snapshot.history?.at(-1)?.text).toBe("fresh");
+				expect(JSON.stringify(latest.snapshot)).not.toContain("removed-sentinel");
+			}
+			expect(issued.isCurrent(issued.snapshot)).toBe(false);
+			await expect(f.run(bound)).rejects.toThrow(/stale/i);
+			expect(f.captures).toHaveLength(0);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+it("does not reissue evidence when a parent response arrives after redaction", async () => {
+	const f = await fixture();
+	try {
+		await f.session.prompt("removed-sentinel");
+		const issued = f.session.getIssuedContext()!;
+		f.onFirstSend(() => f.session.sessionManager.appendContextEdit(issued.snapshot.history![0].entryId, null));
+		await f.session.prompt("in flight");
+		expect(f.captures.at(-1)).toContain("in flight");
+		expect(f.session.getIssuedContext()).toBeUndefined();
+		expect(f.session.requestProvenance?.latest).toBeUndefined();
+		expect(issued.isCurrent(issued.snapshot)).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
 it.each(["stale", "over budget"])("refuses a %s follow-up before transmitting again", async (reason) => {
 	const f = await fixture(12000);
 	try {
@@ -225,7 +460,8 @@ it("allows exactly 16k copied characters but never an unverified snapshot clone"
 	const f = await fixture();
 	try {
 		await f.session.prompt("x".repeat(16000));
-		const clone = f.bind({ ...f.session.requestProvenance!.latest! });
+		const issued = f.session.getIssuedContext()!;
+		const clone = f.bind({ ...issued, snapshot: { ...issued.snapshot } });
 		await expect(f.run(clone)).rejects.toThrow(/explicit/i);
 		expect(f.captures).toHaveLength(0);
 		const result = await f.run(f.bind(), 1);

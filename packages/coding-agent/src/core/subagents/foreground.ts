@@ -2,12 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import { defineTool } from "../extensions/types.ts";
 import type { ModelRuntime } from "../model-runtime.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
 import type { ToolDef } from "../tools/index.ts";
 import type { ChildEnvironment } from "./child.ts";
 import type { ForegroundServices } from "./load-managed.ts";
 import type { SubagentName } from "./names.ts";
+import type { IssuedContext } from "./selected-context.ts";
+import { createSidetaskTool, validateSidetask } from "./sidetask.ts";
 import type { SubagentTaskManager } from "./task-manager.ts";
 
 export { SubagentTaskManager } from "./task-manager.ts";
@@ -67,7 +70,10 @@ function selection(services: ForegroundServices, role: SubagentName, cwd: string
  * the actual issuing message across async hooks, including nested and goal calls. */
 export class ForegroundDispatch {
 	private readonly turns = new WeakMap<object, string>();
-	private readonly calls = new WeakMap<object, { turnId: string; digest: string }>();
+	private readonly calls = new WeakMap<
+		object,
+		{ turnId: string; digest: string; assistant?: BeforeToolCallContext["assistantMessage"]; callId: string }
+	>();
 	private runId: string = randomUUID();
 	private goalId?: string;
 	private readonly services: ForegroundServices;
@@ -82,10 +88,84 @@ export class ForegroundDispatch {
 	}
 
 	issue({ assistantMessage, toolCall, args }: BeforeToolCallContext): void {
-		if (!this.services.subagentName(toolCall.name) || !args || typeof args !== "object") return;
+		const research = toolCall.name === "sidetask";
+		if ((!research && !this.services.subagentName(toolCall.name)) || !args || typeof args !== "object") return;
 		const turnId = this.turns.get(assistantMessage) ?? randomUUID();
 		this.turns.set(assistantMessage, turnId);
-		this.calls.set(args, { turnId, digest: createHash("sha256").update(JSON.stringify(args)).digest("hex") });
+		this.calls.set(args, {
+			turnId,
+			callId: toolCall.id,
+			assistant: research ? assistantMessage : undefined,
+			digest: createHash("sha256").update(JSON.stringify(args)).digest("hex"),
+		});
+	}
+
+	sidetask(
+		environment: () => ChildEnvironment,
+		authority: Parameters<ForegroundServices["admitSidetask"]>[1],
+		issuer: (assistant: BeforeToolCallContext["assistantMessage"]) => IssuedContext | undefined,
+		current: () => { manager?: SubagentTaskManager; leafId: string | null },
+	): ToolDef {
+		const definition = createSidetaskTool(async () => {
+			throw new Error("Sidetask requires admission");
+		});
+		return defineTool({
+			...definition,
+			execute: async (callId, args, signal, onUpdate) => {
+				const issue = this.calls.get(args);
+				if (!issue?.assistant || issue.callId !== callId) throw new Error("Missing sidetask call authorization");
+				const input = structuredClone(args);
+				validateSidetask(input);
+				if (issue.digest !== createHash("sha256").update(JSON.stringify(input)).digest("hex"))
+					throw new Error("Changed sidetask input after validation");
+				const { manager, leafId } = current();
+				if (!manager) throw new Error("Sidetask requires managed execution");
+				const env = environment();
+				const bind = this.services.admitSidetask(
+					env,
+					authority,
+					input.contextMode === "selected" ? issuer(issue.assistant) : undefined,
+				);
+				const { completion } = manager.foreground({
+					owner: manager.owner,
+					runId: this.runId,
+					goalId: this.goalId,
+					leafId: leafId ?? undefined,
+					turnId: issue.turnId,
+					callId,
+					role: "sidetask",
+					title: input.title ?? definition.label,
+					model: bind.model,
+					thinking: bind.thinking,
+					cwd: env.cwd,
+					signal,
+					recheck: () => {
+						if (current().manager !== manager || !authority().enabled)
+							throw new Error("Sidetask no longer callable");
+					},
+					execute: async (context) => {
+						const value = await createSidetaskTool(bind(context)).execute(
+							callId,
+							input,
+							context.signal,
+							(update) => {
+								try {
+									onUpdate?.(update);
+								} catch {
+									/* Observers cannot interrupt research. */
+								}
+							},
+						);
+						return value.details.status === "blocked"
+							? { state: "blocked", reason: "sidetask_blocked", value }
+							: { state: "completed", value };
+					},
+				});
+				const result = await completion;
+				if (result.reason === "accounting_incomplete") throw new Error("accounting incomplete");
+				return result.value;
+			},
+		});
 	}
 
 	wrap(

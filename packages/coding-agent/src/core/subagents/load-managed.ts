@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { isBunBinary, isBundledNode } from "../../config.ts";
 import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
-import { selectModel, workerThinking } from "./child.ts";
+import { admitSidetask, selectModel, workerThinking } from "./child.ts";
 import type * as Managed from "./foreground.ts";
 import { subagentName } from "./names.ts";
 import { createRoleRuntime, createSubagentSettings, getSubagentModels, profileFile } from "./profile.ts";
@@ -22,6 +22,7 @@ export function loadManaged(): typeof Managed {
 function foregroundServices() {
 	return {
 		DEFAULT_THINKING_LEVEL,
+		admitSidetask,
 		selectModel,
 		workerThinking,
 		subagentName,

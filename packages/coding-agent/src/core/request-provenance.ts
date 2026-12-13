@@ -242,7 +242,15 @@ class ProjectionTrace {
 	}
 }
 
-/** One active parent request per session. Only the latest issuance can be inherited. */
+// Compare only proven request blocks, never replay parent history. A later context
+// hook can redact a prior block without appending a persistent context edit.
+function prefixDigest(history: readonly ProvenText[], length: number) {
+	const hash = createHash("sha256");
+	for (let i = 0; i < length; i++) hash.update(JSON.stringify(history[i]));
+	return hash.digest("hex");
+}
+
+/** One lookup cutoff; separately captured evidence lives only as long as its caller. */
 export class RequestProvenance {
 	private readonly history: boolean;
 	private readonly background: boolean;
@@ -250,6 +258,8 @@ export class RequestProvenance {
 	private active?: ProjectionTrace;
 	private issued?: WeakRef<AssistantMessage>;
 	private snapshot?: RequestSnapshot;
+	private current = new WeakSet<RequestSnapshot>();
+	private prefix?: { length: number; digest: string };
 
 	constructor(tasks: { sidetask: boolean; backgroundExecution: boolean }) {
 		this.history = tasks.sidetask;
@@ -260,13 +270,21 @@ export class RequestProvenance {
 		if (this.background)
 			this.target = target && { entryId: target.entryId, block: target.block, toolCallId: target.toolCallId };
 	}
+	isCurrent(snapshot: RequestSnapshot) {
+		return this.current.has(snapshot);
+	}
 	invalidate() {
+		this.current = new WeakSet();
+		this.prefix = undefined;
+		this.clearCutoff();
+	}
+	private clearCutoff() {
 		this.active = undefined;
 		this.issued = undefined;
 		this.snapshot = undefined;
 	}
 	begin(projection: SessionProjection) {
-		this.invalidate();
+		this.clearCutoff();
 		if (this.history || this.target) this.active = new ProjectionTrace(projection, this.history, this.target);
 	}
 	transform(messages: AgentMessage[]) {
@@ -282,8 +300,20 @@ export class RequestProvenance {
 		return {
 			send: (messages: Message[]) => {
 				if (this.active !== trace) return;
-				this.snapshot = trace.finish(messages);
-				return this.snapshot;
+				const snapshot = trace.finish(messages);
+				const history = snapshot?.history;
+				if (this.history && !history) {
+					this.invalidate();
+					return;
+				}
+				if (history) {
+					const prior = this.prefix;
+					if (prior && (history.length < prior.length || prefixDigest(history, prior.length) !== prior.digest))
+						this.current = new WeakSet();
+					this.prefix = { length: history.length, digest: prefixDigest(history, history.length) };
+				}
+				this.snapshot = snapshot;
+				return snapshot;
 			},
 			failed: () => {
 				if (this.active === trace) this.invalidate();
@@ -291,8 +321,10 @@ export class RequestProvenance {
 			bind: (message: AssistantMessage) => {
 				if (this.active !== trace) return;
 				this.active = undefined;
-				if (message.stopReason === "stop" || message.stopReason === "toolUse") this.issued = new WeakRef(message);
-				else this.invalidate();
+				if (!this.snapshot) return this.invalidate();
+				if (message.stopReason !== "stop" && message.stopReason !== "toolUse") return this.clearCutoff();
+				this.issued = new WeakRef(message);
+				this.current.add(this.snapshot);
 			},
 		};
 	}
@@ -300,6 +332,6 @@ export class RequestProvenance {
 		return this.issued?.deref() === message ? this.snapshot : undefined;
 	}
 	get latest() {
-		return this.issued ? this.snapshot : undefined;
+		return this.issued?.deref() ? this.snapshot : undefined;
 	}
 }

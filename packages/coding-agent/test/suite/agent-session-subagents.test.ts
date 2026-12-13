@@ -123,6 +123,7 @@ describe("built-in subagents", () => {
 		tools?: string[];
 		excludeTools?: string[];
 		extensions?: InlineExtension[];
+		noContextFiles?: boolean;
 	}) {
 		const cwd = options?.cwd ?? root;
 		const settingsManager =
@@ -138,6 +139,7 @@ describe("built-in subagents", () => {
 			agentDir,
 			settingsManager,
 			noExtensions: true,
+			noContextFiles: options?.noContextFiles,
 			extensionFactories:
 				options?.extensions ?? (options?.tools?.includes("codemode") ? [createCodemodeExtension()] : []),
 		});
@@ -262,6 +264,9 @@ describe("built-in subagents", () => {
 		const issue = run.session.messages.at(-1);
 		if (issue?.role !== "assistant") throw new Error("missing issue");
 		expect(transport.forIssue(issue)?.history).toBe(history);
+		// A traced faux request still has no authenticated inheritance destination.
+		expect(run.session.getIssuedContext(issue)).toBeUndefined();
+		expect(run.session.getIssuedContext()).toBeUndefined();
 		expect(transport.forIssue({ ...issue })).toBeUndefined();
 		transport.invalidate();
 		expect(transport.latest).toBeUndefined();
@@ -601,7 +606,8 @@ describe("built-in subagents", () => {
 	});
 
 	bothModes("%s keeps legacy routing and declarations on first and follow-up requests", async (mode) => {
-		const run = await start({ mode });
+		// A checkout-local TMPDIR must not import the checkout's AGENTS.md into this pinned surface.
+		const run = await start({ mode, noContextFiles: true });
 		expect(!!run.session.subagentTaskManager).toBe(mode === "managed");
 		const specialists = [
 			"readsubagent",

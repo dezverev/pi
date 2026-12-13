@@ -1020,12 +1020,14 @@ export class SessionManager {
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
 	#movementOwner?: symbol;
+	#invalidateProjection?: () => void;
 
 	/** Authorize individual synchronous operations, never an ambient callback or async scope. */
-	acquireMovementLease(): SessionMovementLease {
+	acquireMovementLease(invalidateProjection?: () => void): SessionMovementLease {
 		this.#assertMovementOwner();
 		const owner = Symbol();
 		this.#movementOwner = owner;
+		this.#invalidateProjection = invalidateProjection;
 		return {
 			setSessionFile: (file) => this.#setSessionFile(file, undefined, owner),
 			newSession: (options) => this.#newSession(options, owner),
@@ -1034,7 +1036,9 @@ export class SessionManager {
 			branchWithSummary: (...args) => this.#branchWithSummary(owner, ...args),
 			createBranchedSession: (id) => this.#createBranchedSession(id, owner),
 			release: () => {
-				if (this.#movementOwner === owner) this.#movementOwner = undefined;
+				if (this.#movementOwner !== owner) return;
+				this.#movementOwner = undefined;
+				this.#invalidateProjection = undefined;
 			},
 		};
 	}
@@ -1043,6 +1047,7 @@ export class SessionManager {
 		if (owner !== this.#movementOwner) {
 			throw new Error(owner ? "Session movement lease expired" : "Session movement is leased");
 		}
+		if (owner) this.#invalidateProjection?.();
 	}
 
 	/**
@@ -1259,6 +1264,7 @@ export class SessionManager {
 	}
 
 	private _appendEntry(entry: SessionEntry): void {
+		if (entry.type === "context_edit" || entry.type === "compaction") this.#invalidateProjection?.();
 		const previousLeafId = this.leafId;
 		this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);

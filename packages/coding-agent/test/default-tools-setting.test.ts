@@ -1,14 +1,17 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Agent } from "@earendil-works/pi-agent-core";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AgentSession } from "../src/core/agent-session.ts";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../src/core/agent-session-services.ts";
+import type { ToolDefinition } from "../src/core/extensions/types.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { type CreateAgentSessionOptions, createAgentSession, type InlineExtension } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
-import { DEFAULT_TOOL_NAMES, SettingsManager } from "../src/core/settings-manager.ts";
+import { DEFAULT_TOOL_NAMES, SettingsManager, type SubagentExecutionSnapshot } from "../src/core/settings-manager.ts";
 import { SUBAGENT_NAMES } from "../src/core/subagents/names.ts";
 
 const BUILTINS = ["bash", "edit", "find", "grep", "ls", "powershell", "read", "write", ...SUBAGENT_NAMES].sort();
@@ -358,6 +361,254 @@ describe("defaultTools setting", () => {
 				})
 			).session;
 		}
+
+		describe("native task loadout", () => {
+			const tool = (name: string, description: string): ToolDefinition => ({
+				name,
+				description,
+				label: name,
+				parameters: Type.Object({}),
+				execute: vi.fn(async () => ({ content: [], details: {} })),
+			});
+			const settings = (defaultTools?: string[]) =>
+				SettingsManager.inMemory({
+					subagentExecutionMode: "managed",
+					subagentTasks: { sidetask: true },
+					defaultTools,
+				});
+			beforeEach(() => {
+				const prototype = AgentSession.prototype as unknown as {
+					_createManagedToolDefinitions(candidate: SubagentExecutionSnapshot): ToolDefinition[];
+				};
+				const real = prototype._createManagedToolDefinitions;
+				vi.spyOn(prototype, "_createManagedToolDefinitions").mockImplementation(function (
+					this: typeof prototype,
+					...args
+				) {
+					return [
+						...real.apply(this, args),
+						...(args[0].tasks.backgroundExecution
+							? [tool("task_start", "native"), tool("task_result", "native")]
+							: []),
+					];
+				});
+			});
+			afterEach(() => {
+				vi.restoreAllMocks();
+			});
+
+			async function start(sessionManager: SessionManager, settingsManager = settings(), options: ToolOptions = {}) {
+				let register!: (definition: ToolDefinition) => void;
+				const resourceLoader = new DefaultResourceLoader({
+					cwd: tempDir,
+					agentDir,
+					settingsManager,
+					extensionFactories: [
+						(pi) => {
+							register = (definition) => pi.registerTool(definition);
+						},
+					],
+				});
+				await resourceLoader.reload();
+				const { session } = await createAgentSession({
+					cwd: tempDir,
+					agentDir,
+					settingsManager,
+					sessionManager,
+					resourceLoader,
+					...options,
+					model: getModel("anthropic", "claude-sonnet-4-5")!,
+				});
+				const errors: string[] = [];
+				await session.bindExtensions({ onError: ({ error }) => errors.push(error) });
+				return { session, errors, late: (name: string) => register(tool(name, "extension")) };
+			}
+
+			it.each<[string[] | undefined, ToolOptions, boolean]>([
+				[undefined, {}, true],
+				[["-sidetask"], {}, false],
+				[["read"], {}, false],
+				[["-sidetask"], { tools: ["+sidetask"] }, true],
+				[undefined, { tools: ["-sidetask"] }, false],
+				[undefined, { tools: ["read"] }, false],
+				[undefined, { tools: ["sidetask"] }, true],
+				[undefined, { excludeTools: ["side*"] }, false],
+				[undefined, { noTools: "all" }, false],
+				[undefined, { noTools: "builtin" }, false],
+			])("resolves defaults %j then CLI restrictions %j", async (defaults, options, expected) => {
+				const { session } = await start(createRecordedSession(["read"]), settings(defaults), options);
+				expect(session.getCallableToolNames().includes("sidetask")).toBe(expected);
+				expect(session.systemPrompt.includes("Specialist workflows take precedence")).toBe(expected);
+				await session.reload();
+				expect(session.getCallableToolNames().includes("sidetask")).toBe(expected);
+				await session.shutdown();
+			});
+
+			it("does not augment a custom base in an opted-in root", async () => {
+				const services = await createAgentSessionServices({ cwd: tempDir, agentDir, settingsManager: settings() });
+				const session = new AgentSession({
+					...services,
+					agent: new Agent({
+						streamFn: () => {
+							throw new Error("Unexpected request");
+						},
+					}),
+					cwd: tempDir,
+					sessionManager: SessionManager.inMemory(tempDir),
+					baseToolsOverride: {
+						custom: {
+							name: "custom",
+							label: "Custom",
+							description: "Only custom",
+							parameters: Type.Object({}),
+							async execute() {
+								return { content: [], details: {} };
+							},
+						},
+					},
+				});
+				try {
+					expect(session.subagentTaskManager).toBeDefined();
+					expect(session.getCallableToolNames()).toEqual(["custom"]);
+					expect(session.getToolDefinition("sidetask")).toBeUndefined();
+					expect(session.systemPrompt).not.toContain("Specialist workflows take precedence");
+				} finally {
+					await session.shutdown();
+				}
+			});
+
+			it("keeps explicit native changes across resume, reload and tree navigation", async () => {
+				const manager = createRecordedSession(["read", "grep"]);
+				const first = await start(manager);
+				first.session.setActiveToolsByName(["read", "grep"]);
+				const target = manager.appendMessage({ role: "user", content: "off", timestamp: Date.now() });
+				await first.session.reload();
+				expect(first.session.getActiveToolNames()).toEqual(["read", "grep"]);
+				first.session.setActiveToolsByName(["read", "grep", "sidetask"]);
+				await first.session.shutdown();
+				const { session } = await start(manager, settings(["read"]));
+				expect(session.getActiveToolNames()).toContain("sidetask");
+				await session.navigateTree(target, { summarize: false });
+				expect(session.getActiveToolNames()).toEqual(["read", "grep"]);
+				await session.shutdown();
+				const last = await start(manager);
+				expect(last.session.getActiveToolNames()).not.toContain("sidetask");
+				await last.session.shutdown();
+			});
+
+			it.each([true, false])(
+				"restores a prior extension independently of native off (registered before switch: %s)",
+				async (registered) => {
+					const manager = createRecordedSession(["read", "sidetask", "unrelated"]);
+					const prefs = SettingsManager.inMemory();
+					const { session, late } = await start(manager, prefs);
+					if (registered) late("sidetask");
+					expect(session.getActiveToolNames().includes("sidetask")).toBe(registered);
+					await prefs.saveSubagentExecution({
+						subagentExecutionMode: "managed",
+						subagentTasks: { sidetask: true },
+					});
+					await session.reload();
+					expect(session.getToolDefinition("sidetask")?.description).toContain(
+						"Assign independent read-only analysis",
+					);
+					session.setActiveToolsByName(["read"]);
+					recordLoadoutChange(manager, [], ["sidetask"]);
+					await prefs.saveSubagentExecution({ subagentExecutionMode: "legacy" });
+					await session.reload();
+					late("sidetask");
+					expect(session.getToolDefinition("sidetask")?.description).toBe("extension");
+					expect(session.getActiveToolNames()).toContain("sidetask");
+					await session.shutdown();
+				},
+			);
+
+			it("strips stale native declarations and pending names on rollback and resume", async () => {
+				const manager = createRecordedSession(["read", "unrelated"]);
+				const prefs = settings();
+				const first = await start(manager, prefs);
+				recordLoadoutChange(manager, ["sidetask"]);
+				await prefs.saveSubagentExecution({ subagentTasks: { sidetask: false } });
+				await first.session.reload();
+				first.late("sidetask");
+				expect(first.session.getActiveToolNames()).toEqual(["read"]);
+				await first.session.shutdown();
+				const { session, late } = await start(manager, SettingsManager.inMemory());
+				late("sidetask");
+				late("unrelated");
+				expect(session.getActiveToolNames()).toEqual(["read", "unrelated"]);
+				await session.shutdown();
+			});
+
+			it("does not treat unmarked names as opt-in or native removals", async () => {
+				const manager = createRecordedSession(["sidetask"]);
+				const legacy = await start(manager, SettingsManager.inMemory());
+				expect(legacy.session.getToolDefinition("sidetask")).toBeUndefined();
+				await legacy.session.shutdown();
+				recordLoadoutChange(manager, [], ["sidetask"]);
+				const { session } = await start(manager);
+				expect(session.getActiveToolNames()).toContain("sidetask");
+				await session.shutdown();
+			});
+
+			it("keeps hidden native declarations callable but removes them from indirect catalogs on collision", async () => {
+				let catalog: string[] = [];
+				const { session, late } = await start(createRecordedSession(["read"]), settings(), {
+					customTools: [
+						{
+							...tool("codemode", "only"),
+							prepareLoadout: ({ callable }) => {
+								catalog = callable.map((item) => item.name);
+								return { hiddenDeclarations: ["sidetask"] };
+							},
+						},
+					],
+				});
+				expect(catalog).toContain("sidetask");
+				expect(session.getCallableToolNames()).toContain("sidetask");
+				late("sidetask");
+				expect(catalog).not.toContain("sidetask");
+				await session.shutdown();
+			});
+
+			it("diagnoses a startup collision when the host binds and keeps native defaults separate", async () => {
+				const prefs = settings();
+				const { session, errors } = await start(createRecordedSession(["read"]), prefs, {
+					customTools: [tool("sidetask", "extension")],
+				});
+				expect(errors.join()).toMatch(/collision.*sidetask/);
+				expect(session.getToolDefinition("sidetask")).toBeUndefined();
+				await prefs.saveSubagentExecution({ subagentExecutionMode: "legacy" });
+				await session.reload();
+				expect(session.getToolDefinition("sidetask")?.description).toBe("extension");
+				expect(session.getActiveToolNames()).not.toContain("sidetask");
+				await session.shutdown();
+			});
+
+			it("fails closed on early and late collisions only for enabled features", async () => {
+				const prefs = settings();
+				const { session, errors, late } = await start(createRecordedSession(["read"]), prefs, {
+					customTools: [tool("task_result", "extension")],
+				});
+				expect(session.getCallableToolNames()).toContain("task_result");
+				const retained = session.getToolDefinition("sidetask")!;
+				late("sidetask");
+				expect(errors.join()).toMatch(/collision.*sidetask/);
+				expect(session.getToolDefinition("sidetask")).toBeUndefined();
+				session.setActiveToolsByName(["read", "sidetask"]);
+				expect(session.getCallableToolNames()).not.toContain("sidetask");
+				await expect(retained.execute("call", {}, undefined, undefined, {} as never)).rejects.toThrow(
+					/unavailable/,
+				);
+				await prefs.saveSubagentExecution({ subagentTasks: { backgroundExecution: true } });
+				await session.reload();
+				expect(errors.join()).toMatch(/collision.*task_result/);
+				expect(session.getToolDefinition("task_result")).toBeUndefined();
+				expect(session.getToolDefinition("task_start")).toBeUndefined();
+				expect(session.getCallableToolNames()).toContain("sidetask");
+				await session.shutdown();
+			});
+		});
 
 		it("restores the loadout the transcript records", async () => {
 			const session = await resume(createChangedSession());

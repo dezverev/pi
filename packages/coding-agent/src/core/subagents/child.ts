@@ -122,7 +122,7 @@ export function admitSidetask(
 	environment: ChildEnvironment,
 	authority: () => SidetaskAuthority,
 	issuer?: IssuedContext,
-): (context: TaskContext) => SidetaskRunner {
+) {
 	if (environment.taskContext) throw new Error("Nested sidetask is not allowed");
 	const root = { ...environment, persist: false, blockImages: true, blockToolImages: true, allowReadSubagent: false };
 	const current = () => {
@@ -141,7 +141,8 @@ export function admitSidetask(
 	const first = current();
 	const { reference, source, effort, tools } = sidetaskSelection(first);
 	const ceiling = new Set(tools.filter((name) => first.nativeCallable.has(name)));
-	return (context) =>
+	const bind =
+		(context: TaskContext): SidetaskRunner =>
 		async ({ instructions, prompt, selectedTurns }, signal, onProgress) => {
 			if (selectedTurns !== undefined && (!issued || source !== "parent"))
 				throw new Error(
@@ -192,6 +193,7 @@ export function admitSidetask(
 			);
 			return selected ? { ...result, selection: selected.stats() } : result;
 		};
+	return Object.assign(bind, { model: `${reference.provider}/${reference.model}`, thinking: effort });
 }
 
 export async function runChildAgent(

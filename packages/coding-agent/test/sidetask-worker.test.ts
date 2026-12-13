@@ -54,19 +54,20 @@ function admit(taskContext?: TaskContext) {
 		() => ({ enabled, nativeCallable, parentModel: harness.getModel(), parentThinking: "high" }),
 	);
 }
-function start(bind = admit()) {
+function start(bind = admit(), beforeBind?: (context: TaskContext) => void) {
 	return manager.foreground({
 		owner: manager.owner,
 		turnId: "turn",
 		callId: "call",
 		runId: "run",
 		role: "sidetask",
-		model: "faux/parent",
-		thinking: "high",
+		model: bind.model,
+		thinking: bind.thinking,
 		cwd,
 		title: "Compare",
 		recheck() {},
 		async execute(context) {
+			beforeBind?.(context);
 			const result = await createSidetaskTool(bind(context)).execute(
 				"call",
 				{ task: "@private Compare" },
@@ -253,9 +254,10 @@ test("a worker can't delegate or call excluded tools even if the provider asks",
 		},
 	]);
 	const bind = admit();
-	await start((context) => {
+	expect(bind.model).toBe(`${harness.getModel().provider}/parent`);
+	expect(bind.thinking).toBe("high");
+	await start(bind, (context) => {
 		expect(() => admit(context)).toThrow(/Nested/);
-		return bind(context);
 	});
 	expect(denied.sort()).toEqual(names.sort());
 	expect(manager.list()).toMatchObject([{ childCount: 1, activeChildren: 0 }]);

@@ -90,17 +90,24 @@ function renderReport(report: Report, selection?: SelectionStats) {
 	return { body: prefix + marker, truncated: true };
 }
 
+export function validateSidetask(args: unknown): asserts args is Static<typeof parameters> {
+	if (!Value.Check(parameters, args) || (args.recentTurns !== undefined && args.contextMode !== "selected"))
+		throw new Error("Invalid sidetask assignment");
+}
+
 export function createSidetaskTool(run: SidetaskRunner) {
 	return {
 		name: "sidetask",
 		label: "Sidetask",
 		description:
 			"Assign independent read-only analysis requiring judgment, not scouting, implementation, debugging or review. Default explicit attaches no history or files. Selected copies recent eligible dialogue as quoted evidence (may contain sensitive data and costs input tokens); older turns and excluded content omitted.",
+		promptGuidelines: [
+			"Use sidetask only for independent read-only judgment such as comparing designs. Specialist workflows take precedence for factual orientation, debugging, implementation and review. Prefer explicit context; selected dialogue may contain sensitive data and costs input tokens. Check blockers, verify evidence and make the final decision yourself.",
+		],
 		parameters,
 		outputSchema,
 		async execute(_id, args, signal, onUpdate): Promise<AgentToolResult<Details>> {
-			if (!Value.Check(parameters, args) || (args.recentTurns !== undefined && args.contextMode !== "selected"))
-				throw new Error("Invalid sidetask assignment");
+			validateSidetask(args);
 			signal?.throwIfAborted();
 			const contextMode = args.contextMode ?? "explicit";
 			const { status, text, ...activity } = await run(

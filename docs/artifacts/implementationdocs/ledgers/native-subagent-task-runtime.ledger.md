@@ -580,3 +580,81 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:59adb7b3-1744-4a16-8597-36c52ceb2553:final:93% -->
 2026-12-13 06:06 UTC — Completed selected worker. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted one test); packages/coding-agent Vitest sidetask, sidetask-worker, inherited-destination, sidetask-selected passed 23/23. Loopback verifies quoted evidence on both sends, exclusions, 16k, stale, byte/context refusals and identity. Conservative UTF-8 token estimate plus wire check; no live endpoints. Six core files, two tests above and ledger only. No deviations/blockers. Host registration and edit invalidation remain separate.
+
+## 2b — Host issuance invalidation
+
+<!-- implementationsubagent-confidence:8aa40646-108a-4ee7-9119-8cf68166aea8:initial:89% -->
+2026-12-13 06:09 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Movement lease, request trace and loopback worker fixture support synchronous revocation and captured snapshot checks. Isolated TMPDIR confirmed. No blockers or activation.
+
+<!-- implementationsubagent-confidence:8aa40646-108a-4ee7-9119-8cf68166aea8:milestone-1:88% -->
+2026-12-13 06:10 UTC — `packages/coding-agent/src/core/{agent-session,session-manager,request-provenance}.ts` now bind host capability to exact snapshot and generation. Lease callbacks revoke edits and movement; final block prefix digest checks later hook redaction. Next exercise actual sends and stale refusal.
+
+<!-- implementationsubagent-confidence:8aa40646-108a-4ee7-9119-8cf68166aea8:milestone-2:88% -->
+2026-12-13 06:11 UTC — `packages/coding-agent/test/sidetask-selected.test.ts` uses host capability instead of mock validity; added edit, hook, compaction, navigation, reload and shutdown cases. Ready for focused validation.
+
+<!-- implementationsubagent-confidence:8aa40646-108a-4ee7-9119-8cf68166aea8:milestone-3:84% -->
+2026-12-13 06:11 UTC — Focused pair 158 passed, one skipped, three failures. Hook fixture assumed scalar user text; both legacy and managed surface digests differ identically under isolated TMPDIR. Investigate fixture/environment before recheck.
+
+<!-- implementationsubagent-confidence:8aa40646-108a-4ee7-9119-8cf68166aea8:milestone-4:87% -->
+2026-12-13 06:12 UTC — Confirmed debugger lead: resource-loader.ts:281–297 walks ancestors to root including checkout AGENTS.md. Isolated only pinned surface fixture in `test/suite/agent-session-subagents.test.ts` via noContextFiles (digest unchanged), added faux denial and corrected hook to match prompt blocks (agent-session.ts:2290). Recheck original command.
+
+<!-- implementationsubagent-confidence:8aa40646-108a-4ee7-9119-8cf68166aea8:milestone-5:91% -->
+2026-12-13 06:12 UTC — Focused pair passed 161, skipped one, including both original digest checks, hook redaction and faux denial. Root check next.
+
+<!-- implementationsubagent-confidence:8aa40646-108a-4ee7-9119-8cf68166aea8:milestone-6:92% -->
+2026-12-13 06:13 UTC — Root check passed, Biome formatted two files. Add in-flight parent redaction case for late response binding and rerun both checks.
+
+<!-- implementationsubagent-confidence:8aa40646-108a-4ee7-9119-8cf68166aea8:final:94% -->
+2026-12-13 06:13 UTC — Completed host issuance invalidation. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed without fixes; from `packages/coding-agent`, `node ../../node_modules/vitest/dist/cli.js --run test/sidetask-selected.test.ts test/suite/agent-session-subagents.test.ts` passed 162, one skipped. Local SSE and faux tests verify exact assistant, immutable earlier capture, manual cutoff, redaction including delayed bind, compaction, movement and shutdown refusal. Three core files, two tests above and ledger only. Test isolation adjustment noted above; no product deviations or blockers. 2c must capture getIssuedContext(assistant) at admission; no role activation or live calls here.
+
+## 2c — Native loadout transaction
+
+<!-- implementationsubagent-confidence:8d27600a-57de-421f-9552-99bedf07559f:initial:88% -->
+2026-12-13 06:15 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Registry refresh and transcript replay converge in AgentSession; fixture definitions can exercise candidate selection and rollback without shipping dispatch. Isolated TMPDIR available.
+
+<!-- implementationsubagent-confidence:8d27600a-57de-421f-9552-99bedf07559f:milestone-1:87% -->
+2026-12-13 06:16 UTC — Added `packages/coding-agent/src/core/subagents/native-loadout.ts` branch marker and pending reconciliation. Session batch rejected on whitespace anchor; retry with exact filter. Next wire candidate, registry and fixture tests.
+
+<!-- implementationsubagent-confidence:8d27600a-57de-421f-9552-99bedf07559f:milestone-2:87% -->
+2026-12-13 06:17 UTC — `packages/coding-agent/src/core/agent-session.ts` now rebuilds with the frozen candidate, reconciles registry/branch and rejects retained or colliding definitions. Private factory empty until actual activation. Next exercise real session reload and late registrations.
+
+<!-- implementationsubagent-confidence:8d27600a-57de-421f-9552-99bedf07559f:milestone-3:88% -->
+2026-12-13 06:18 UTC — Added fixture factory, resume, navigation, reload, stale and late registration plus CLI cases in `packages/coding-agent/test/default-tools-setting.test.ts`. Ready for focused checks.
+
+<!-- implementationsubagent-confidence:8d27600a-57de-421f-9552-99bedf07559f:milestone-4:91% -->
+2026-12-13 06:19 UTC — Focused suites 182 passed, 1 skipped. Root check passed (formatted three files). Review pending legacy selection across first activation, generation collision scope and codemode-only coverage; recheck after hardening.
+
+<!-- implementationsubagent-confidence:8d27600a-57de-421f-9552-99bedf07559f:milestone-5:91% -->
+2026-12-13 06:21 UTC — Prior declaration fallback now covers pending legacy extensions, current registered state takes precedence. Grouped background collision handling and added startup diagnostic, indirect loadout and pending cases. Rechecking.
+
+<!-- implementationsubagent-confidence:8d27600a-57de-421f-9552-99bedf07559f:final:93% -->
+2026-12-13 06:21 UTC — Completed loadout transaction only. Isolated TMPDIR and HF_TOKEN unset: root `npm run check` passed (formatted three files); from `packages/coding-agent`, `node ../../node_modules/vitest/dist/cli.js --run test/default-tools-setting.test.ts test/suite/agent-session-subagents.test.ts` passed 185, skipped one. Real session and fixture definitions verify branch, pending, CLI option forwarding target, rollback and collisions; legacy digest unchanged. Three source/test files above and ledger only. No deviations or blockers. Actual factory definitions and dispatch remain next piece; no CLI process or live provider run.
+
+## 2c — Model sidetask activation
+
+<!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:initial:89% -->
+2026-12-13 06:23 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Foreground hook, worker admission and local SSE fixture provide bounded adapter and focused checks. Isolated TMPDIR available.
+
+<!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:milestone-1:87% -->
+2026-12-13 06:25 UTC — `packages/coding-agent/src/core/{agent-session,subagents/{foreground,load-managed,child,sidetask}}.ts` wired native permissions, hook identity, admission metadata, guidance and manager outcomes. Next exercise real registrations, require boundary and loopback sends.
+
+<!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:milestone-2:88% -->
+2026-12-13 06:27 UTC — `packages/coding-agent/test/default-tools-setting.test.ts` uses real definition, 38/38 passed. Added loopback dispatch, hooks, authority, receipt and codemode checks to `test/sidetask-selected.test.ts`. Running focused checks.
+
+<!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:milestone-3:87% -->
+2026-12-13 06:27 UTC — SSE suite 22/22 passed. Root check formatted five files, tsc rejected renderer variance, unknown args and inferred worker mock requiring metadata. Use defineTool and narrow worker fixture callback type, cover admission metadata and custom base then rerun.
+
+<!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:milestone-4:89% -->
+2026-12-13 06:29 UTC — Added custom base and unavailable guidance checks plus `test/sidetask-worker.test.ts` admission metadata assertion. Four suites 218 passed, one skipped. Root check formatted one file and tsc requires Agent streamFn in custom base fixture. Add fail-fast stub and dedup proof before repeat.
+
+<!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:milestone-5:86% -->
+2026-12-13 06:30 UTC — Selected 22 passed, duplicate-ID test got two HTTP requests not three. Inspect actual session results rather than assuming malformed batch reaches follow-up send.
+
+<!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:milestone-6:89% -->
+2026-12-13 06:30 UTC — Actual tool result shows two concatenated JSON objects: OpenAI chunks with same ID merge before validation. Replay actual validated invocation at the tool adapter instead of malformed wire data.
+
+<!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:milestone-7:91% -->
+2026-12-13 06:31 UTC — Dedup replay passed: original arguments rejected as duplicate, clone refused authorization, one receipt. Ready for full focused and root validation.
+
+<!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:final:93% -->
+2026-12-13 06:31 UTC — Completed model activation. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two tests); packages/coding-agent Vitest default-tools-setting, suite/agent-session-subagents, sidetask-selected and sidetask-worker passed 219, skipped one. Loopback explicit/selected and codemode-only sends verify structured hooks, blocked state, single receipt, native-only tools, guidance, replacement and dedup. Legacy fixture unchanged. Five core files, three tests above and ledger only. No deviations or blockers. Manual commands and wider release gates remain separate; no live provider or build.
