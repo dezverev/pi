@@ -90,7 +90,7 @@ export class NativeLoadout {
 			const active =
 				!native || options.defaults
 					? applyToolModifiers(selected ? [name] : [], options.modifiers).includes(name)
-					: (options.allowed?.(name) ?? options.initial?.includes(name));
+					: selection.native !== false && (options.allowed?.(name) ?? options.initial?.includes(name));
 			if (!active || (!native && !selection.extension)) continue;
 			if (options.registered(name)) result.push(name);
 			else if (!native) pending.add(name);

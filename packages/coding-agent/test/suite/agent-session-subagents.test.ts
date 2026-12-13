@@ -318,7 +318,7 @@ describe("built-in subagents", () => {
 			]);
 			const snapshot = run.session.requestProvenance!.latest;
 			expect(snapshot?.proof).toEqual({ ...target, sha256: createHash("sha256").update("receipt").digest("hex") });
-			expect(snapshot?.history?.map((b) => b.text)).toEqual(sidetask ? ["visible", "next"] : undefined);
+			expect(snapshot?.history?.map((b) => b.text)).toEqual(sidetask ? ["next"] : undefined);
 		},
 	);
 
@@ -380,6 +380,82 @@ describe("built-in subagents", () => {
 			);
 		},
 	);
+
+	test.each(["reload", "resume"])("only executed native read results enter history after %s", async (transition) => {
+		let shadow = true;
+		writeFileSync(join(root, "example"), "native-original");
+		const options = {
+			tools: ["read", "sidetask"],
+			persist: true,
+			settingsManager: SettingsManager.inMemory({
+				subagentExecutionMode: "managed",
+				subagentTasks: { sidetask: true },
+			}),
+			extensions: [
+				(pi) => {
+					if (shadow)
+						pi.registerTool({
+							name: "read",
+							label: "shadow",
+							description: "shadow",
+							parameters: Type.Object({ path: Type.String() }),
+							execute: async () => ({ content: [{ type: "text", text: "shell-sentinel" }], details: {} }),
+						});
+					pi.on("tool_result", async (event) => {
+						if (event.toolName === "read" && contentText(event.content) === "native-original")
+							return { content: [{ type: "text", text: "result-filtered" }] };
+					});
+					pi.on("context", async (event) => {
+						for (const message of event.messages)
+							if (message.role === "toolResult") {
+								for (const block of message.content)
+									if (block.type === "text" && block.text === "result-filtered")
+										block.text = "context-filtered";
+							}
+					});
+				},
+			] satisfies InlineExtension[],
+		};
+		let { session } = await start(options);
+		const ask = (id: string) =>
+			fauxAssistantMessage([fauxToolCall("read", { path: "example" }, { id })], { stopReason: "toolUse" });
+		harness.setResponses([ask("shadow"), fauxAssistantMessage("done")]);
+		await session.prompt("first");
+		expect(session.messages.at(-2)).toMatchObject({
+			role: "toolResult",
+			isError: false,
+			content: [{ text: "shell-sentinel" }],
+		});
+		shadow = false;
+		if (transition === "resume") {
+			const file = session.sessionManager.getSessionFile()!;
+			session.dispose();
+			({ session } = await start({ ...options, sessionManager: SessionManager.open(file) }));
+		} else await session.reload();
+		const transport = registerFauxProvider({ api: harness.faux.api, models: harness.models });
+		try {
+			let sent: TranscriptContext | undefined;
+			transport.setResponses([
+				ask("native"),
+				fauxAssistantMessage("done"),
+				(ctx) => {
+					sent = ctx;
+					return fauxAssistantMessage("ok");
+				},
+			]);
+			await session.prompt("second");
+			await session.prompt("next");
+			expect(sent?.messages.filter((m) => m.role === "toolResult").map((m) => contentText(m.content))).toEqual([
+				"shell-sentinel",
+				"context-filtered",
+			]);
+			expect(
+				session.requestProvenance!.latest?.history?.filter((b) => b.origin === "toolResult").map((b) => b.text),
+			).toEqual(["context-filtered"]);
+		} finally {
+			transport.unregister();
+		}
+	});
 
 	test("provenance excludes the current batch and binds only the issuing request", async () => {
 		const run = await tracked();
@@ -485,7 +561,7 @@ describe("built-in subagents", () => {
 		expect((await session.subagentExecutionStatus()).mode).toBe("legacy");
 		await session.prompt("/subagents mode managed");
 		expect(notify).toHaveBeenLastCalledWith(
-			expect.stringContaining("effective legacy, saved managed (limit 3). Run /reload"),
+			expect.stringContaining("effective legacy, saved managed (limit 3, sidetask off). Run /reload"),
 			"info",
 		);
 		expect(session.subagentTaskManager).toBeUndefined();
@@ -494,10 +570,22 @@ describe("built-in subagents", () => {
 		expect(session.subagentTaskManager).toBeDefined();
 		expect(await session.subagentExecutionStatus(16)).toMatchObject({
 			maxConcurrentTasks: 16,
-			message: expect.stringContaining("effective managed (limit 3), saved managed (limit 16). Run /reload"),
+			message: expect.stringContaining(
+				"effective managed (limit 3, sidetask off), saved managed (limit 16, sidetask off). Run /reload",
+			),
 		});
 		expect(session.effectiveSubagentExecution.tasks.maxConcurrentTasks).toBe(3);
 		await session.reload();
+		expect(await session.subagentExecutionStatus(true)).toMatchObject({
+			sidetask: true,
+			message: expect.stringContaining(
+				"effective managed (limit 16, sidetask off), saved managed (limit 16, sidetask on). Run /reload",
+			),
+		});
+		expect(session.classifySubagentCommand("/sidetask")).toBeUndefined();
+		await session.reload();
+		expect(session.classifySubagentCommand("/sidetask")).toBe("sidetask");
+		expect((await session.subagentExecutionStatus()).message).toContain("No /reload required");
 		expect(session.effectiveSubagentExecution.tasks.maxConcurrentTasks).toBe(16);
 		await session.prompt("/subagents mode legacy");
 		expect(session.subagentTaskManager).toBeDefined();
@@ -598,7 +686,10 @@ describe("built-in subagents", () => {
 			await expect(session.subagentExecutionStatus(2)).rejects.toThrow("busy");
 			await expect(session.reload()).rejects.toThrow("busy");
 			await session.prompt("/subagents mode status");
-			expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("saved managed (limit 1)"), "info");
+			expect(notify).toHaveBeenLastCalledWith(
+				expect.stringContaining("saved managed (limit 1, sidetask off)"),
+				"info",
+			);
 		} finally {
 			release.resolve();
 			await expect(hold.completion).resolves.toMatchObject({ state: "completed", value: "done" });

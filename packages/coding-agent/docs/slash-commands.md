@@ -22,6 +22,9 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 |---|---|
 | `/goal <prompt>` or `/goal @path/to/design.md` | Start [goal mode](subagents.md#goal-mode); `/goal off` stops automatic review and continuation |
 | `/subagents mode [legacy\|managed\|status]` | Show effective and saved [execution mode](subagents.md#execution-mode) or save a choice for `/reload`. Use `/settings` if an extension owns the command. |
+| `/sidetask [on\|off\|toggle\|status\|config]` | Change active selection, show status or inspect the restricted profile. Requires [managed sidetask](subagents.md#sidetask). |
+| `/sidetask model\|globalmodel\|thinking` | Pick a project model, global model or thinking level. Append a value to set directly or `default` to reset that scope. |
+| `/sidetask run <task>` | Run a foreground, explicit-text assignment when idle. No conversation history copied. |
 | `/readsubagent [on\|off\|toggle\|status]` | Control the non-debug scout |
 | `/vettingagents [on\|off\|toggle\|status]` | Control the three-lens reviewer |
 | `/implementationsubagent [on\|off\|toggle\|status\|config]` | Control the implementation worker or show its profile configuration |

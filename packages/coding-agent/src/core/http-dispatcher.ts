@@ -14,7 +14,18 @@ export const HTTP_IDLE_TIMEOUT_CHOICES = [
 ] as const;
 
 const originalGlobalFetch = globalThis.fetch;
+const undiciFetch = undici.fetch as typeof globalThis.fetch;
 let installedGlobalFetch: typeof globalThis.fetch | undefined;
+let transport = Object.freeze({ fetch: undiciFetch, dispatcher: undici.getGlobalDispatcher() });
+
+/** Never call an ambient fetch wrapper, even if installed before SDK import.
+ * Pin both the global identity and dispatcher across the issuing and inherited sends. */
+export function verifiedHttpTransport() {
+	const expected = installedGlobalFetch === undefined ? originalGlobalFetch : undiciFetch;
+	return globalThis.fetch === expected && undici.getGlobalDispatcher() === transport.dispatcher
+		? transport
+		: undefined;
+}
 
 export function parseHttpIdleTimeoutMs(value: unknown): number | undefined {
 	if (typeof value === "string") {
@@ -109,5 +120,6 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
 	if (shouldInstallGlobals) {
 		undici.install?.();
 		installedGlobalFetch = globalThis.fetch;
+		if (installedGlobalFetch === undiciFetch) transport = Object.freeze({ fetch: undiciFetch, dispatcher });
 	}
 }

@@ -11,6 +11,7 @@ type FakeExtensionRunner = {
 };
 
 type FakeSession = {
+	classifySubagentCommand: (text: string) => string | undefined;
 	sessionManager: { getHeader: () => object | undefined };
 	agent: { waitForIdle: () => Promise<void>; subscribe: ReturnType<typeof vi.fn> };
 	state: { messages: AssistantMessage[] };
@@ -64,6 +65,7 @@ function createRuntimeHost(assistantMessage: AssistantMessage): FakeRuntimeHost 
 	const state = { messages: [assistantMessage] };
 
 	const session: FakeSession = {
+		classifySubagentCommand: (text) => (text.startsWith("/sidetask ") ? "sidetask" : undefined),
 		sessionManager: { getHeader: () => undefined },
 		agent: { waitForIdle: async () => {}, subscribe: vi.fn(() => () => {}) },
 		state,
@@ -91,6 +93,19 @@ afterEach(() => {
 });
 
 describe("runPrintMode", () => {
+	it.each(["text", "json"] as const)("rejects manual commands before any %s prompt", async (mode) => {
+		const host = createRuntimeHost(createAssistantMessage({ text: "stale" }));
+		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+		expect(
+			await runPrintMode(host as unknown as Parameters<typeof runPrintMode>[0], {
+				mode,
+				initialMessage: "first",
+				messages: ["/sidetask run test"],
+			}),
+		).toBe(1);
+		expect(host.session.prompt).not.toHaveBeenCalled();
+		expect(error).toHaveBeenCalledWith(expect.stringContaining("/sidetask"));
+	});
 	it("emits session_shutdown in text mode", async () => {
 		const runtimeHost = createRuntimeHost(createAssistantMessage({ text: "done" }));
 		const { session } = runtimeHost;

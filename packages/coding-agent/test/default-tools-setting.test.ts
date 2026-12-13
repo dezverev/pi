@@ -444,6 +444,47 @@ describe("defaultTools setting", () => {
 				await session.shutdown();
 			});
 
+			it("keeps native off under an explicit allowlist until re-enabled", async () => {
+				const manager = createRecordedSession(["read"]);
+				const options = { tools: ["sidetask"] };
+				const { session, late } = await start(manager, settings(), options);
+				expect(session.getCallableToolNames()).toEqual(["sidetask"]);
+				await session.prompt("/sidetask off");
+				late("refresh_tool");
+				expect(session.getCallableToolNames()).toEqual([]);
+				await session.reload();
+				expect(session.getCallableToolNames()).toEqual([]);
+				await session.shutdown();
+				const resumed = await start(manager, settings(), options);
+				expect(resumed.session.getCallableToolNames()).toEqual([]);
+				await resumed.session.prompt("/sidetask on");
+				expect(resumed.session.getCallableToolNames()).toEqual(["sidetask"]);
+				await resumed.session.shutdown();
+			});
+
+			it("keeps CLI removals out of the sidetask ceiling on branch navigation", async () => {
+				const manager = createRecordedSession(["read", "grep"]);
+				const target = manager.appendMessage({ role: "user", content: "target", timestamp: Date.now() });
+				recordLoadoutChange(manager, [], ["grep"]);
+				const { session } = await start(manager, settings(), { tools: ["-read"] });
+				expect(session.getCallableToolNames()).toEqual(["sidetask"]);
+				await session.navigateTree(target, { summarize: false });
+				expect(session.getCallableToolNames().sort()).toEqual(["grep", "sidetask"]);
+				await session.shutdown();
+			});
+
+			it.each([true, false])("preserves unrelated branch selection semantics (managed: %s)", async (managed) => {
+				const manager = createRecordedSession(["read", "grep"]);
+				const target = manager.appendMessage({ role: "user", content: "target", timestamp: Date.now() });
+				recordLoadoutChange(manager, [], ["grep"]);
+				const { session } = await start(manager, managed ? settings() : SettingsManager.inMemory(), {
+					tools: ["-read", "+read", "-grep", "+ls"],
+				});
+				await session.navigateTree(target, { summarize: false });
+				expect(session.getCallableToolNames().sort()).toEqual(managed ? ["read", "sidetask"] : ["grep", "read"]);
+				await session.shutdown();
+			});
+
 			it("does not augment a custom base in an opted-in root", async () => {
 				const services = await createAgentSessionServices({ cwd: tempDir, agentDir, settingsManager: settings() });
 				const session = new AgentSession({

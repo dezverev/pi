@@ -36,6 +36,11 @@ type InteractiveModePrivate = {
 
 const interactiveModePrototype = InteractiveMode.prototype as unknown as InteractiveModePrivate;
 
+const controls = InteractiveMode.prototype as unknown as {
+	rejectBusySubmission(text: string): boolean;
+	handleFollowUp(this: SubmitContext): Promise<void>;
+};
+
 function createSubmitContext(): SubmitContext {
 	return {
 		defaultEditor: {},
@@ -55,6 +60,36 @@ function createSubmitContext(): SubmitContext {
 }
 
 describe("InteractiveMode startup input", () => {
+	it("submits status directly instead of steering a manual task", async () => {
+		const context = Object.assign(createSubmitContext(), {
+			showError: vi.fn(),
+			rejectBusySubmission: controls.rejectBusySubmission,
+		});
+		Object.assign(context.session, {
+			isStreaming: true,
+			isManualSidetaskRunning: true,
+			classifySubagentCommand: () => "sidetask",
+		});
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		await context.defaultEditor.onSubmit?.("/sidetask status");
+		await context.defaultEditor.onSubmit?.("/sidetask off");
+		expect(context.session.prompt).toHaveBeenCalledExactlyOnceWith("/sidetask status");
+		expect(context.showError).toHaveBeenCalledOnce();
+	});
+	it("refuses both compaction queue paths before history or expansion", async () => {
+		const context = Object.assign(createSubmitContext(), {
+			showError: vi.fn(),
+			rejectBusySubmission: controls.rejectBusySubmission,
+		});
+		Object.assign(context.session, { isCompacting: true, classifySubagentCommand: () => "sidetask" });
+		Object.assign(context.editor, { getText: () => "/sidetask run task" });
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		await context.defaultEditor.onSubmit?.("/sidetask run task");
+		await controls.handleFollowUp.call(context);
+		expect(context.showError).toHaveBeenCalledTimes(2);
+		expect(context.session.prompt).not.toHaveBeenCalled();
+		expect(context.editor.addToHistory).not.toHaveBeenCalled();
+	});
 	it("restores a prompt submitted while managed-tool setup is running", () => {
 		const context: StartupSubmitContext = {
 			editor: { setText: vi.fn() },

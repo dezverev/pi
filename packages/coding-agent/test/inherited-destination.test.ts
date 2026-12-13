@@ -10,6 +10,7 @@ import {
 	resetApiProviders,
 } from "@earendil-works/pi-ai/compat";
 import { expect, it, vi } from "vitest";
+import { setupCli } from "../src/cli/setup.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
@@ -18,6 +19,18 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 import { VIRTUAL_MODEL_API } from "../src/core/virtual-models.ts";
 
 it("binds inherited requests to the issuing SDK send, including retries and redirect denial", async () => {
+	const previousFetch = globalThis.fetch;
+	const { title, emitWarning } = process;
+	vi.stubEnv("PI_CODING_AGENT", undefined);
+	vi.stubEnv("AI_AGENT", undefined);
+	try {
+		setupCli();
+		expect(globalThis.fetch).not.toBe(previousFetch);
+	} finally {
+		process.title = title;
+		process.emitWarning = emitWarning;
+		vi.unstubAllEnvs();
+	}
 	const root = mkdtempSync(join(tmpdir(), "pi-destination-"));
 	const captures: { path: string | undefined; body: string }[] = [];
 	let status = 200;
@@ -101,6 +114,48 @@ it("binds inherited requests to the issuing SDK send, including retries and redi
 			} finally {
 				vi.unstubAllEnvs();
 			}
+			vi.stubEnv("OPENAI_CUSTOM_HEADERS", "X-Tenant: changed");
+			try {
+				await deny(send());
+			} finally {
+				vi.unstubAllEnvs();
+			}
+			const changeAtWire = vi.fn(() => vi.stubEnv("OPENAI_CUSTOM_HEADERS", "X-Tenant: late"));
+			try {
+				await deny(
+					runtime.streamInherited(snapshot, model, { messages }, { maxRetries: 0 }, changeAtWire).result(),
+				);
+				expect(changeAtWire).toHaveBeenCalledOnce();
+			} finally {
+				vi.unstubAllEnvs();
+			}
+			const wrapper = vi.fn(globalThis.fetch);
+			vi.stubGlobal("fetch", wrapper);
+			try {
+				await deny(send());
+				expect(wrapper).not.toHaveBeenCalled();
+			} finally {
+				vi.unstubAllGlobals();
+			}
+			// Inject during SDK header assembly, independently of process.env.
+			for (const name of ["authorization", "x-tenant", "x-stainless-route", "openai-project"]) {
+				const append = Headers.prototype.append;
+				let injected = false;
+				const spy = vi.spyOn(Headers.prototype, "append").mockImplementation(function (this: Headers, key, value) {
+					if (!injected && key.toLowerCase() === "authorization") {
+						injected = true;
+						append.call(this, name, "changed");
+						if (name === "authorization") return;
+					}
+					append.call(this, key, value);
+				});
+				try {
+					await deny(send());
+					expect(injected).toBe(true);
+				} finally {
+					spy.mockRestore();
+				}
+			}
 			await deny(send({}, { ...model, baseUrl: `${baseUrl}/other` }));
 			await deny(send({}, { ...model, id: "other" }));
 			await deny(send({}, { ...model, provider: "other" }));
@@ -139,6 +194,14 @@ it("binds inherited requests to the issuing SDK send, including retries and redi
 			expect(captures).toHaveLength(4);
 			expect(captures[3].path).toBe("/v1/chat/completions");
 			status = 503;
+			onRetry = () => vi.stubEnv("OPENAI_CUSTOM_HEADERS", "X-Tenant: changed");
+			try {
+				await deny(send({ maxRetries: 1 }));
+				expect(captures).toHaveLength(5);
+			} finally {
+				vi.unstubAllEnvs();
+			}
+			status = 503;
 			const api = getApiProvider("openai-completions")!;
 			onRetry = () => registerApiProvider({ api: "openai-completions", stream: api.stream, streamSimple: handler });
 			await deny(send({ maxRetries: 1 }));
@@ -147,7 +210,7 @@ it("binds inherited requests to the issuing SDK send, including retries and redi
 			resetApiProviders(); // Even a fresh built-in is a different dispatch identity.
 			await deny(send());
 			expect(handler).not.toHaveBeenCalled();
-			expect(captures).toHaveLength(5);
+			expect(captures).toHaveLength(6);
 		} finally {
 			await session.shutdown();
 		}

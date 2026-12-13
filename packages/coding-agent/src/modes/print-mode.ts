@@ -135,6 +135,11 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 		await rebindSession();
 
+		// Check the whole batch before spending or printing an unrelated previous answer.
+		for (const text of [initialMessage, ...messages]) {
+			if (text && session.classifySubagentCommand(text) === "sidetask")
+				throw new Error("Manual /sidetask is unavailable in print and JSON modes.");
+		}
 		if (initialMessage) {
 			await session.prompt(initialMessage, { images: initialImages });
 		}

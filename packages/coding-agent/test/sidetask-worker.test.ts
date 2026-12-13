@@ -192,6 +192,22 @@ test("real worker keeps fixed constraints, only native text tools, inherited eff
 	expect(timer.mock.calls.some(([ms]) => ms > 1790000 && ms <= 1800000)).toBe(true);
 });
 
+test.each(["admission", "dispatch"])("honors role wildcard removals at %s", async (phase) => {
+	const restricted = ["*", "-read"];
+	settings({ defaultTools: phase === "admission" ? restricted : ["*"] });
+	const bind = admit();
+	settings({ defaultTools: phase === "dispatch" ? restricted : ["*"] });
+	const calls: string[][] = [];
+	harness.setResponses([
+		(context) => {
+			calls.push(getCurrentTools(context.messages).map((t) => t.name));
+			return answer();
+		},
+	]);
+	await start(bind);
+	expect(calls).toEqual([["grep", "find", "ls"]]);
+});
+
 test.each([{ expected: ["read"] }, { expected: [] }])(
 	"intersects both native callable and role selections twice: $expected",
 	async ({ expected }) => {

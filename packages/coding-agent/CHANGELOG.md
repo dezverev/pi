@@ -4,6 +4,7 @@
 
 ### Added
 
+- **[Sidetask](docs/subagents.md#sidetask):** In managed mode, opt in via `/settings` and `/reload` for read-only foreground assignments. `/sidetask run` uses explicit text; model calls can share selected history with a verified parent destination.
 - **[Managed foreground subagents](docs/subagents.md#execution-mode):** Opt in with `/subagents mode managed` and `/reload` to limit concurrent specialist calls per session. Direct execution remains the default.
 
 ## [1.9.1] - 2026-12-12

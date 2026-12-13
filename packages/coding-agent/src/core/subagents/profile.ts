@@ -16,7 +16,7 @@ import { createToolNameMatcher } from "../mcp-servers.ts";
 import { findExactModelReferenceMatch } from "../model-resolver.ts";
 import { ModelRuntime } from "../model-runtime.ts";
 import type { ResourceLoader } from "../resource-loader.ts";
-import { SettingsManager } from "../settings-manager.ts";
+import { applyToolModifiers, SettingsManager } from "../settings-manager.ts";
 import { isVirtualModel } from "../virtual-models.ts";
 import type { SubagentName, SubagentProfileName } from "./names.ts";
 import { readProjectSubagentModel, writeProjectSubagentModel } from "./project-model.ts";
@@ -256,7 +256,11 @@ function sidetaskResources(agentDir: string, instructions?: string): ResourceLoa
 export function sidetaskTools(settings: SettingsManager) {
 	checkProfileErrors(settings);
 	const ceiling = ["read", "grep", "find", "ls"];
-	return ceiling.filter(createToolNameMatcher(settings.getDefaultTools(ceiling) ?? ceiling));
+	const matches = createToolNameMatcher(settings.getDefaultTools(ceiling) ?? ceiling);
+	// Exact removals cannot subtract from an unexpanded pattern. Replay them on concrete names.
+	const entries = settings.getSettings().defaultTools;
+	const selected = applyToolModifiers(ceiling.filter(matches), Array.isArray(entries) ? entries : []);
+	return ceiling.filter((name) => selected.includes(name));
 }
 
 async function loadSidetaskServices(options: SidetaskProfileOptions, settingsManager: SettingsManager) {

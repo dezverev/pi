@@ -72,6 +72,7 @@ import {
 import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
+import { verifiedHttpTransport } from "./http-dispatcher.ts";
 import { ModelConfig } from "./model-config.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
 import {
@@ -182,10 +183,28 @@ const destinations = new WeakMap<
 		owner: ModelRuntime;
 		digest: string;
 		tenant: string;
+		transport: NonNullable<ReturnType<typeof verifiedHttpTransport>>;
 		dispatch: NonNullable<ReturnType<typeof trustedOpenAICompletions>>;
 	}
 >();
-const nativeFetch = globalThis.fetch;
+// SDK headers are assembled after provider auth. Unknown names can select a
+// different tenant even if the endpoint and bearer are unchanged.
+const verifiedHeaderNames = new Set([
+	"accept",
+	"authorization",
+	"content-type",
+	"user-agent",
+	"openai-organization",
+	"openai-project",
+	"x-stainless-arch",
+	"x-stainless-lang",
+	"x-stainless-os",
+	"x-stainless-package-version",
+	"x-stainless-retry-count",
+	"x-stainless-runtime",
+	"x-stainless-runtime-version",
+	"x-stainless-timeout",
+]);
 function refuseInheritance(): never {
 	throw new Error("Unverified inherited context destination; use explicit context instead");
 }
@@ -828,6 +847,7 @@ export class ModelRuntime implements Models {
 		checkWire?: (bytes: number, output: unknown) => void,
 	) {
 		const dispatch = trustedOpenAICompletions();
+		const transport = verifiedHttpTransport();
 		const { provider, api, id, baseUrl } = model;
 		const physical = this.getPhysicalModel(provider, id);
 		const config = this.config.getProvider(provider);
@@ -851,7 +871,8 @@ export class ModelRuntime implements Models {
 			(inherited && request.onPayload) ||
 			request.fetch ||
 			Object.keys(request.headers ?? {}).length ||
-			globalThis.fetch !== nativeFetch
+			process.env.OPENAI_CUSTOM_HEADERS !== undefined ||
+			!transport
 		)
 			return;
 		const endpoint = URL.parse(`${baseUrl.replace(/\/$/, "")}/chat/completions`);
@@ -870,36 +891,48 @@ export class ModelRuntime implements Models {
 			.digest("hex");
 		const matches = () => {
 			const bound = destinations.get(snapshot);
-			return bound?.owner === this && bound.dispatch === dispatch && bound.digest === digest;
+			return (
+				bound?.owner === this &&
+				bound.dispatch === dispatch &&
+				bound.digest === digest &&
+				bound.transport === transport
+			);
 		};
 		if (inherited && !matches()) refuseInheritance();
 		// The OpenAI SDK invokes fetch anew on every retry. Check the actual wire URL,
 		// bearer and serialized model, and forbid automatic redirect replay.
 		request.fetch = async (input, init) => {
-			const headers = new Headers(init?.headers);
+			if (String(input) !== endpoint.href || init?.method !== "POST" || typeof init.body !== "string")
+				refuseInheritance();
+			const body = JSON.parse(init.body);
+			if (body.model !== id) refuseInheritance();
+			checkWire?.(Buffer.byteLength(init.body), body.max_completion_tokens ?? body.max_tokens);
+			const headers = new Headers(init.headers);
 			// The SDK can also obtain tenant routing from the process environment.
 			const tenant = createHash("sha256")
 				.update(JSON.stringify([headers.get("openai-organization"), headers.get("openai-project")]))
 				.digest("hex");
 			const bound = destinations.get(snapshot);
 			if (
-				String(input) !== endpoint.href ||
-				init?.method !== "POST" ||
-				typeof init.body !== "string" ||
-				JSON.parse(init.body).model !== id ||
+				headers.get("openai-organization") !== (process.env.OPENAI_ORG_ID?.trim() || null) ||
+				headers.get("openai-project") !== (process.env.OPENAI_PROJECT_ID?.trim() || null) ||
 				headers.get("authorization") !== `Bearer ${apiKey}` ||
 				trustedOpenAICompletions() !== dispatch ||
-				globalThis.fetch !== nativeFetch ||
+				verifiedHttpTransport() !== transport ||
+				process.env.OPENAI_CUSTOM_HEADERS !== undefined ||
+				Array.from(headers.keys()).some((name) => !verifiedHeaderNames.has(name)) ||
 				(bound && (bound.tenant !== tenant || !matches())) ||
 				(inherited && !bound)
 			)
 				refuseInheritance();
-			if (checkWire) {
-				const body = JSON.parse(init.body);
-				checkWire(Buffer.byteLength(init.body), body.max_completion_tokens ?? body.max_tokens);
-			}
-			if (!bound) destinations.set(snapshot, { owner: this, dispatch, digest, tenant });
-			return nativeFetch(input, { ...init, redirect: "error" });
+			if (!bound) destinations.set(snapshot, { owner: this, dispatch, digest, tenant, transport });
+			return transport.fetch(endpoint.href, {
+				method: "POST",
+				body: init.body,
+				signal: init.signal,
+				headers,
+				redirect: "error",
+			});
 		};
 		return dispatch;
 	}

@@ -817,6 +817,13 @@ export class InteractiveMode {
 			};
 		}
 
+		if (this.session.classifySubagentCommand("/sidetask") === "sidetask") {
+			slashCommands.push({
+				name: "sidetask",
+				description: "Read-only independent assignment",
+				argumentHint: "[on|off|toggle|status|model|globalmodel|thinking|config|run <task>]",
+			});
+		}
 		if (!this.session.extensionRunner.getCommand("subagents")) {
 			slashCommands.push({
 				name: "subagents",
@@ -3321,10 +3328,29 @@ export class InteractiveMode {
 		this.showStatus("Startup is still in progress");
 	}
 
+	private rejectBusySubmission(text: string): boolean {
+		const command = this.session.classifySubagentCommand(text);
+		if (this.session.isManualSidetaskRunning && command !== "subagents") {
+			this.showError("Session busy with /sidetask. Wait for cleanup or abort.");
+			return true;
+		}
+		if (command === "sidetask" && (this.session.isCompacting || this.session.isStreaming)) {
+			this.showError("Cannot queue /sidetask. Submit it when idle.");
+			return true;
+		}
+		return false;
+	}
+
 	private setupEditorSubmitHandler(): void {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+			if (this.session.isManualSidetaskRunning && /^\/sidetask(?:\s+status)?$/u.test(text)) {
+				this.editor.setText("");
+				await this.session.prompt(text);
+				return;
+			}
+			if ((this.session.isStreaming || this.session.isCompacting) && this.rejectBusySubmission(text)) return;
 
 			// Handle commands
 			if (text === "/settings") {
@@ -4669,7 +4695,7 @@ export class InteractiveMode {
 
 	private async handleFollowUp(): Promise<void> {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
-		if (!text) return;
+		if (!text || this.rejectBusySubmission(text)) return;
 
 		// Queue input during compaction (extension commands execute immediately)
 		if (this.session.isCompacting) {
@@ -4969,7 +4995,7 @@ export class InteractiveMode {
 
 	private isExtensionCommand(text: string): boolean {
 		if (!text.startsWith("/")) return false;
-		if (this.session.isSubagentModeCommand(text)) return true;
+		if (this.session.classifySubagentCommand(text) === "subagents") return true;
 		// Like extension commands, native goal controls must not wait in the compaction queue.
 		if (text === "/goal" || /^\/goal\s+off$/u.test(text)) return true;
 

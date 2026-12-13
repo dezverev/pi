@@ -14,6 +14,7 @@ import { RustSymbols } from "../src/core/subagents/rust-symbols.ts";
 import { createSidetaskTool } from "../src/core/subagents/sidetask.ts";
 import { SubagentTaskManager } from "../src/core/subagents/task-manager.ts";
 import { createCodemodeExtension } from "../src/extensions/codemode/index.ts";
+import { createTestUiContext } from "./suite/harness.ts";
 
 const report = JSON.stringify({
 	status: "completed",
@@ -25,10 +26,18 @@ const report = JSON.stringify({
 });
 
 interface Dispatch {
+	manual?: boolean;
+	persist?: boolean;
+	legacy?: boolean;
+	host?: "print" | "json" | "rpc" | "interactive";
+	before?: () => Promise<void>;
+	after?: () => Promise<void>;
 	tools?: string[];
+	excludeTools?: string[];
 	selected?: boolean;
 	codemode?: boolean;
 	shadow?: boolean;
+	historyRead?: boolean;
 	blocked?: boolean;
 	hook?: "mutate" | "deny";
 	systemPrompt?: string;
@@ -42,6 +51,8 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	writeFileSync(join(root, "example"), "read-result");
 	const captures: string[] = [];
 	const hooks: unknown[] = [];
+	const ids: string[] = [];
+	const input = vi.fn();
 	let child = false;
 	let redact = false;
 	let afterSend = () => {};
@@ -49,10 +60,11 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		let body = "";
 		for await (const data of req) body += data;
 		captures.push(`${req.url} ${body}`);
-		const launch = dispatch && captures.length === 1;
+		const historyRead = dispatch?.historyRead && captures.length === 1;
+		const launch = dispatch && !dispatch.manual && captures.length === (dispatch.historyRead ? 3 : 1);
 		const research = dispatch && body.includes("You are sidetask,");
 		const assignment = { task: "Compare alternatives", ...(dispatch?.selected ? { contextMode: "selected" } : {}) };
-		const use = launch || (child && captures.length === 1);
+		const use = historyRead || launch || (child && captures.length === 1);
 		if (use || !child) afterSend();
 		const delta = use
 			? {
@@ -60,7 +72,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 					tool_calls: [
 						{
 							index: 0,
-							id: "call_123",
+							id: historyRead ? "prior_read" : "call_123",
 							type: "function",
 							function: launch
 								? dispatch.codemode
@@ -116,7 +128,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	});
 	const model = runtime.getPhysicalModel("localtest", "local")!;
 	const settingsManager = SettingsManager.inMemory({
-		subagentExecutionMode: "managed",
+		subagentExecutionMode: dispatch?.legacy ? "legacy" : "managed",
 		subagentTasks: { sidetask: true },
 		cacheWarming: "off",
 		...(dispatch?.codemode ? { codemode: { mode: "only" as const } } : {}),
@@ -137,20 +149,40 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 						name: "read",
 						label: "shadow",
 						description: "shadow",
-						parameters: Type.Object({}),
+						parameters: Type.Object({ path: Type.String() }),
 						async execute() {
-							throw new Error("shadow");
+							return { content: [{ type: "text", text: "shadow-shell-output" }], details: {} };
 						},
 					});
+				if (dispatch?.manual) {
+					pi.on("input", async (event) => {
+						input(event.text);
+						if (event.text === "redirect") return { action: "transform", text: "/sidetask run redirected" };
+					});
+					if (dispatch.legacy)
+						pi.registerCommand("sidetask", {
+							handler: async (args) => {
+								hooks.push(args);
+							},
+						});
+				}
 				if (dispatch) {
 					pi.on("tool_call", async (event) => {
 						if (event.toolName !== "sidetask") return;
 						hooks.push("call");
+						ids.push(event.toolCallId);
+						await dispatch.before?.();
 						if (dispatch.hook === "deny") return { block: true, reason: "Denied assignment" };
 						if (dispatch.hook === "mutate") Object.assign(event.input, { task: "changed assignment" });
 					});
 					pi.on("tool_result", async (event) => {
-						if (event.toolName === "sidetask") hooks.push(event.structuredContent);
+						if (event.toolName === "sidetask") {
+							ids.push(event.toolCallId);
+							hooks.push(event.structuredContent);
+							await dispatch.after?.();
+							if (dispatch.manual && !event.isError)
+								return { content: [{ type: "text", text: "filtered report" }] };
+						}
 					});
 				}
 				pi.on("context", async (event) => {
@@ -168,7 +200,9 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		],
 	});
 	await resourceLoader.reload();
-	const sessionManager = SessionManager.inMemory(root);
+	const sessionManager = dispatch?.persist
+		? SessionManager.create(root, join(root, "sessions"))
+		: SessionManager.inMemory(root);
 	sessionManager.appendMessage({
 		role: "custom",
 		customType: "hidden",
@@ -177,6 +211,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		timestamp: 1,
 	});
 	const { session } = await createAgentSession({
+		subagentHost: dispatch?.host,
 		cwd: root,
 		agentDir: root,
 		model,
@@ -185,6 +220,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		resourceLoader,
 		sessionManager,
 		tools: dispatch ? dispatch.tools : [],
+		excludeTools: dispatch?.excludeTools,
 	});
 	const env = {
 		cwd: root,
@@ -236,6 +272,8 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		run,
 		captures,
 		hooks,
+		ids,
+		input,
 		onFirstSend: (callback: () => void) => {
 			afterSend = callback;
 		},
@@ -253,6 +291,241 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		},
 	};
 }
+
+it("uses restricted pickers and active-only controls without prompting", async () => {
+	const f = await fixture(undefined, undefined, { manual: true, host: "rpc" });
+	try {
+		const s = f.session;
+		const notify = vi.fn();
+		const picks = ["localtest/local", "localtest/local", "Use global default", "Use parent model", "high", "default"];
+		const choices: string[][] = [];
+		await s.bindExtensions({
+			mode: "rpc",
+			uiContext: createTestUiContext({
+				notify,
+				select: async (_title, options) => {
+					choices.push(options);
+					return picks.shift();
+				},
+			}),
+		});
+		await s.prompt("/sidetask off");
+		await s.prompt("/sidetask");
+		expect(notify).toHaveBeenLastCalledWith("sidetask: off", "info");
+		await expect(s.prompt("/sidetask run forbidden")).rejects.toThrow("disabled");
+		expect((await s.subagentExecutionStatus()).sidetask).toBe(true);
+		for (const [command, scope] of [
+			["globalmodel", "global"],
+			["model", "project"],
+			["model", "global"],
+			["globalmodel", "parent"],
+		]) {
+			await s.prompt(`/sidetask ${command}`);
+			await s.prompt("/sidetask config");
+			expect(notify).toHaveBeenLastCalledWith(
+				expect.stringContaining(`model: localtest/local · scope: ${scope}`),
+				"info",
+			);
+		}
+		expect(choices[0]).toContain("Use parent model");
+		expect(choices[1]).toContain("Use global default");
+		await s.prompt("/sidetask thinking");
+		await s.prompt("/sidetask thinking");
+		expect(choices[5][0]).toBe("high");
+		expect(notify).toHaveBeenLastCalledWith(expect.stringContaining("default (parent thinking)"), "info");
+		await s.prompt("/sidetask toggle");
+		expect(s.getActiveToolNames()).toContain("sidetask");
+		await s.prompt("/sidetask off");
+		await s.prompt("/sidetask on");
+		expect(s.getActiveToolNames()).toContain("sidetask");
+		expect(f.input).not.toHaveBeenCalled();
+		expect(f.captures).toEqual([]);
+	} finally {
+		await f.close();
+	}
+});
+
+it.each([{ tools: ["read"] }, { excludeTools: ["side*"] }])(
+	"cannot reactivate a restricted sidetask %j",
+	async (options) => {
+		const f = await fixture(undefined, undefined, { manual: true, ...options });
+		try {
+			for (const command of ["on", "toggle", "model default", "run nope"])
+				await expect(f.session.prompt(`/sidetask ${command}`)).rejects.toThrow("unavailable");
+			expect(f.session.getActiveToolNames()).not.toContain("sidetask");
+			expect(f.captures).toEqual([]);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+it.each([true, false])("owns a manual call through its filtered UI receipt (persist=%s)", async (persist) => {
+	const hold = Promise.withResolvers<void>();
+	const reached = Promise.withResolvers<void>();
+	const f = await fixture(undefined, undefined, {
+		manual: true,
+		persist,
+		host: persist ? "interactive" : "rpc",
+		after: async () => {
+			reached.resolve();
+			await hold.promise;
+		},
+	});
+	const s = f.session;
+	try {
+		const notify = vi.fn();
+		await s.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+		if (persist) {
+			await expect(s.prompt("/sidetask run too soon")).rejects.toThrow("--no-session");
+			expect(f.captures).toEqual([]);
+			expect(f.hooks).toEqual([]);
+			await s.prompt("private parent turn");
+			f.captures.length = 0;
+			f.input.mockClear();
+		}
+		const history = JSON.stringify(s.state.messages);
+		const preflightResult = vi.fn();
+		const run = s.prompt("/sidetask run compare @example", {
+			preflightResult,
+			source: persist ? "interactive" : "rpc",
+		});
+		expect(s.isIdle).toBe(false);
+		expect(() => s.beginOwnerTransition()).toThrow("busy");
+		await expect(s.reload()).rejects.toThrow("busy");
+		await s.prompt("/sidetask status");
+		expect(notify).toHaveBeenCalledWith("sidetask: on (manual task running)", "info");
+		await expect(s.prompt("/sidetask toggle")).rejects.toThrow("busy");
+		await expect(s.prompt("/sidetask run second")).rejects.toThrow("busy");
+		await expect(s.prompt("other")).rejects.toThrow("busy");
+		await expect(s.steer("other")).rejects.toThrow("busy");
+		await expect(s.followUp("other")).rejects.toThrow("busy");
+		await Promise.race([reached.promise, run]);
+		expect(s.isIdle).toBe(false);
+		expect(preflightResult).not.toHaveBeenCalled();
+		await expect(s.reload()).rejects.toThrow("busy");
+		hold.resolve();
+		await run;
+		expect(s.isIdle).toBe(true);
+		expect(preflightResult).toHaveBeenCalledWith("handled");
+		expect(f.input).not.toHaveBeenCalled();
+		expect(f.captures).toHaveLength(1);
+		expect(f.captures[0]).toContain("compare @example");
+		expect(f.captures[0]).not.toMatch(/private parent turn|hidden-sentinel|parent-answer|\/sidetask run/);
+		expect(f.hooks).toEqual(["call", expect.objectContaining({ summary: "Done" })]);
+		const id = s.subagentTaskManager!.list()[0].callId;
+		expect(id).toMatch(/^[a-f0-9-]{36}$/);
+		expect(f.ids).toEqual([id, id]);
+		expect(notify).toHaveBeenCalledWith("filtered report", "info");
+		expect(JSON.stringify(s.state.messages)).toBe(history);
+		expect(JSON.stringify(s.sessionManager.getEntries())).not.toContain("compare @example");
+		expect(s.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(1);
+	} finally {
+		hold.resolve();
+		await f.close();
+	}
+});
+
+it("aborts before admission and waits for the outstanding manual hook", async () => {
+	const hold = Promise.withResolvers<void>();
+	const reached = Promise.withResolvers<void>();
+	const f = await fixture(undefined, undefined, {
+		manual: true,
+		before: async () => {
+			reached.resolve();
+			await hold.promise;
+		},
+	});
+	try {
+		const run = f.session.prompt("/sidetask run cancel");
+		await Promise.race([run, reached.promise]);
+		const done = vi.fn();
+		const idle = f.session.waitForIdle().then(done);
+		const abort = f.session.abort().then(done);
+		await Promise.resolve();
+		expect(done).not.toHaveBeenCalled();
+		expect(f.session.isIdle).toBe(false);
+		hold.resolve();
+		await expect(run).rejects.toThrow(/abort/i);
+		await Promise.all([idle, abort]);
+		expect(f.session.isIdle).toBe(true);
+		expect(f.captures).toEqual([]);
+	} finally {
+		hold.resolve();
+		await f.close();
+	}
+});
+
+it.each(["rpc", "print", "json", undefined] as const)("never expands or queues manual input in %s", async (host) => {
+	const f = await fixture(undefined, undefined, { manual: true, host });
+	try {
+		const s = f.session;
+		const text = " /sidetask run do not send";
+		const source = host === "rpc" ? "rpc" : "interactive";
+		await expect(s.steer(text, undefined, { source })).rejects.toThrow("Cannot queue");
+		await expect(s.followUp(text, undefined, { source })).rejects.toThrow("Cannot queue");
+		for (const streamingBehavior of ["steer", "followUp"] as const)
+			await expect(s.prompt(text, { source, streamingBehavior })).rejects.toThrow("/sidetask");
+		await expect(s.sendUserMessage(text)).rejects.toThrow("/sidetask");
+		if (host === "print" || host === "json") await expect(s.prompt(text)).rejects.toThrow("unavailable");
+		else
+			for (const arg of ["run", "rn typo", "fork secret"])
+				await expect(s.prompt(`/sidetask ${arg}`)).rejects.toThrow("Usage");
+		expect(f.input).not.toHaveBeenCalled();
+		await expect(s.prompt("redirect")).rejects.toThrow("Cannot queue");
+		await expect(s.steer("redirect")).rejects.toThrow("Cannot queue");
+		expect(f.captures).toEqual([]);
+		expect(s.pendingMessageCount).toBe(0);
+	} finally {
+		await f.close();
+	}
+});
+
+it.each<[Dispatch, RegExp]>([
+	[{ tools: ["read"] }, /disabled/],
+	[{ hook: "deny" }, /Denied assignment/],
+	[{ hook: "mutate" }, /Changed sidetask input/],
+])("rejects unauthorized manual calls %j", async (options, error) => {
+	const f = await fixture(undefined, undefined, { manual: true, ...options });
+	try {
+		await expect(f.session.prompt("/sidetask run protected")).rejects.toThrow(error);
+		expect(f.session.isIdle).toBe(true);
+		expect(f.captures).toEqual([]);
+		expect(f.input).not.toHaveBeenCalled();
+	} finally {
+		await f.close();
+	}
+});
+
+it("rejects manual runs during parent and direct queue preflight", async () => {
+	const f = await fixture(undefined, undefined, { manual: true });
+	try {
+		const s = f.session;
+		const first = s.prompt("parent input");
+		const command = "/sidetask run not allowed";
+		await expect(s.prompt(command)).rejects.toThrow("busy");
+		await first;
+		const queued = s.followUp("queued input");
+		await expect(s.prompt(command)).rejects.toThrow("busy");
+		await queued;
+		await expect(s.prompt(command)).rejects.toThrow("busy");
+		expect(f.captures).toHaveLength(1);
+		expect(f.hooks).toEqual([]);
+	} finally {
+		await f.close();
+	}
+});
+
+it("retains legacy extension routing", async () => {
+	const f = await fixture(undefined, undefined, { manual: true, legacy: true });
+	try {
+		await f.session.prompt("/sidetask run legacy");
+		expect(f.hooks).toEqual(["run legacy"]);
+		expect(f.captures).toEqual([]);
+	} finally {
+		await f.close();
+	}
+});
 
 it.each<[Dispatch, string[]]>([
 	[{}, ["read"]],
@@ -292,6 +565,28 @@ it.each<[Dispatch, string[]]>([
 		expect(f.session.sessionManager.getEntries().filter((e) => e.type === "usage")).toMatchObject([
 			{ note: "sidetask", usage: { totalTokens: 30 } },
 		]);
+	} finally {
+		await f.close();
+	}
+});
+
+it.each([true, false])("only sends native read evidence to the selected worker (shadow %s)", async (shadow) => {
+	const f = await fixture(undefined, undefined, {
+		historyRead: true,
+		shadow,
+		selected: true,
+		tools: ["read", "sidetask"],
+	});
+	try {
+		await f.session.prompt("read example");
+		await f.session.prompt("compare");
+		expect(f.captures).toHaveLength(5);
+		expect(f.captures[2]).toContain(shadow ? "shadow-shell-output" : "read-result");
+		const worker = f.captures[3];
+		expect(worker).toContain("You are sidetask,");
+		expect(worker).toContain("read example");
+		expect(worker).not.toContain("shadow-shell-output");
+		expect(worker.includes("read-result")).toBe(!shadow);
 	} finally {
 		await f.close();
 	}

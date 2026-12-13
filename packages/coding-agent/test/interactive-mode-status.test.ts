@@ -679,6 +679,20 @@ describe("InteractiveMode.createBaseAutocompleteProvider", () => {
 			fdPath: null,
 		};
 
+		Object.assign(fakeThis.session.extensionRunner, { getCommand: () => undefined });
+		let enabled = false;
+		Object.assign(fakeThis.session, {
+			classifySubagentCommand: (text: string) => (enabled && text === "/sidetask" ? "sidetask" : undefined),
+		});
+		const complete = async () =>
+			(
+				await createBaseAutocompleteProvider
+					.call(fakeThis)
+					.getSuggestions(["/sideta"], 0, 7, { signal: new AbortController().signal })
+			)?.items.map((item) => item.value) ?? [];
+		expect(await complete()).toEqual([]);
+		enabled = true;
+		expect(await complete()).toContain("sidetask");
 		const provider = createBaseAutocompleteProvider.call(fakeThis);
 		const line = "/model codexgpt";
 		const suggestions = await provider.getSuggestions([line], 0, line.length, {
@@ -732,6 +746,8 @@ describe("InteractiveMode.createBaseAutocompleteProvider", () => {
 			],
 		};
 
+		Object.assign(fakeThis.session.extensionRunner, { getCommand: () => undefined });
+		Object.assign(fakeThis.session, { classifySubagentCommand: () => undefined });
 		const provider = createBaseAutocompleteProvider.call(fakeThis);
 		const line = "/login subscription anthrop";
 		const suggestions = await provider.getSuggestions([line], 0, line.length, {

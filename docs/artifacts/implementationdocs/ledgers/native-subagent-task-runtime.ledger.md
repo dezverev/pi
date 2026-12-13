@@ -658,3 +658,100 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:574b11ff-9913-4317-81ee-22e04d169ac0:final:93% -->
 2026-12-13 06:31 UTC — Completed model activation. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two tests); packages/coding-agent Vitest default-tools-setting, suite/agent-session-subagents, sidetask-selected and sidetask-worker passed 219, skipped one. Loopback explicit/selected and codemode-only sends verify structured hooks, blocked state, single receipt, native-only tools, guidance, replacement and dedup. Legacy fixture unchanged. Five core files, three tests above and ledger only. No deviations or blockers. Manual commands and wider release gates remain separate; no live provider or build.
+
+## 2c — Manual sidetask submission
+
+<!-- implementationsubagent-confidence:8a37c89f-e880-4d4e-82f9-4f58b160bcdd:initial:88% -->
+2026-12-13 06:33 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Session hook, preflight and idle seams plus existing loopback fixture support a single guarded command across hosts, focused suites and root check. No blockers.
+
+<!-- implementationsubagent-confidence:8a37c89f-e880-4d4e-82f9-4f58b160bcdd:milestone-1:87% -->
+2026-12-13 06:36 UTC — `packages/coding-agent/src/{core/agent-session,modes/{interactive/interactive-mode,print-mode}}.ts` now gate manual submission, hook execution, owner/idle/abort and expansion. RPC forwards directly to session. Next exercise loopback, compaction and one-shot rejection.
+
+<!-- implementationsubagent-confidence:8a37c89f-e880-4d4e-82f9-4f58b160bcdd:milestone-2:87% -->
+2026-12-13 06:37 UTC — `packages/coding-agent/test/{sidetask-selected,interactive-mode-startup-input,print-mode}.test.ts` now cover delayed hooks, usage, queues, UI, legacy and unsupported hosts. Ready for focused checks with isolated TMPDIR.
+
+<!-- implementationsubagent-confidence:8a37c89f-e880-4d4e-82f9-4f58b160bcdd:milestone-3:92% -->
+2026-12-13 06:38 UTC — Four focused suites 58/58; root npm run check passed (formatted four files). Strengthen pending queue input ownership, disabled/denied calls and active parent tests before final validation.
+
+<!-- implementationsubagent-confidence:8a37c89f-e880-4d4e-82f9-4f58b160bcdd:milestone-4:91% -->
+2026-12-13 06:39 UTC — Added queue preflight count, bash and run-start guards; new tests cover queue and parent races, disabled, mutated and vetoed manual requests. Ready for repeat checks.
+
+<!-- implementationsubagent-confidence:8a37c89f-e880-4d4e-82f9-4f58b160bcdd:final:93% -->
+2026-12-13 06:39 UTC — Completed manual submission. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two files); from `packages/coding-agent` Vitest sidetask-selected, suite/agent-session-queue, interactive-mode-startup-input and print-mode passed 62/62. Loopback verifies literal task, UUID hooks, filtered report, receipt, busy/abort and legacy paths. RPC tested at session entrypoints; UI handlers tested without a live terminal. Six files above and ledger only. No deviations or blockers; controls/settings remain separate.
+
+## 2c — Sidetask user controls
+
+<!-- implementationsubagent-confidence:099df75e-c3f5-4c67-a449-d82765be6cec:initial:90% -->
+2026-12-13 06:42 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing restricted profile and verified settings APIs support one control surface; selector, loopback and session tests plus root check with isolated TMPDIR. No blockers.
+
+<!-- implementationsubagent-confidence:099df75e-c3f5-4c67-a449-d82765be6cec:milestone-1:89% -->
+2026-12-13 06:43 UTC — `packages/coding-agent/src/{core/agent-session,modes/interactive/{interactive-mode,components/settings-selector}}.ts` wired verified saves, shared controls, restricted config and direct status while busy. Next test picker/reset, exclusion, status, saves and document transport limits.
+
+<!-- implementationsubagent-confidence:099df75e-c3f5-4c67-a449-d82765be6cec:milestone-2:92% -->
+2026-12-13 06:44 UTC — Added `packages/coding-agent/test/{settings-selector,sidetask-selected,suite/agent-session-subagents}.test.ts` coverage. Supplied isolated Vitest run passed 197, skipped one; verified saves, picker/reset, busy status, exclusion, typo and legacy paths. Docs and root check next.
+
+<!-- implementationsubagent-confidence:099df75e-c3f5-4c67-a449-d82765be6cec:milestone-3:91% -->
+2026-12-13 06:45 UTC — Updated package `docs/{settings,slash-commands,subagents}.md` and `CHANGELOG.md`. Root npm run check passed, formatting six files. Autocomplete fixture lacks classifier and getCommand; add direct TUI completion and busy-submit evidence before final validation.
+
+<!-- implementationsubagent-confidence:099df75e-c3f5-4c67-a449-d82765be6cec:milestone-4:93% -->
+2026-12-13 06:46 UTC — Added `packages/coding-agent/test/interactive-mode-{status,startup-input}.test.ts` completion and direct status assertions. Five focused suites passed 243, skipped one. Repeat root check and post-format tests.
+
+<!-- implementationsubagent-confidence:099df75e-c3f5-4c67-a449-d82765be6cec:final:93% -->
+2026-12-13 06:46 UTC — Completed user controls. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two tests); packages/coding-agent Vitest settings-selector, sidetask-selected, suite/agent-session-subagents, interactive-mode-status and interactive-mode-startup-input again passed 243, skipped one. Loopback, session and TUI handler evidence, not live terminal or paid providers. Only three sources, five tests, four documentation files above and ledger changed. No deviations, blockers or remaining work for this piece.
+
+## Stage 2 review repair — verified wire transport
+
+<!-- implementationsubagent-confidence:1ee9bd12-50ea-4c1f-89bd-a12a19b1b82a:initial:89% -->
+2026-12-13 06:52 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and cumulative ledger. In progress. Dispatcher installation and verifiedDispatch provide one bounded wire gate; real setupCli and existing local retry fixture support focused checks and root validation with isolated TMPDIR. No blockers.
+
+<!-- implementationsubagent-confidence:1ee9bd12-50ea-4c1f-89bd-a12a19b1b82a:milestone-1:87% -->
+2026-12-13 06:53 UTC — `packages/coding-agent/src/core/{http-dispatcher,model-runtime}.ts` bind dispatcher/fetch identity and check SDK headers per attempt. Next exercise setupCli, SDK injection, retry mutation and redirects. Replaced duplicate ledger anchor with exact context.
+
+<!-- implementationsubagent-confidence:1ee9bd12-50ea-4c1f-89bd-a12a19b1b82a:milestone-2:91% -->
+2026-12-13 06:54 UTC — `packages/coding-agent/test/inherited-destination.test.ts` exercises real CLI installation, wrong bearer and tenant, unknown headers, fetch wrapper and retry environment change. Isolated supplied Vitest pair passed 39/39. Freeze transport identity and run root checks next.
+
+<!-- implementationsubagent-confidence:1ee9bd12-50ea-4c1f-89bd-a12a19b1b82a:milestone-3:91% -->
+2026-12-13 06:55 UTC — Frozen transport; root npm run check passed (formatted one file). Review identified checkWire executes after the environment check. Move final checks after this callback, compare wire tenant to current SDK environment and test the last instant before fetch.
+
+<!-- implementationsubagent-confidence:1ee9bd12-50ea-4c1f-89bd-a12a19b1b82a:milestone-4:91% -->
+2026-12-13 06:55 UTC — Final callback mutation test and focused pair passed 39/39. For SDK without setup, use the exact Undici fetch implementation rather than calling an arbitrary pre-import global; keep original identity solely as a replacement fence. Revalidate both startup paths.
+
+<!-- implementationsubagent-confidence:1ee9bd12-50ea-4c1f-89bd-a12a19b1b82a:final:93% -->
+2026-12-13 06:56 UTC — Completed verified wire repair. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted one file); from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/inherited-destination.test.ts test/sidetask-selected.test.ts` passed 39/39. Loopback covers setupCli Undici installation and SDK-only startup, retry, changed custom environment at fetch, injected headers, wrong bearer/tenant, wrapper and redirect denial. Shared dispatcher exercised, not a separate RPC process. Two core files, one test and ledger above only; no builds, paid calls, deviations, remaining work or blockers for this piece.
+
+## Stage 2 review repair — native result identity
+
+<!-- implementationsubagent-confidence:87b2326c-8204-4712-8a82-a910592a31f1:initial:89% -->
+2026-12-13 06:58 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and cumulative ledger. In progress. Built-in execution wrapper, post-hook content identity and persisted entry references support session-local proof without legacy changes. Faux and loopback suites plus root check with isolated TMPDIR planned; no blockers.
+
+<!-- implementationsubagent-confidence:87b2326c-8204-4712-8a82-a910592a31f1:milestone-1:87% -->
+2026-12-13 06:59 UTC — `packages/coding-agent/src/core/{agent-session,request-provenance}.ts` now track eligible built-in execution results through post-hook content to exact persisted entry and issuing assistant ID. No persisted trust metadata. Next test extension shadow, native reactivation/resume, redaction and separate background proof.
+
+<!-- implementationsubagent-confidence:87b2326c-8204-4712-8a82-a910592a31f1:milestone-2:91% -->
+2026-12-13 06:59 UTC — `packages/coding-agent/test/suite/agent-session-subagents.test.ts` added real extension and native calls across reload and persisted resume, including tool and context hook filtering. Focused pair passed 187, one skipped. Root check next.
+
+<!-- implementationsubagent-confidence:87b2326c-8204-4712-8a82-a910592a31f1:milestone-3:92% -->
+2026-12-13 07:00 UTC — Root npm run check passed (Biome formatted three files). Add loopback worker request assertions to verify the same native/extension distinction on the wire before final checks.
+
+<!-- implementationsubagent-confidence:87b2326c-8204-4712-8a82-a910592a31f1:milestone-4:93% -->
+2026-12-13 07:00 UTC — Added `packages/coding-agent/test/sidetask-selected.test.ts` loopback cases. Focused pair 189 passed, one skipped; actual parent requests contain each result but only native evidence reaches selected worker. Final root and post-format focused checks next.
+
+<!-- implementationsubagent-confidence:87b2326c-8204-4712-8a82-a910592a31f1:final:94% -->
+2026-12-13 07:01 UTC — Completed native result identity repair. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted selected test), then from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/sidetask-selected.test.ts test/suite/agent-session-subagents.test.ts` passed 189, one skipped. Real extension, reload, persisted resume, post-hook redaction, separate proof-only path and legacy declarations verified with faux sessions; native vs shadow worker sends verified on loopback. Proof is in memory only: resumed histories without execution proof omit tool evidence. Two core files, two tests and ledger above only. No project-model suite, builds, deviations, blockers or remaining work for this piece.
+
+## Stage 2 review repair — sidetask negative selection
+
+<!-- implementationsubagent-confidence:572b5969-f0b9-40b9-bb6a-6f95303074a9:initial:90% -->
+2026-12-13 07:02 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and cumulative ledger. In progress. One authority invariant across native reconciliation, branch restore and restricted role expansion. Session and worker fixtures plus isolated TMPDIR support supplied validation. No blockers.
+
+<!-- implementationsubagent-confidence:572b5969-f0b9-40b9-bb6a-6f95303074a9:milestone-1:89% -->
+2026-12-13 07:03 UTC — Added `packages/coding-agent/test/{default-tools-setting,sidetask-worker}.test.ts` regressions. Supplied isolated Vitest three suites: 89 passed, four expected failures demonstrating native resumption on refresh, branch read resurrection and read on actual worker requests at both selection boundaries. Bounded fixes in native reconciliation, navigation and restricted role only.
+
+<!-- implementationsubagent-confidence:572b5969-f0b9-40b9-bb6a-6f95303074a9:milestone-2:92% -->
+2026-12-13 07:04 UTC — `packages/coding-agent/src/core/{agent-session,subagents/{native-loadout,profile}}.ts` honor explicit native off, carry effective CLI removals into sidetask branch replay and reapply exact modifiers after wildcard expansion inside the four-tool ceiling. Supplied Vitest 93/93. Add ordered modifier and legacy comparison before root check.
+
+<!-- implementationsubagent-confidence:572b5969-f0b9-40b9-bb6a-6f95303074a9:milestone-3:92% -->
+2026-12-13 07:04 UTC — Added paired managed vs legacy branch fixture with ordered CLI modifiers. Isolated root `env -u HF_TOKEN npm run check` passed without fixes. Final focused validation next.
+
+<!-- implementationsubagent-confidence:572b5969-f0b9-40b9-bb6a-6f95303074a9:final:94% -->
+2026-12-13 07:05 UTC — Completed negative selection repair. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/default-tools-setting.test.ts test/sidetask-worker.test.ts test/sidetask-selected.test.ts` passed 95/95. SDK option paths verify refresh, reload, resume, gated reactivation, navigation and legacy parity; actual faux worker sends verify admission and dispatch. No CLI process, project-model suite or build. Three core files, two tests above and ledger only. No deviations, blockers or remaining work for this piece.

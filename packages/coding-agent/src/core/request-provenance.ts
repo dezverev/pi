@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AfterToolCallContext, AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai/compat";
 import type { SessionProjection } from "./session-manager.ts";
 import { subagentName } from "./subagents/names.ts";
@@ -61,6 +61,50 @@ function paired(messages: readonly AgentMessage[]): Map<AgentMessage, AssistantM
 	return results;
 }
 
+interface NativeCall {
+	id: string;
+	name: string;
+	assistantId: string;
+}
+
+/** Session-local only. Never infer execution authority from replayed names or the current registry. */
+export class NativeResultOrigins {
+	private readonly executions = new WeakMap<object, { id: string; name: string; args: unknown }>();
+	private readonly pending = new WeakMap<object, NativeCall>();
+	private readonly entries = new WeakMap<object, NativeCall>();
+
+	track(tool: AgentTool) {
+		const { name, execute } = tool;
+		if (!["read", "grep", "find", "ls", "edit", "write"].includes(name) && !subagentName(name)) return;
+		tool.execute = async (id, args, ...rest) => {
+			const result = await execute.call(tool, id, args, ...rest);
+			this.executions.set(result, { id, name, args });
+			return result;
+		};
+	}
+
+	// Agent-core carries this exact content array into message_end, even for hook overrides.
+	bind<T>({ result, args, toolCall }: AfterToolCallContext, assistantId: string, content: T[]) {
+		const call = this.executions.get(result);
+		this.executions.delete(result);
+		if (!call || call.args !== args || call.id !== toolCall.id || call.name !== toolCall.name) return;
+		const unique = [...content];
+		this.pending.set(unique, { id: call.id, name: call.name, assistantId });
+		return unique;
+	}
+
+	persist(content: object, entry: object) {
+		const call = this.pending.get(content);
+		this.pending.delete(content);
+		if (call) this.entries.set(entry, call);
+	}
+
+	matches(entry: object, assistantId: string, id: string, name: string) {
+		const call = this.entries.get(entry);
+		return call?.assistantId === assistantId && call.id === id && call.name === name;
+	}
+}
+
 interface Origin {
 	entryId: string;
 	role: AgentMessage["role"];
@@ -79,7 +123,12 @@ class ProjectionTrace {
 	private readonly history: boolean;
 	private readonly target?: OuterResultPosition;
 
-	constructor(projection: SessionProjection, history: boolean, target?: OuterResultPosition) {
+	constructor(
+		projection: SessionProjection,
+		history: boolean,
+		target?: OuterResultPosition,
+		native?: NativeResultOrigins,
+	) {
 		this.history = history;
 		this.target = target;
 		this.input = new WeakRef(projection.messages);
@@ -87,10 +136,8 @@ class ProjectionTrace {
 		const ids = new Set<string>();
 		const lastDialogue = projection.messages.findLastIndex((m) => m.role === "assistant" || m.role === "user");
 		const currentBatch = new Set(projection.messages.slice(lastDialogue + 1));
-		for (const {
-			sourceEntry: { id: entryId, type },
-			messages,
-		} of projection.entries) {
+		for (const { sourceEntry, messages } of projection.entries) {
+			const { id: entryId, type } = sourceEntry;
 			if (ids.has(entryId)) this.valid = false;
 			ids.add(entryId);
 			for (const message of messages) {
@@ -115,8 +162,7 @@ class ProjectionTrace {
 						history &&
 						!currentBatch.has(message) &&
 						!message.nestedCalls &&
-						(["read", "grep", "find", "ls", "edit", "write"].includes(message.toolName) ||
-							!!subagentName(message.toolName));
+						native?.matches(sourceEntry, assistant.entryId, message.toolCallId, message.toolName) === true;
 				}
 			}
 		}
@@ -216,7 +262,7 @@ class ProjectionTrace {
 			)
 				return;
 			if (typeof message.content === "string") {
-				if (!origin.scalar) return;
+				if (!origin.scalar || !origin.history) return;
 				history?.push(Object.freeze({ entryId, block: 0, origin: role, text: message.content }));
 				continue;
 			}
@@ -283,9 +329,9 @@ export class RequestProvenance {
 		this.issued = undefined;
 		this.snapshot = undefined;
 	}
-	begin(projection: SessionProjection) {
+	begin(projection: SessionProjection, native?: NativeResultOrigins) {
 		this.clearCutoff();
-		if (this.history || this.target) this.active = new ProjectionTrace(projection, this.history, this.target);
+		if (this.history || this.target) this.active = new ProjectionTrace(projection, this.history, this.target, native);
 	}
 	transform(messages: AgentMessage[]) {
 		if (!this.active?.matches(messages)) this.invalidate();

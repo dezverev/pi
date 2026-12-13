@@ -124,7 +124,7 @@ import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
-import { RequestProvenance } from "./request-provenance.ts";
+import { NativeResultOrigins, RequestProvenance } from "./request-provenance.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
@@ -152,9 +152,19 @@ import type { ForegroundDispatch } from "./subagents/foreground.ts";
 import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goal.ts";
 import { reserveImplementation } from "./subagents/implementation.ts";
 import { createForegroundDispatch, loadManaged } from "./subagents/load-managed.ts";
-import { parseSubagentCommand, subagentArgumentHint, subagentName } from "./subagents/names.ts";
+import {
+	parseSubagentCommand,
+	type SubagentProfileName,
+	subagentArgumentHint,
+	subagentName,
+} from "./subagents/names.ts";
 import { NativeLoadout } from "./subagents/native-loadout.ts";
-import { configureSubagentModel, configureSubagentThinking, describeSubagentProfile } from "./subagents/profile.ts";
+import {
+	configureSubagentModel,
+	configureSubagentThinking,
+	describeSidetaskProfile,
+	describeSubagentProfile,
+} from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
 import type { IssuedContext } from "./subagents/selected-context.ts";
 import type { SubagentTaskManager, TaskContext } from "./subagents/task-manager.ts";
@@ -447,6 +457,7 @@ export class AgentSession {
 	private _effectiveSubagentExecution: SubagentExecutionSnapshot;
 	private _taskManager?: SubagentTaskManager;
 	private _requestProvenance?: RequestProvenance;
+	private _nativeResults?: NativeResultOrigins;
 	/** @internal SDK request transport and issuing-turn lookup. */
 	get requestProvenance(): RequestProvenance | undefined {
 		return this._requestProvenance;
@@ -505,6 +516,8 @@ export class AgentSession {
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
+	private _manualSidetask?: AbortController;
+	private _queueInputsInFlight = 0;
 	private _promptPreflightCount = 0;
 	private _agentRunAbortRequested = false;
 	private _idleWaitPromise: Promise<void> | undefined;
@@ -894,10 +907,11 @@ export class AgentSession {
 
 	/** `tool_result` handlers and image normalization. `parentToolCallId` is set for calls another tool made. */
 	private async _afterToolCall(
-		{ toolCall, args, result, isError }: AfterToolCallContext,
+		context: AfterToolCallContext,
 		parentToolCallId?: string,
 	): Promise<AfterToolCallResult | undefined> {
 		const runner = this._extensionRunner;
+		const { toolCall, args, result, isError } = context;
 		const hookResult = runner.hasHandlers("tool_result")
 			? await runner.emitToolResult({
 					type: "tool_result",
@@ -921,13 +935,18 @@ export class AgentSession {
 			...(resizeOptions ? { resizeOptions } : {}),
 		});
 
-		if (!hookResult && normalizedContent === content) {
+		const assistantId =
+			this._nativeResults && !parentToolCallId && !isError && !hookResult?.isError
+				? this._entryIdsByMessage.get(context.assistantMessage)
+				: undefined;
+		const bound = assistantId ? this._nativeResults?.bind(context, assistantId, normalizedContent) : undefined;
+		if (!bound && !hookResult && normalizedContent === content) {
 			return undefined;
 		}
 
 		// The hook result already dropped structured content that replaced content no longer matches.
 		return {
-			content: normalizedContent,
+			content: bound ?? normalizedContent,
 			details: hookResult?.details,
 			structuredContent: hookResult ? hookResult.structuredContent : result.structuredContent,
 			isError: hookResult?.isError ?? isError,
@@ -1004,7 +1023,7 @@ export class AgentSession {
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
 				if (previousPrepareRequest) this._requestProvenance?.invalidate();
-				else this._requestProvenance?.begin(projection);
+				else this._requestProvenance?.begin(projection, this._nativeResults);
 				const canonicalContext = {
 					...request.context,
 					messages: projection.messages,
@@ -1390,6 +1409,10 @@ export class AgentSession {
 			) {
 				// Regular LLM message - persist as SessionMessageEntry
 				entryId = this.sessionManager.appendMessage(event.message);
+				if (this._nativeResults && event.message.role === "toolResult") {
+					const entry = this.sessionManager.getEntry(entryId);
+					if (entry) this._nativeResults.persist(event.message.content, entry);
+				}
 			}
 			if (entryId) this._entryIdsByMessage.set(event.message, entryId);
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
@@ -1688,6 +1711,7 @@ export class AgentSession {
 	}
 
 	private _abortForDisposal(): void {
+		this._manualSidetask?.abort();
 		if (this._shutdownDrain) {
 			if (this._isAgentRunActive) this._agentRunAbortRequested = true;
 			if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
@@ -1765,12 +1789,16 @@ export class AgentSession {
 
 	/** Whether the session is currently processing an agent run or post-run continuation. */
 	get isStreaming(): boolean {
-		return this._isAgentRunActive;
+		return this._isAgentRunActive || this.isManualSidetaskRunning;
+	}
+
+	get isManualSidetaskRunning(): boolean {
+		return !!this._manualSidetask;
 	}
 
 	/** Whether the session has no active agent run, compaction, branch summary, retry, or queued continuation. */
 	get isIdle(): boolean {
-		return !this._isAgentRunActive && !this.isCompacting;
+		return !this.isStreaming && !this.isCompacting;
 	}
 
 	/** Current effective system prompt, including changes not yet sent to the model. */
@@ -2216,6 +2244,7 @@ export class AgentSession {
 	 */
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void, goal?: GoalRun): Promise<void> {
 		this._assertRuntimeReady();
+		this._assertNoManualSidetask();
 		this._foreground?.startRun(!!goal);
 		const priorLeaf = goal ? this.sessionManager.getLeafId() : null;
 		this._isAgentRunActive = true;
@@ -2488,7 +2517,29 @@ export class AgentSession {
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		this._assertRuntimeReady();
 		options?.preflightSignal?.throwIfAborted();
-		if (this.isSubagentModeCommand(text)) {
+		const command = this.classifySubagentCommand(text);
+		if (command === "sidetask") {
+			if (this.subagentHost === "print" || this.subagentHost === "json" || this.subagentHost === "worker")
+				throw new Error("Manual /sidetask is unavailable in this host.");
+			if (options?.streamingBehavior || options?.expandPromptTemplates === false || options?.source === "extension")
+				throw new Error("Cannot queue or expand /sidetask. Submit it directly when idle.");
+			const action = text.trim().slice("/sidetask".length).trim() || "status";
+			if (options?.images?.length) throw new Error("Usage: /sidetask run <task> (text only)");
+			if (/^run(?:\s|$)/u.test(action)) await this._runManualSidetask(text.trim(), options);
+			else {
+				if (action !== "status") this._assertNoManualSidetask();
+				if (
+					!this._toolRegistry.has("sidetask") ||
+					!this._baseToolDefinitions.has("sidetask") ||
+					this.getToolDefinition("sidetask") !== this._baseToolDefinitions.get("sidetask")
+				)
+					throw new Error("Native sidetask is unavailable or disabled.");
+				await this._executeRoleControl("sidetask", action);
+			}
+			options?.preflightResult?.("handled");
+			return;
+		}
+		if (command === "subagents") {
 			if (
 				options?.expandPromptTemplates === false ||
 				this.subagentHost === "worker" ||
@@ -2501,6 +2552,7 @@ export class AgentSession {
 			options?.preflightResult?.("handled");
 			return;
 		}
+		this._assertNoManualSidetask();
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
 			return;
@@ -2550,6 +2602,7 @@ export class AgentSession {
 	}
 
 	private async _submitPrompt(text: string, options?: PromptOptions, goalSignal?: AbortSignal): Promise<void> {
+		this._assertNoManualSidetask();
 		if (this._compactionAbortController !== undefined || this._branchSummaryAbortController !== undefined) {
 			throw new Error(
 				"Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
@@ -2608,11 +2661,7 @@ export class AgentSession {
 		const { text: currentText, images: currentImages } = processedInput;
 
 		// Expand skill commands (/skill:name args) and prompt templates (/template args)
-		let expandedText = currentText;
-		if (expandPromptTemplates) {
-			expandedText = this._expandSkillCommand(expandedText);
-			expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
-		}
+		const expandedText = this._expandSubmission(currentText, expandPromptTemplates);
 
 		// If streaming, queue via steer() or followUp() based on option
 		if (this.isStreaming) {
@@ -2686,6 +2735,25 @@ export class AgentSession {
 			}
 			return true;
 		}
+		return this._executeRoleControl(name, action);
+	}
+
+	private async _executeRoleControl(name: SubagentProfileName, action: string): Promise<boolean> {
+		const notify = (message: string, level: "info" | "warning" = "info") =>
+			this._extensionUIContext?.notify(message, level);
+		if (name === "sidetask" && action === "config") {
+			const route = this.routedModel;
+			notify(
+				await describeSidetaskProfile({
+					name,
+					cwd: this._cwd,
+					parentAgentDir: this._subagentAgentDir,
+					parentModel: route?.model ?? this.model,
+					parentThinking: route?.thinkingLevel ?? this.thinkingLevel,
+				}),
+			);
+			return true;
+		}
 		const setting = /^(model|globalmodel|thinking)(?:\s|$)/u.exec(action)?.[1];
 		if (setting) {
 			const runner = this._extensionRunner;
@@ -2720,8 +2788,10 @@ export class AgentSession {
 			case "off":
 			case "toggle": {
 				const enable = action === "on" || (action === "toggle" && !enabled);
-				if (enable) this._disabledSubagents.delete(name);
-				else this._disabledSubagents.add(name);
+				if (name !== "sidetask") {
+					if (enable) this._disabledSubagents.delete(name);
+					else this._disabledSubagents.add(name);
+				}
 				if (name === "implementationsubagent") {
 					const id = this.sessionManager.appendCustomEntry(IMPLEMENTATION_MODE_ENTRY, { enabled: enable });
 					const entry = this.sessionManager.getEntry(id);
@@ -2733,26 +2803,130 @@ export class AgentSession {
 			case "status":
 				break;
 			default:
+				if (name === "sidetask")
+					throw new Error("Usage: /sidetask [on|off|toggle|status|model|globalmodel|thinking|config|run <task>]");
 				notify(`Usage: /${name} ${subagentArgumentHint(name)}`, "warning");
 				return true;
 		}
-		notify(`${name}: ${this.getActiveToolNames().includes(name) ? "on" : "off"}`);
+		const busy = name === "sidetask" && this.isManualSidetaskRunning ? " (manual task running)" : "";
+		notify(`${name}: ${this.getActiveToolNames().includes(name) ? "on" : "off"}${busy}`);
 		return true;
 	}
 
-	/**
-	 * Try to execute an extension command. Returns true if command was found and executed.
-	 */
 	/** @internal Keep the legacy extension route, including its normal queue checks. */
-	isSubagentModeCommand(text: string): boolean {
-		return (
+	classifySubagentCommand(text: string): "subagents" | "sidetask" | undefined {
+		const effective = this.effectiveSubagentExecution;
+		if (effective.mode === "managed" && effective.tasks.sidetask && /^\s*\/sidetask(?:\s|$)/u.test(text))
+			return "sidetask";
+		if (
 			/^\/subagents(?:\s|$)/u.test(text) &&
-			(this.effectiveSubagentExecution.mode === "managed" || !this._extensionRunner.getCommand("subagents"))
-		);
+			(effective.mode === "managed" || !this._extensionRunner.getCommand("subagents"))
+		)
+			return "subagents";
+		return undefined;
+	}
+
+	private _assertNoManualSidetask(): void {
+		if (this._manualSidetask) throw new Error("Session busy with /sidetask. Wait for cleanup or abort.");
+	}
+
+	private _assertOrdinaryInput(text: string): void {
+		const command = this.classifySubagentCommand(text);
+		if (command) throw new Error(`Cannot queue or expand /${command}. Use prompt() directly instead.`);
+	}
+
+	private _expandSubmission(text: string, expand: boolean): string {
+		this._assertOrdinaryInput(text);
+		if (!expand) return text;
+		const skill = this._expandSkillCommand(text);
+		this._assertOrdinaryInput(skill);
+		const expanded = expandPromptTemplate(skill, [...this.promptTemplates]);
+		this._assertOrdinaryInput(expanded);
+		return expanded;
+	}
+
+	private async _runManualSidetask(text: string, options?: PromptOptions): Promise<void> {
+		this._assertNoManualSidetask();
+		const task = /^\/sidetask\s+run\s+(.+)$/su.exec(text)?.[1]?.trim();
+		if (!task) throw new Error("Usage: /sidetask run <task> (text only)");
+		if (
+			!this.isIdle ||
+			this._promptPreflightCount ||
+			this._queueInputsInFlight ||
+			this._goalController ||
+			this._isEmittingAgentSettled ||
+			this._taskManager?.busy ||
+			this.pendingMessageCount ||
+			this.isBashRunning
+		)
+			throw new Error("Session busy. Submit /sidetask when idle.");
+		const controller = new AbortController();
+		this._manualSidetask = controller;
+		try {
+			if (
+				this.sessionManager.isPersisted() &&
+				!this.sessionManager
+					.getEntries()
+					.some((e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"))
+			)
+				throw new Error("Send a conversation message first so sidetask usage can be saved, or use --no-session.");
+			const tools = this._getCallableTools();
+			if (
+				!tools.some((t) => t.name === "sidetask") ||
+				!this._baseToolDefinitions.has("sidetask") ||
+				this.getToolDefinition("sidetask") !== this._baseToolDefinitions.get("sidetask")
+			)
+				throw new Error("Native sidetask is unavailable or disabled.");
+			const model = this.routedModel?.model ?? this.model;
+			if (!model) throw new Error(formatNoModelSelectedMessage());
+			const call = {
+				type: "toolCall" as const,
+				id: crypto.randomUUID(),
+				name: "sidetask",
+				arguments: { task, contextMode: "explicit" },
+			};
+			// This issuer belongs only to the hook pipeline, never to agent state or the session log.
+			const assistantMessage: AssistantMessage = {
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				content: [call],
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			};
+			this._foreground?.startRun(false);
+			const signal = options?.preflightSignal
+				? AbortSignal.any([controller.signal, options.preflightSignal])
+				: controller.signal;
+			const outcome = await runToolCall(call, {
+				tools,
+				assistantMessage,
+				context: { messages: [], tools },
+				signal,
+				beforeToolCall: (context) => this._beforeToolCall(context),
+				afterToolCall: (context) => this._afterToolCall(context),
+			});
+			signal.throwIfAborted();
+			const report = contentText(outcome.result.content, "\n");
+			if (outcome.isError) throw new Error(report || "Sidetask failed");
+			this._extensionUIContext?.notify(report, "info");
+		} finally {
+			this._manualSidetask = undefined;
+			this._resolveIdleWaitIfIdle();
+		}
 	}
 
 	/** @internal Read verified preferences or save a single control without changing this generation. */
-	async subagentExecutionStatus(change?: SubagentExecutionSnapshot["mode"] | number) {
+	async subagentExecutionStatus(change?: SubagentExecutionSnapshot["mode"] | number | boolean) {
 		if (this.subagentHost === "worker") throw new Error("Subagent preferences belong to the parent session.");
 		const effective = this.effectiveSubagentExecution;
 		let saved: SubagentExecutionSnapshot;
@@ -2766,16 +2940,20 @@ export class AgentSession {
 			const gate = this.beginOwnerTransition();
 			try {
 				saved = await this.settingsManager.saveSubagentExecution(
-					typeof change === "number"
-						? { subagentTasks: { maxConcurrentTasks: change } }
-						: { subagentExecutionMode: change },
+					typeof change === "boolean"
+						? { subagentTasks: { sidetask: change } }
+						: typeof change === "number"
+							? { subagentTasks: { maxConcurrentTasks: change } }
+							: { subagentExecutionMode: change },
 				);
 			} finally {
 				gate?.release();
 			}
 		}
 		const describe = (snapshot: SubagentExecutionSnapshot) =>
-			snapshot.mode === "legacy" ? "legacy" : `managed (limit ${snapshot.tasks.maxConcurrentTasks})`;
+			snapshot.mode === "legacy"
+				? "legacy"
+				: `managed (limit ${snapshot.tasks.maxConcurrentTasks}, sidetask ${snapshot.tasks.sidetask ? "on" : "off"})`;
 		const reload =
 			describe(effective) === describe(saved) ? "No /reload required." : "Run /reload or restart to apply.";
 		const collision = this._extensionRunner.getCommand("subagents")
@@ -2783,6 +2961,7 @@ export class AgentSession {
 			: "";
 		return {
 			mode: saved.mode,
+			sidetask: effective.mode === "managed" ? saved.tasks.sidetask : undefined,
 			maxConcurrentTasks: effective.mode === "managed" ? saved.tasks.maxConcurrentTasks : undefined,
 			message: `Subagent execution: effective ${describe(effective)}, saved ${describe(saved)}. ${reload}${collision}`,
 		};
@@ -2879,28 +3058,29 @@ export class AgentSession {
 		source: InputSource,
 	): Promise<QueuedInputDisposition> {
 		this._assertRuntimeReady();
-		if (text.startsWith("/")) {
-			if (this.isSubagentModeCommand(text)) throw new Error("Cannot queue /subagents. Use prompt() instead.");
-			this._throwIfExtensionCommand(text);
+		this._assertNoManualSidetask();
+		this._assertOrdinaryInput(text);
+		if (text.startsWith("/")) this._throwIfExtensionCommand(text);
+
+		this._queueInputsInFlight++;
+		try {
+			const processedInput = await this._runInputHandlers(
+				text,
+				images,
+				source,
+				this.isStreaming ? behavior : undefined,
+			);
+			if (!processedInput) return "handled";
+			const expandedText = this._expandSubmission(processedInput.text, true);
+			if (behavior === "steer") {
+				await this._queueSteer(expandedText, processedInput.images);
+			} else {
+				await this._queueFollowUp(expandedText, processedInput.images);
+			}
+			return "queued";
+		} finally {
+			this._queueInputsInFlight--;
 		}
-
-		const processedInput = await this._runInputHandlers(
-			text,
-			images,
-			source,
-			this.isStreaming ? behavior : undefined,
-		);
-		if (!processedInput) return "handled";
-
-		let expandedText = this._expandSkillCommand(processedInput.text);
-		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
-
-		if (behavior === "steer") {
-			await this._queueSteer(expandedText, processedInput.images);
-		} else {
-			await this._queueFollowUp(expandedText, processedInput.images);
-		}
-		return "queued";
 	}
 
 	/**
@@ -3020,6 +3200,7 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
+		this._assertNoManualSidetask();
 		if (options?.triggerTurn) this._assertRuntimeReady();
 		const appMessage = {
 			role: "custom" as const,
@@ -3159,6 +3340,7 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
+		this._manualSidetask?.abort();
 		this._goalController?.abort();
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
@@ -3482,7 +3664,9 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
+		this._assertNoManualSidetask();
 		await this.abort();
+		this._assertNoManualSidetask();
 		this._compactionAbortController = new AbortController();
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
@@ -4158,7 +4342,7 @@ export class AgentSession {
 				getScopedModels: () => this._scopedModels,
 				isIdle: () => this.isIdle,
 				isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
-				getSignal: () => this.agent.signal,
+				getSignal: () => this._manualSidetask?.signal ?? this.agent.signal,
 				abort: () => {
 					if (this._extensionAbortHandler) {
 						this._extensionAbortHandler();
@@ -4320,6 +4504,10 @@ export class AgentSession {
 			runner,
 		);
 
+		if (!this._baseToolsOverride && this._nativeLoadout.enabled.has("sidetask")) {
+			this._nativeResults ??= new NativeResultOrigins();
+			for (const tool of wrappedBuiltInTools) this._nativeResults.track(tool);
+		} else this._nativeResults = undefined;
 		const toolRegistry = new Map(wrappedBuiltInTools.map((tool) => [tool.name, tool]));
 		for (const tool of wrappedExtensionTools as AgentTool[]) {
 			toolRegistry.set(tool.name, tool);
@@ -4529,6 +4717,7 @@ export class AgentSession {
 	/** @internal Hold across replacement preflight. Release on veto, shutdown on commit. */
 	beginOwnerTransition(): { drain: () => Promise<void>; release: (invalidate?: boolean) => void } | undefined {
 		this._assertRuntimeReady();
+		this._assertNoManualSidetask();
 		if (!this._taskManager) return undefined;
 		const finish = this._taskManager.fence();
 		this._transitioning = true;
@@ -4805,6 +4994,7 @@ export class AgentSession {
 		onChunk?: (chunk: string) => void,
 		options?: { excludeFromContext?: boolean; id?: string; operations?: BashOperations },
 	): Promise<BashResult> {
+		this._assertNoManualSidetask();
 		const abortController = new AbortController();
 		this._bashAbortControllers.add(abortController);
 
@@ -5107,7 +5297,13 @@ export class AgentSession {
 			// Update finalized context from the canonical session projection.
 			this._refreshFinalizedContext();
 			this._nativeLoadout.begin(this.sessionManager, [...this._nativeLoadout.enabled]);
-			this._restoreToolsFromTranscript();
+			// Preserve CLI removals on sidetask branches without adding tools absent from the target.
+			const removals = this._nativeLoadout.enabled.has("sidetask")
+				? this._defaultToolModifiers.filter(
+						(entry, index, entries) => entry.startsWith("-") && entries.lastIndexOf(`+${entry.slice(1)}`) < index,
+					)
+				: [];
+			this._restoreToolsFromTranscript(removals);
 
 			// The selected context is installed; session_tree handlers may now prompt or navigate again.
 			this._branchSummaryAbortController = undefined;

@@ -1,6 +1,6 @@
 # Built-in subagents
 
-Pi has five built-in delegation tools. Ask Pi to use one or let it pick the right tool for the task. Each call starts a fresh Pi session; the child receives the tool request, not the parent conversation.
+Pi has five built-in specialists and an optional [sidetask](#sidetask). Ask Pi to use one or let it pick the right tool for the task. Each specialist starts a fresh Pi session with the tool request, not the parent conversation.
 
 | Tool | Use it for | Default child tools |
 |---|---|---|
@@ -69,6 +69,21 @@ In managed mode, **Max concurrent subagent tasks** in `/settings` limits top-lev
 `/subagents mode` or `/subagents mode status` shows the effective and saved settings without calling a model. If an extension owns `/subagents`, legacy mode runs the extension; use `/settings` instead. Changes are saved in the parent agent directory, not the project, and apply together on successful `/reload` or startup. Wait for active work to finish or cancel it and wait for cleanup before changing settings or reloading.
 
 To switch back, enter `/subagents mode legacy` and `/reload`. The saved limit stays available for next time. A failed managed call is never retried automatically in legacy mode.
+
+## Sidetask
+
+For an independent comparison or recommendation, enable **Use sidetask** in `/settings` after switching to managed mode, then `/reload`. This registers a foreground tool and command, not a background worker. `/sidetask on`, `off` and `toggle` change only the current branch's active selection, subject to tool restrictions. `/sidetask status` shows that selection even during a manual call. To unregister, turn off the setting and `/reload`.
+
+Try `/sidetask run Compare the two formats in docs/formats.md and recommend one`. Submit directly when idle, after a conversation message in saved sessions. `--no-session` keeps usage in memory. Only `run` starts work; it sends literal text, not a parent prompt or an `@file` attachment. Wait for the report or abort and wait for cleanup. Print and JSON modes do not accept manual commands.
+
+The model can call `sidetask` with a `task`, optional title, context, relevant path hints and expected outcome. Review the `completed` or `blocked` report and verify its evidence. Keep using the specialists for orientation, implementation, diagnosis and review. The worker cannot grant approvals or change files. It can use only callable native `read`, `grep`, `find` and `ls` tools also allowed by its profile (normally just `read`; `--tools sidetask` allows reasoning only). **Reads are not confined to the workspace** and may send sensitive file contents to the model. No tool images, shell, writes, codemode, delegation, skills, extensions, packages or MCP discovery are available to the worker.
+
+`/sidetask config` shows the restricted profile path, model, source and thinking. Use the [role pickers](#configure-each-role) or pass `default` to reset each scope. Explicit assignments use the project model, then the global role model, then the parent's resolved model, without automatic specialist fallback. Check project overrides before sharing data. Role-specific `models.json` and `auth.json` may supply explicit destinations. Thinking uses the role's per-model override, role default or parent level, clamped to model support. Trusted prompt text under `subagents/sidetask/` cannot remove the restrictions.
+
+- `contextMode: "explicit"` (default and manual) copies no conversation history.
+- `contextMode: "selected"` lets the model share recent dialogue from the issuing request (`recentTurns`: 1–8, default 3; up to 16,000 characters with omissions marked). This can include user and completed assistant text, compaction summaries and paired file-tool or specialist results, not raw shell results, hidden messages, images or private reasoning. **Copied text may contain secrets and costs additional input tokens.** Later edits cannot recall it. The child runs in memory without a child transcript; model-visible reports remain ordinary parent history.
+
+Selected context requires the same verified physical parent model, endpoint and credential source on every send. Currently only the stock `openai-completions` HTTP(S) transport for a plain parent `models.json` provider with a configured API key is supported. Built-in provider registrations, custom transports or headers, compatibility overrides, redirects, unverified transforms, project or role model overrides and role `auth.json` or `models.json` prevent sharing. If destination, provenance or context budget checks fail, use a new explicit assignment with only the information you intend to share.
 
 ## Enable and disable
 
@@ -149,7 +164,7 @@ Project overrides are saved in `.zzpi/subagents/<tool>.json` at the nearest Git 
 }
 ```
 
-The project override takes precedence over the existing global role default, then automatic model selection applies if neither is set. An invalid override or an unavailable configured model causes an error instead of silently choosing another model. MCP returns recovery instructions for model configuration errors without exposing raw diagnostics. Changes apply on the next call, including over MCP; `--cwd` selects the project, not the model directly.
+The project override takes precedence over the existing global role default, then automatic model selection applies if neither is set (except [sidetask](#sidetask), which inherits the parent model). An invalid override or an unavailable configured model causes an error instead of silently choosing another model. MCP returns recovery instructions for model configuration errors without exposing raw diagnostics. Changes apply on the next call, including over MCP; `--cwd` selects the project, not the model directly.
 
 Review `.zzpi` model selections in unfamiliar checkouts: they can select a different available provider or model, but cannot load project credentials, provider definitions, or extensions. The files are limited to 16 KiB, and Pi rejects symbolic links in the configuration path during validation. This is not a filesystem sandbox: saving or resetting assumes no untrusted process is concurrently replacing the configuration directories.
 
@@ -157,7 +172,7 @@ Use `/<tool> thinking` to pick a role's default thinking level, `/<tool> thinkin
 
 Each role has its own global agent directory: `~/.pi/agent/subagents/<tool>/` (under `PI_CODING_AGENT_DIR` when set). The `globalmodel` picker saves `defaultProvider` and `defaultModel` there. All three vetting lenses use the `vettingagents` profile; a nested scout still uses the `readsubagent` profile. `/implementationsubagent config` shows the implementation profile path, configured model and scope (or `automatic`), and thinking default. If migrating custom model or prompt settings from the zz-plug, set them in this profile; Pi does not load the legacy JSONC config.
 
-Use normal Pi configuration files in the role directory:
+For the five specialists only, use normal Pi configuration files in the role directory:
 
 - `settings.json` for model selection, thinking, tool selection, compaction, retries, and resource paths. `defaultTools` adds to or replaces the role's defaults using the same `+name` and `-name` syntax as the parent. Name the extension or MCP tools you want the role to use. Only vetting, implementation, and debugging workers can call the scout. Only an implementation worker with **Allow implementation agent to debug** enabled can call the debugger. All other native nesting is disabled.
 - `models.json` and `auth.json` for [local models and provider credentials](models-configuration.md). If omitted, each file falls back to the parent agent directory. Provider or auth state registered only in the running parent is not copied. If a role has no model configured in either scope, it tries the original zz-plugs default (`openai/gpt-6.2-sol`) if available, then the parent's selected model if available. Otherwise set a model explicitly. The critic requires image input.
