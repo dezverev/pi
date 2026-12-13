@@ -25,6 +25,8 @@ export interface CodemodeTool {
 	inputSchema?: CodemodeJsonSchema;
 	/** Schema of the resolved value. Rendered as the promise type; `unknown` when omitted. */
 	outputSchema?: CodemodeJsonSchema;
+	/** Wrap this string field as an opaque handle. Only returning the handle itself unwraps it. */
+	opaqueReturnField?: string;
 	/** Globals only: `execute` receives all call arguments as an array instead of the first one. */
 	spread?: boolean;
 	/**
@@ -98,6 +100,8 @@ export type CodemodeResult =
 			output: CodemodeOutputItem[];
 			calls: CodemodeCall[];
 			storeWrites: CodemodeStoreWrites;
+			/** True only for the exact handle created for an opaqueReturnField. */
+			opaque?: boolean;
 			during?: CodemodeDuring;
 	  }
 	| {

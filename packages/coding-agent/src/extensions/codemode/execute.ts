@@ -31,6 +31,7 @@ import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
 import { writeOutputFile } from "../../utils/output-files.ts";
 import { Bm25Ranker, createToolSearchDocument, DEFAULT_TOOL_SEARCH_LIMIT } from "../tool-search/tool.ts";
+import { takeTaskTransport } from "./identity.ts";
 import {
 	CODEMODE_DOCS_PATH,
 	CODEMODE_STORE_ENTRY_TYPE,
@@ -516,6 +517,8 @@ export async function executeCodemode(
 	// Show the script as running before its first nested call, so the row's timer starts.
 	publish();
 
+	const transport = takeTaskTransport(input, toolCallId);
+	let touchedTask = false;
 	const callable = ctx ? getCodemodeCallableTools(ctx.tools) : [];
 	// ALL_TOOLS entries carry the declaration.
 	const guidelines = options.getToolGuidelines?.();
@@ -525,11 +528,15 @@ export async function executeCodemode(
 	const sandboxTools: CodemodeTool[] = callable.map((tool) => ({
 		name: tool.name,
 		description: samples.get(tool.name),
+		opaqueReturnField:
+			transport && (tool.name === "task_start" || tool.name === "task_result") ? "deliveryToken" : undefined,
 		execute: async (args, { signal: callSignal }) => {
+			const task = transport && (tool.name === "task_start" || tool.name === "task_result");
+			if (task) touchedTask = true;
 			const record: CodemodeNestedCall = {
 				id: `${toolCallId}/?`,
 				name: tool.name,
-				args: previewArgs(args),
+				args: touchedTask ? "" : previewArgs(args),
 				status: "running",
 			};
 			calls.push(record);
@@ -542,11 +549,17 @@ export async function executeCodemode(
 			record.durationMs = performance.now() - callStartedAt;
 			if (outcome.isError) {
 				record.status = callSignal.aborted ? "cancelled" : "error";
-				record.error = truncateText(textOf(outcome.result) || `Tool "${tool.name}" failed`, ERROR_PREVIEW_CHARS);
+				record.error = touchedTask
+					? `Tool "${tool.name}" failed`
+					: truncateText(textOf(outcome.result) || `Tool "${tool.name}" failed`, ERROR_PREVIEW_CHARS);
 			} else {
 				record.status = "ok";
 			}
 			publish();
+			if (task) {
+				if (outcome.isError) throw new Error(record.error);
+				return transport.read(record.id);
+			}
 			return toScriptValue(tool, outcome);
 		},
 	}));
@@ -621,7 +634,8 @@ export async function executeCodemode(
 			options.appendEntry?.(CODEMODE_STORE_ENTRY_TYPE, { set, delete: deleted });
 		}
 		// pi extension: a returned value is appended like text().
-		if (result.value !== undefined) scriptOutput.push({ type: "text", text: valueText(result.value) });
+		if (!result.opaque && result.value !== undefined)
+			scriptOutput.push({ type: "text", text: valueText(result.value) });
 	}
 	const items = formatOutput(scriptOutput);
 	if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatError(result, calls)}` });
@@ -632,13 +646,41 @@ export async function executeCodemode(
 		});
 	}
 
-	const truncated = await truncateOutput(
-		joinAdjacentText(items),
-		sourceOptions.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
-	);
+	const maxTokens = sourceOptions.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+	const budget = maxTokens * CHARS_PER_TOKEN;
+	const joined = joinAdjacentText(items);
+	const taskFailure = (message: string): AgentToolResult<CodemodeToolDetails> => ({
+		content: [{ type: "text", text: `Script failed\nScript error:\n${message}` }],
+		details: snapshot(),
+		...(modelUsage ? { usage: modelUsage } : {}),
+		isError: true,
+	});
+	// Never spill a hidden report, even if the script printed it or failed after retrieval.
+	if (
+		touchedTask &&
+		joined
+			.filter((item) => item.type === "text")
+			.map((item) => item.text)
+			.join("\n").length > budget
+	)
+		return taskFailure("Task script exceeds the output budget");
+	const truncated = await truncateOutput(joined, maxTokens);
 	// After truncation, which joins the text items and moves images after them, so each path stays
 	// next to its image and is never cut.
 	const output = joinAdjacentText(await saveImages(truncated.items));
+	// Export exactly once after script truncation and before the outer result hook.
+	if (result.ok && result.opaque) {
+		signal?.throwIfAborted();
+		if (result.output.length || output.length || typeof result.value !== "string")
+			return taskFailure("Return a single current deliveryToken without other script output");
+		try {
+			const block = transport?.exportToken(result.value, budget);
+			if (!block) return taskFailure("Task export unavailable");
+			output.push(block);
+		} catch (error) {
+			return taskFailure(error instanceof Error ? error.message : "Task export failed");
+		}
+	}
 	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
 	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
 	const details = snapshot();

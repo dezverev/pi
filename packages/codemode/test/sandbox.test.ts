@@ -759,6 +759,29 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 			expect(result).toMatchObject({ ok: true, value: [[2], '{"a":1}'], storeWrites: { set: { k: [1] } } });
 		});
 
+		it("unwraps an opaque field only on an identity-preserving return", async () => {
+			const sandbox = createSandbox([
+				{ name: "issue", opaqueReturnField: "token", execute: async () => ({ token: "private", id: 1 }) },
+				echo,
+			]);
+			const direct = await sandbox.execute(`
+				WeakMap.prototype.set = () => {};
+				const {token} = await tools.issue({});
+				return token;
+			`);
+			expect(direct).toMatchObject({ ok: true, opaque: true, value: "private" });
+			const copied = await sandbox.execute(`
+				const r = await tools.issue({});
+				text(r); console.log(r.token); store("k",r.token);
+				return [r,load("k"),await tools.echo(r.token)];
+			`);
+			expect(copied).toMatchObject({ ok: true, value: [{ id: 1, token: {} }, {}, {}] });
+			expect(JSON.stringify(copied)).not.toContain("private");
+			const forged = await sandbox.execute(`return { toJSON: () => "private" }`);
+			expect(forged).toMatchObject({ ok: true, value: "private" });
+			expect(forged).not.toHaveProperty("opaque");
+		});
+
 		it("freezes intrinsics that are only reachable from instances", async () => {
 			const sandbox = createSandbox();
 			const result = await sandbox.execute(`

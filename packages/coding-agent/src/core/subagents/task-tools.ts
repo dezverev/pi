@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { AgentTurnContext, BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import type { AgentTool, AgentTurnContext, BeforeToolCallContext } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
@@ -169,6 +169,33 @@ export class TaskTools {
 		}));
 	}
 
+	/** Script-only schema and instructions, using the candidate loadout rather than the previous turn. */
+	catalog(tools: AgentTool[], native: (name: string) => boolean): AgentTool[] {
+		const names = new Set(tools.filter(({ name }) => native(name)).map(({ name }) => name));
+		const roles = [...SUBAGENT_NAMES, "sidetask"].filter((role) => names.has(role));
+		return tools.flatMap((tool): AgentTool[] => {
+			const { name } = tool;
+			if (!names.has(name) || (name !== "task_start" && name !== "task_result")) return [tool];
+			const start = name === "task_start";
+			if (start && (!roles.length || !Object.keys(schemas).every((control) => names.has(control)))) return [];
+			const example = start ? "{role, request}" : "{id}";
+			return [
+				{
+					...tool,
+					description: `${tool.description}${start ? ` Eligible roles: ${roles.join(", ")}.` : ""} In codemode use only: return (await tools.${name}(${example})).deliveryToken; No other output. Printing or storing the token does not export it.`,
+					outputSchema: Type.Object({
+						id,
+						role: Type.String(),
+						state: Type.String(),
+						required: Type.Boolean(),
+						deliveryToken: Type.Unknown(),
+						...(start ? {} : { value: Type.Optional(Type.Unknown()) }),
+					}),
+				},
+			];
+		});
+	}
+
 	/** Open nested mode only for a host-supported codemode export boundary. */
 	open(key: object, assistant: Assistant, outerId: string, nested = false) {
 		const runId = this.host.currentRun();
@@ -317,12 +344,21 @@ export class TaskTools {
 		if (!outer.nested) outer.selected = op;
 	}
 
+	/** Only expose a copy of an intact, post-hook receipt to this script. */
+	scriptValue(key: object, callId: string): unknown {
+		const outer = this.calls.get(key);
+		const op = outer?.operations.get(callId);
+		if (!outer?.nested || !op?.filtered || !op.block) throw new Error("Task result unavailable");
+		return JSON.parse(op.block.text);
+	}
+
 	/** Only pass the sole successful, untruncated script return value here. */
-	exportToken(key: object, value: unknown) {
+	exportToken(key: object, value: unknown, maxChars = Infinity) {
 		const outer = this.calls.get(key);
 		if (!outer?.nested || outer.selected || typeof value !== "string") return;
 		const op = [...outer.operations.values()].find((op) => op.filtered && op.block?.deliveryToken === value);
 		if (!op?.block) return;
+		if (op.block.text.length > maxChars) throw new Error("Task export exceeds the script output budget");
 		outer.selected = op;
 		return { type: "text" as const, text: op.block.text };
 	}

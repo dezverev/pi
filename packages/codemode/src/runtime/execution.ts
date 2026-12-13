@@ -361,7 +361,7 @@ class Execution {
 			return;
 		}
 		const value = message.value === undefined ? undefined : parseBridgeJson(message.value, "return value");
-		this.finish(undefined, value, parseStoreWrites(message.writes), message.during);
+		this.finish(undefined, value, parseStoreWrites(message.writes), message.during, message.opaque);
 	}
 
 	/** A host-controlled run: record the call and hand it to the caller, which answers with `deliver()`. */
@@ -391,6 +391,7 @@ class Execution {
 			const args: unknown = message.args === undefined ? undefined : JSON.parse(message.args);
 			const value = await tool.execute(args, { signal: pending.controller.signal });
 			reply = { type: "result", id, ok: true, payload: value === undefined ? undefined : JSON.stringify(value) };
+			if (tool.opaqueReturnField) reply.opaqueReturnField = tool.opaqueReturnField;
 			status = "ok";
 		} catch (error) {
 			reply = { type: "result", id, ok: false, payload: errorMessage(error) };
@@ -412,6 +413,7 @@ class Execution {
 		value?: unknown,
 		writes?: CodemodeStoreWrites,
 		during?: CodemodeDuring,
+		opaque?: boolean,
 	): void {
 		if (this.finished) return;
 		this.finished = true;
@@ -435,6 +437,7 @@ class Execution {
 					output: this.output,
 					calls: this.calls,
 					storeWrites: writes ?? { set: {}, delete: [] },
+					...(opaque ? { opaque: true } : {}),
 					...ended,
 				};
 		if (!this.channel) {

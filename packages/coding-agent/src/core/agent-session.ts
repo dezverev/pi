@@ -58,7 +58,7 @@ import {
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
-import { isCodemodeExecutor } from "../extensions/codemode/identity.ts";
+import { bindTaskTransport, isCodemodeExecutor } from "../extensions/codemode/identity.ts";
 import { showSubagentModelPicker } from "../modes/interactive/components/subagent-model-selector.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
@@ -909,6 +909,13 @@ export class AgentSession {
 			const key = { nested, closed: false };
 			tools.open(key, assistantMessage, toolCall.id, nested);
 			batch.set(toolCall.id, key);
+			if (nested && context.args && typeof context.args === "object") {
+				bindTaskTransport(context.args, {
+					outerId: toolCall.id,
+					read: (id) => tools.scriptValue(key, id),
+					exportToken: (value, budget) => (key.closed ? undefined : tools.exportToken(key, value, budget)),
+				});
+			}
 			if (control) tools.issue(key, context);
 		}
 		return control;
@@ -962,6 +969,19 @@ export class AgentSession {
 					content: filtered?.content ?? context.result.content,
 					isError: context.isError || filtered?.isError,
 				});
+			// The private script bridge reads the checked block. Never send its token or report
+			// through nested execution previews (including the recorder's error excerpt).
+			if (
+				key?.nested &&
+				parentToolCallId !== undefined &&
+				(toolCall.name === "task_start" || toolCall.name === "task_result")
+			) {
+				return {
+					content: [],
+					isError: context.isError || filtered?.isError,
+					usage: filtered?.usage ?? context.result.usage,
+				};
+			}
 			return filtered;
 		} catch (error) {
 			if (key) tools?.rollback(key);
@@ -2047,10 +2067,20 @@ export class AgentSession {
 	 * `codemode` or `deferred` tool.
 	 */
 	private _getCallableTools(active: ReadonlySet<string> = new Set(this.getActiveToolNames())): AgentTool[] {
-		return [...this._toolRegistry.values()].filter((tool) => {
+		const tools = [...this._toolRegistry.values()].filter((tool) => {
 			const exposure = this._getToolExposure(tool.name);
 			return exposure === "codemode" || exposure === "deferred" || (exposure === "direct" && active.has(tool.name));
 		});
+		if (!this._taskTools || !active.has("codemode")) return tools;
+		const executor = this.getToolDefinition("codemode")?.execute;
+		if (!executor || !isCodemodeExecutor(executor)) return tools;
+		return this._taskTools.catalog(
+			tools,
+			(name) =>
+				!this._taskTargetCollisions?.has(name) &&
+				this._baseToolDefinitions.has(name) &&
+				this.getToolDefinition(name) === this._baseToolDefinitions.get(name),
+		);
 	}
 
 	/**

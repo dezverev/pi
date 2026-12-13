@@ -912,3 +912,23 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:84a68344-e51e-42cb-a8cc-c00d2fa489ec:final:93% -->
 2026-12-13 08:01 UTC — Completed 3a.1 commit barrier. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed without fixes; packages/agent Vitest agent-loop 40/40; packages/coding-agent Vitest suite/agent-session-boundaries, suite/agent-session-subagents and subagent-task-tools 222 passed, one skipped. Faux real-session proof through append and active projection, explicit end/error/abort/expiry and lease paths; no live providers. Six files above and ledger only. No deviations or blockers. Private activation only; codemode bridge, acknowledgment and settlement remain separate.
+
+## 3a.1 — Codemode token transport
+
+<!-- implementationsubagent-confidence:c129a9f4-0553-419f-b992-bff49c933f0c:initial:89% -->
+2026-12-13 08:03 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing batch keys, sandbox return and real faux session fixtures support invocation-scoped export and isolated checks; guard JSON coercion and spills.
+
+<!-- implementationsubagent-confidence:c129a9f4-0553-419f-b992-bff49c933f0c:milestone-1:88% -->
+2026-12-13 08:06 UTC — `packages/codemode/src/{types,runtime/{execution,protocol,vm,prelude-source}}.ts` support opaque return fields by sandbox identity, not JSON coercion. Local workspace codemode tsc build passed for worker execution. Next connect native boundary, catalog and budget.
+
+<!-- implementationsubagent-confidence:c129a9f4-0553-419f-b992-bff49c933f0c:milestone-2:89% -->
+2026-12-13 08:09 UTC — Added explicit VM return provenance and `packages/coding-agent/src/{core/{agent-session,subagents/task-tools},extensions/codemode/{identity,execute}}.ts` for per-argument binding, callable catalog, preview/spill protection and post-truncation export. Local worker tsc and isolated root check passed (formatted three). Next real script tests.
+
+<!-- implementationsubagent-confidence:c129a9f4-0553-419f-b992-bff49c933f0c:milestone-3:92% -->
+2026-12-13 08:10 UTC — `packages/coding-agent/test/suite/agent-session-subagents.test.ts` real scripts and supplied isolated Vitest trio passed 224, one skip. Both paths verified including inner/outer suppression, mixed, stale and over-budget. Next strengthen sandbox identity tests and verify root.
+
+<!-- implementationsubagent-confidence:c129a9f4-0553-419f-b992-bff49c933f0c:milestone-4:93% -->
+2026-12-13 08:13 UTC — Root check passed (formatted suite); `packages/codemode/test/sandbox.test.ts` 159/159 with opaque field identity and forgery checks. Preserved usage on rejected exports, stripped nested result previews including errors and verified ineligible catalog. Isolated coding-agent trio now 225 passed, one skip. Final root and post-format checks next.
+
+<!-- implementationsubagent-confidence:c129a9f4-0553-419f-b992-bff49c933f0c:final:93% -->
+2026-12-13 08:14 UTC — Completed single-use transport. Isolated TMPDIR and HF_TOKEN unset: root `npm run check` passed (formatted four); post-format Vitest packages/codemode sandbox 159 passed and packages/coding-agent suite/agent-session-codemode, suite/agent-session-subagents, subagent-task-tools 225 passed, one optional skip. Real QuickJS and faux sessions verify receipt and report, negative paths, legacy and worker isolation. Nine sources, two tests above and ledger only. No deviations or blockers. Private activation; acknowledgment and live rollout separate.

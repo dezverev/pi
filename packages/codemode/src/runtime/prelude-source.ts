@@ -137,6 +137,8 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 			Object.freeze(object);
 		}
 	})();
+	// Keep host capabilities out of JSON, console output, store writes and user toJSON methods.
+	const opaqueReturns = new WeakMap();
 	const stringify = JSON.stringify;
 	const parse = JSON.parse;
 	const promiseThen = Promise.prototype.then;
@@ -149,10 +151,10 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 	// Thrown by exit() to unwind the script after it already reported success.
 	const EXIT = Object.freeze({});
 
-	function done(ok, payload, writes) {
+	function done(ok, payload, writes, opaque) {
 		if (finished) return;
 		finished = true;
-		bridge("done", ok, payload, writes);
+		bridge("done", ok, payload, writes, opaque);
 	}
 
 	function serialize(value) {
@@ -458,7 +460,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 	Object.defineProperty(globalThis, "exit", { value: exit, enumerable: true });
 
 	return {
-		settle(id, ok, payload, propertiesJson) {
+		settle(id, ok, payload, propertiesJson, opaqueReturnField) {
 			const entry = pending.get(id);
 			if (!entry) return;
 			pending.delete(id);
@@ -481,6 +483,11 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 				entry.reject(error);
 				return;
 			}
+			if (opaqueReturnField && value && typeof value[opaqueReturnField] === "string") {
+				const handle = Object.freeze({});
+				opaqueReturns.set(handle, value[opaqueReturnField]);
+				value[opaqueReturnField] = handle;
+			}
 			entry.resolve(value);
 		},
 		run(fn) {
@@ -494,14 +501,15 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 			promiseThen.call(
 				promise,
 				(value) => {
+					const opaque = opaqueReturns.get(value);
 					let json;
 					try {
-						json = serialize(value);
+						json = serialize(opaque ?? value);
 					} catch (error) {
 						done(false, describeError(error));
 						return;
 					}
-					done(true, json, serializeWrites());
+					done(true, json, serializeWrites(), opaque !== undefined);
 				},
 				(error) => {
 					done(false, describeError(error));

@@ -1820,6 +1820,7 @@ describe("built-in subagents", () => {
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("codemode", { code }, { id: "outer" })], { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
+			fauxAssistantMessage("done"),
 		]);
 		await run.session.prompt("nested");
 		const result = getToolResult(run, "codemode");
@@ -1828,9 +1829,144 @@ describe("built-in subagents", () => {
 			expect(run.session.subagentTaskManager!.list()).toEqual([]);
 			return;
 		}
-		expect(taskTools(run.session).lastBatch?.operations).toMatchObject([{ name: "task_start", outerId: "outer" }]);
-		expect(run.session.subagentTaskManager!.list()).toEqual([]);
+		const manager = run.session.subagentTaskManager!;
+		await manager.drain();
+		expect(result.isError, contentText(result.content)).toBe(false);
+		expect(result.content).toHaveLength(2);
+		const tools = taskTools(run.session);
+		expect(tools.lastBatch?.operations).toMatchObject([{ name: "task_start", outerId: "outer" }]);
+		expect(manager.list()).toMatchObject([{ state: "completed" }]);
+		const id = manager.list()[0].id;
+		expect(tools.lastBatch?.launched).toEqual([id]);
+		expect(contentText(result.content)).toContain(id);
+		await script(run, `return (await tools.task_result({id:${JSON.stringify(id)}})).deliveryToken`, "retrieve");
+		expect(tools.lastBatch?.deliveries).toMatchObject([{ id, toolCallId: "retrieve", block: 1 }]);
+		expect(manager.status(id)?.acknowledged).toBe(false);
 	});
+
+	async function script(run: Harness, code: string, id: string) {
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("codemode", { code }, { id })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+			fauxAssistantMessage("done"),
+		]);
+		await run.session.prompt(id);
+		return getToolResult(run, "codemode");
+	}
+
+	test.each(["task_start", "task_result"])(
+		"codemode: only the exact sole %s handle exports",
+		async (name) => {
+			let inner = "";
+			let preview = "";
+			let outer = "";
+			let mode = "";
+			const run = await taskSession(
+				[
+					createCodemodeExtension({ mode: "only" }),
+					(pi) => {
+						pi.on("tool_execution_end", async (event) => {
+							if (event.toolName === name) preview = JSON.stringify(event.result);
+						});
+						pi.on("tool_result", async (event) => {
+							if (event.toolName === name) {
+								inner = contentText(event.content);
+								if (mode === "innerError") return { isError: true };
+								if (mode === "inner") return { content: [] };
+							}
+							if (event.toolName === "codemode") {
+								outer = contentText(event.content);
+								if (mode === "outer") return { content: [] };
+							}
+						});
+					},
+				],
+				[...taskNames, "readsubagent", "codemode"],
+			);
+			const manager = run.session.subagentTaskManager!;
+			const tools = taskTools(run.session);
+			const startCode = `await tools.task_start(${JSON.stringify(launch)})`;
+			if (name === "task_result") {
+				await script(run, `return (${startCode}).deliveryToken`, "seed");
+				await manager.drain();
+				expect(manager.list()).toMatchObject([{ state: "completed" }]);
+			}
+			const call =
+				name === "task_start"
+					? startCode
+					: `await tools.task_result({id:${JSON.stringify(manager.list()[0]?.id)}})`;
+			const catalog = await script(run, `return await describeTool("${name}")`, "catalog");
+			expect(contentText(catalog.content)).toContain(`return (await tools.${name}`);
+			expect(contentText(catalog.content)).toContain("deliveryToken");
+			for (const [kind, body] of Object.entries({
+				omit: "",
+				print: "text(t); console.log(t)",
+				rewrite: "return String(t)+'!'",
+				guess: "return 'guessed'",
+				multiple: "return [t,t]",
+				mixed: "text('mixed'); return t",
+				failed: "throw Error('failed')",
+				wrapped: "return {toJSON:()=>t}",
+				stored: "store('token',t); return load('token')",
+				stale: "return load('token')",
+				inner: "return t",
+				innerError: "return t",
+				outer: "return t",
+				budget: "return t",
+				spill: "return result",
+			})) {
+				preview = inner = outer = "";
+				mode = kind;
+				const prefix = kind === "budget" || kind === "spill" ? '// @options: {"max_output_tokens": 1}\n' : "";
+				const result = await script(
+					run,
+					`${prefix}const result = ${call}; const t = result.deliveryToken; ${body}`,
+					kind,
+				);
+				expect(inner, `${kind}: ${contentText(result.content)}`).toContain("deliveryToken");
+				expect(preview, kind).toContain('"content":[]');
+				expect(preview, kind).not.toContain("deliveryToken");
+				expect(outer.includes(inner), kind).toBe(kind === "outer");
+				expect(JSON.stringify(result), kind).not.toContain(JSON.parse(inner).deliveryToken);
+				expect(result.details).not.toHaveProperty("fullOutputPath");
+				expect(tools.lastBatch?.launched, kind).toEqual([]);
+				expect(tools.lastBatch?.deliveries, kind).toEqual([]);
+				expect(manager.list()).toHaveLength(name === "task_start" ? 0 : 1);
+				if (kind === "budget" || kind === "spill") expect(contentText(result.content)).toContain("budget");
+			}
+			if (name === "task_result") expect(manager.list()[0].acknowledged).toBe(false);
+		},
+		30000,
+	);
+
+	test("codemode omits task_start guidance and schema without an eligible target", async () => {
+		const run = await taskSession([createCodemodeExtension({ mode: "only" })], [...taskNames, "codemode"]);
+		const result = await script(run, "return ALL_TOOLS.map(tool => tool.name)", "catalog");
+		expect(contentText(result.content)).toContain("task_result");
+		expect(contentText(result.content)).not.toContain("task_start");
+		expect(run.session.agent.state.tools.find((t) => t.name === "codemode")?.description).not.toContain("task_start");
+	});
+
+	test.each(["worker", "interactive"] as const)(
+		"no native task catalog in %s without a managed root",
+		async (subagentHost) => {
+			const run = await start({
+				subagentHost,
+				tools: [...taskNames, "codemode"],
+				extensions: [createCodemodeExtension({ mode: "only" })],
+				settingsManager: SettingsManager.inMemory({
+					subagentExecutionMode: subagentHost === "worker" ? "managed" : "legacy",
+					subagentTasks: { backgroundExecution: true },
+				}),
+			});
+			const result = await script(run, `return ALL_TOOLS.filter(t=>t.name.startsWith('task_'))`, "catalog");
+			expect(result.isError).toBe(false);
+			expect(contentText(result.content)).toContain("[]");
+			expect(run.session.agent.state.tools.find((t) => t.name === "codemode")?.description).not.toContain(
+				"deliveryToken",
+			);
+		},
+	);
 
 	function detached(session: AgentSession) {
 		const dispatch = (session as unknown as { _foreground: ForegroundDispatch })._foreground;
