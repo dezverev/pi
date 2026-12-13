@@ -952,3 +952,46 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:08de11b2-e739-4f49-bdbe-05d39421d08c:final:93% -->
 2026-12-13 08:23 UTC — Completed provider acknowledgment. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted suite); packages/coding-agent Vitest subagent-task-tools, suite/agent-session-subagents and sidetask-selected 251 passed, one optional skip. Faux provider-facing sends and real codemode cover exact direct/nested proofs, multiple reports, temporary filtering, replay, in-flight and later edits, unsuccessful responses, fence and single-count progress without new usage. Five core files, suite and ledger above only. No deviations or blockers; no live provider, project-model suite or build. Settlement consumers and activation remain separate.
+
+## 3b — Generation inbox
+
+<!-- implementationsubagent-confidence:5bc0221b-af49-4f45-b1ce-79eaa0bfe726:initial:90% -->
+2026-12-13 08:24 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Manager publications, pre-projection request hook and private faux session fixture support bounded notices and isolated validation. No activation or blockers.
+
+<!-- implementationsubagent-confidence:5bc0221b-af49-4f45-b1ce-79eaa0bfe726:milestone-1:88% -->
+2026-12-13 08:25 UTC — `packages/coding-agent/src/core/{agent-session,subagents/task-manager}.ts` added rollback flag, isolated typed state and generation inbox flushed before projection. Next exercise actual requests, suppression, stale owners and batch ordering.
+
+<!-- implementationsubagent-confidence:5bc0221b-af49-4f45-b1ce-79eaa0bfe726:milestone-2:88% -->
+2026-12-13 08:26 UTC — Added idle, coalescing, observer failure, acknowledgment, rollback ordering, abort, retry and reload probes in `packages/coding-agent/test/suite/agent-session-subagents.test.ts`. Ready for supplied checks.
+
+<!-- implementationsubagent-confidence:5bc0221b-af49-4f45-b1ce-79eaa0bfe726:milestone-3:92% -->
+2026-12-13 08:27 UTC — Isolated focused pair 233 passed, one skipped. Root npm run check passed (formatted two). Review generation cleanup and strengthen earliest terminal and suppression evidence before final validation.
+
+<!-- implementationsubagent-confidence:5bc0221b-af49-4f45-b1ce-79eaa0bfe726:milestone-4:91% -->
+2026-12-13 08:27 UTC — Suppress stale evicted retrieval hints; added real scout fast-completion probe between launch commit and provider projection with exact receipt count. Rechecking.
+
+<!-- implementationsubagent-confidence:5bc0221b-af49-4f45-b1ce-79eaa0bfe726:milestone-5:93% -->
+2026-12-13 08:28 UTC — Fast scout request and single receipt passed; isolated pair 234 passed, one skipped. Root npm run check passed (formatted two). Post-format focused repeat next.
+
+<!-- implementationsubagent-confidence:5bc0221b-af49-4f45-b1ce-79eaa0bfe726:final:93% -->
+2026-12-13 08:28 UTC — Completed generation inbox. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; packages/coding-agent Vitest suite/agent-session-subagents and suite/agent-session-boundaries again 234 passed, one optional skip. Faux sessions verify simultaneous idle, event isolation, acknowledgment, launch order, boundary commit, abort, retry, reload and single billing. Compaction/review exclusions guarded, not separately raced. Two core files, suite above and ledger only. No blockers or deviations; settlement and activation remain separate.
+
+## 3b — Low-level polling guard
+<!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:initial:88% -->
+2026-12-13 08:30 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing batch summaries, turn hooks, cache drain and faux private fixture support one bounded guard and focused request counts. No activation or settlement changes planned.
+<!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:milestone-1:87% -->
+2026-12-13 08:32 UTC — `packages/agent/src/{agent,agent-loop,types}.ts` defer input selection through preparation on opt-in turns and expose one-shot wake. Corrected comment anchor. Next bind guard, cache and cancellation; exercise via source-aliased suites.
+<!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:milestone-2:86% -->
+2026-12-13 08:34 UTC — `packages/coding-agent/src/core/{agent-session,subagents/{task-tools,task-manager}}.ts` integrate run counters, sticky reason, targeted drain, deferred terminal/user wake and cache barrier. Next add request-count probes and check existing fixtures.
+<!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:milestone-3:84% -->
+2026-12-13 08:36 UTC — Added `packages/coding-agent/test/suite/agent-session-subagents.test.ts` probes. Supplied isolated trio 261 passed, one skipped; new acknowledged-report case counted 3 sends instead of 4. Investigate proof path with debugger then recheck.
+<!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:milestone-4:87% -->
+2026-12-13 08:39 UTC — Confirmed debugger diagnosis at sdk.ts:485: streamFunction spy invalidated proof. Count at ModelRuntime instead. Root check formatted six, Biome misread second `after` function as duplicate test hook; renamed fixture local. Rechecking.
+<!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:milestone-5:91% -->
+2026-12-13 08:40 UTC — Original isolated trio now 262 passed, one skipped, including four sends/one acknowledgment. Root check passed. Strengthen launch-cap, mixed evidence, timed wait and post-drain wake coverage and simplify boundary checks.
+<!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:milestone-6:92% -->
+2026-12-13 08:42 UTC — Supplied trio 265 passed, one skipped; root check passed. Verified 32 rolled-back launches, mixed evidence dedup, timed wait, goal-off and post-drain wake. First truncated direct calls skip tool hooks (agent-loop.ts:506); cover first-stop precedence and exceptional required cleanup before final checks.
+<!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:milestone-7:93% -->
+2026-12-13 08:43 UTC — Root check passed; 266 passed, one skipped including first truncated task, explicit end, required cancellation and optional sibling preservation. Separate sibling release for direct drain-isolation proof, then final validation.
+<!-- implementationsubagent-confidence:c0014a18-cc28-4670-8132-f232f2a17e90:final:93% -->
+2026-12-13 08:44 UTC — Completed low-level polling guard. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed without fixes; packages/coding-agent Vitest suite/agent-session-{subagents,boundaries,queue} passed 266, one skipped. Optional sibling still running after required drain verified. Real codemode, faux sends and delayed cache-drain barrier, not live replay. Seven source/test files above and ledger only. No deviations or blockers; `TaskTools.notVerifiedReason` available for later settlement. No activation, final-answer or goal-receipt work.

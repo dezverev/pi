@@ -183,6 +183,7 @@ async function runLoop(
 	let explicitContinuation = false;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	let deferredInput = false;
 
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
@@ -193,6 +194,10 @@ async function runLoop(
 			let preparedMessages: AgentMessage[] = [];
 			if (lastCompletedTurn) {
 				const nextTurnSnapshot = await config.prepareNextTurn?.(lastCompletedTurn);
+				if (deferredInput && (signal?.aborted || nextTurnSnapshot?.endDeferredTurn)) {
+					await emit({ type: "agent_end", messages: newMessages });
+					return;
+				}
 				if (nextTurnSnapshot) {
 					currentContext = nextTurnSnapshot.context ?? currentContext;
 					preparedMessages = nextTurnSnapshot.messages ?? [];
@@ -213,6 +218,9 @@ async function runLoop(
 				if (pendingMessages.length === 0) {
 					pendingMessages = (await config.getSteeringMessages?.()) || [];
 				}
+				if (deferredInput && !pendingMessages.length)
+					pendingMessages = (await config.getFollowUpMessages?.()) || [];
+				deferredInput = false;
 				await emit({ type: "turn_start" });
 			}
 
@@ -304,6 +312,12 @@ async function runLoop(
 				return;
 			}
 
+			if (decision?.action === "continue" && decision.deferInput) {
+				deferredInput = true;
+				hasMoreToolCalls = true;
+				explicitContinuation = false;
+				continue;
+			}
 			explicitContinuation = decision?.action === "continue";
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
 			if (hasMoreToolCalls || pendingMessages.length > 0) {

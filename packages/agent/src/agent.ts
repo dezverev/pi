@@ -304,14 +304,31 @@ export class Agent {
 		return this.followUpQueue.mode;
 	}
 
+	private queueWake?: AbortController;
+
+	/** One-shot notification for a host parked before queue selection. */
+	get queuedInputSignal(): AbortSignal {
+		if (this.hasQueuedMessages()) return AbortSignal.abort();
+		this.queueWake ??= new AbortController();
+		return this.queueWake.signal;
+	}
+
+	private wakeQueue(): void {
+		const wake = this.queueWake;
+		this.queueWake = undefined;
+		wake?.abort();
+	}
+
 	/** Queue a message to be injected after the current assistant turn finishes. */
 	steer(message: AgentMessage): void {
 		this.steeringQueue.enqueue(message);
+		this.wakeQueue();
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
 		this.followUpQueue.enqueue(message);
+		this.wakeQueue();
 	}
 
 	/** Remove all queued steering messages. */

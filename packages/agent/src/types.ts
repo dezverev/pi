@@ -146,7 +146,13 @@ export interface AgentTurnContext {
 }
 
 /** Decision returned by {@link FinishTurn}. Returning undefined preserves normal scheduling. */
-export type AgentTurnDecision = { action: "continue" } | { action: "end" };
+export type AgentTurnDecision =
+	| {
+			action: "continue";
+			/** For a parked continuation, select steering or follow-up only after preparation. */
+			deferInput?: boolean;
+	  }
+	| { action: "end" };
 
 /**
  * Called after a completed assistant turn and all of its tool-result messages, but before `turn_end`.
@@ -161,6 +167,8 @@ export type FinishTurn = (
 
 /** Replacement runtime state used by the agent loop before starting another provider request. */
 export interface AgentLoopTurnUpdate {
+	/** Cancel a deferred continuation before consuming any queued input. */
+	endDeferredTurn?: boolean;
 	/** Context for the next provider request. */
 	context?: AgentContext;
 	/** Messages to append before the next provider request, with normal lifecycle events. */
@@ -179,7 +187,7 @@ export interface PrepareRequestContext {
 }
 
 /** Replacement runtime state for the provider request being prepared. */
-export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages">;
+export type AgentRequestUpdate = Omit<AgentLoopTurnUpdate, "messages" | "endDeferredTurn">;
 
 /**
  * Called immediately before every conversational provider request, including the first.

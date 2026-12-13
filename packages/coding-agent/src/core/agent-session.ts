@@ -168,7 +168,7 @@ import {
 } from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
 import type { IssuedContext } from "./subagents/selected-context.ts";
-import type { SubagentTaskManager, TaskContext } from "./subagents/task-manager.ts";
+import type { SubagentTaskManager, TaskContext, TaskStatus } from "./subagents/task-manager.ts";
 import type { TaskBatchSummary, TaskTools } from "./subagents/task-tools.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
@@ -238,8 +238,18 @@ type WithParentToolCallId<E> = E extends {
 	? E & { parentToolCallId?: string }
 	: E;
 
+/** Only opaque identifiers and host-owned metadata cross the subscriber boundary. */
+type TaskStateEvent = Readonly<
+	Pick<TaskStatus, "id" | "role" | "sequence" | "required" | "detached"> & {
+		type: "task_state";
+		owner: string;
+		state: TaskStatus["state"] | "launch_failed";
+	}
+>;
+
 /** Session-specific events that extend the core AgentEvent */
 export type AgentSessionEvent =
+	| TaskStateEvent
 	| WithParentToolCallId<Exclude<AgentEvent, { type: "agent_end" }>>
 	| {
 			type: "agent_end";
@@ -458,6 +468,8 @@ export class AgentSession {
 	private readonly workerTaskContext?: TaskContext;
 	private _effectiveSubagentExecution: SubagentExecutionSnapshot;
 	private _taskManager?: SubagentTaskManager;
+	private _taskInbox?: Map<string, TaskStateEvent>;
+	private _unsubscribeTaskEvents?: () => void;
 	private _requestProvenance?: RequestProvenance;
 	private _nativeResults?: NativeResultOrigins;
 	/** @internal SDK request transport and issuing-turn lookup. */
@@ -488,6 +500,7 @@ export class AgentSession {
 	private _taskTargetCollisions?: Set<string>;
 	private _taskBatches?: WeakMap<object, Map<string, { nested: boolean; closed: boolean }>>;
 	private _pendingTaskTurn?: AssistantMessage;
+	private _deferredTaskTurn?: AssistantMessage;
 	private _movementLease?: SessionMovementLease;
 	private _ownerEpoch = 0;
 	private _transitioning = false;
@@ -700,12 +713,94 @@ export class AgentSession {
 			snapshot.tasks.sidetask || snapshot.tasks.backgroundExecution
 				? new RequestProvenance(snapshot.tasks)
 				: undefined;
-		return new SubagentTaskManager(
+		const manager = new SubagentTaskManager(
 			this.sessionId,
 			++this._ownerEpoch,
 			snapshot.tasks.maxConcurrentTasks,
 			reserveImplementation,
 		);
+		this._clearTaskInbox();
+		const inbox = new Map<string, TaskStateEvent>();
+		this._taskInbox = inbox;
+		this._unsubscribeTaskEvents = manager.subscribe((status) => {
+			if (manager !== this._taskManager || this._disposed || this._shutdownDrain) return;
+			const { id, role, sequence, required, detached } = status;
+			const event: TaskStateEvent = Object.freeze({
+				type: "task_state",
+				owner: manager.owner.namespace,
+				id,
+				role,
+				sequence,
+				required,
+				detached,
+				state: status.launchFailed ? "launch_failed" : status.state,
+			});
+			if (detached && status.endedAt !== undefined) {
+				// Up to 32 retained roots plus 32 provisional launches in a run.
+				if (inbox.size >= 64) {
+					const stale = [...inbox.values()].find(
+						(item) =>
+							!item.required ||
+							item.state === "launch_failed" ||
+							manager.status(item.id)?.acknowledged !== false,
+					);
+					if (stale) inbox.delete(stale.id);
+				}
+				inbox.set(id, event);
+			}
+			this._emit(event, true);
+		});
+		return manager;
+	}
+
+	private _clearTaskInbox(): void {
+		this._unsubscribeTaskEvents?.();
+		this._unsubscribeTaskEvents = undefined;
+		this._taskInbox = undefined;
+	}
+
+	private _flushTaskInbox(): void {
+		const inbox = this._taskInbox;
+		const manager = this._taskManager;
+		if (
+			!inbox?.size ||
+			!manager ||
+			!this._isAgentRunActive ||
+			this._agentRunAbortRequested ||
+			this._pendingTaskTurn ||
+			this._goalReviewController ||
+			this.isCompacting ||
+			this._transitioning ||
+			this._shutdownDrain ||
+			this._disposed ||
+			this._reloadState !== "ready"
+		)
+			return;
+		const notices = [];
+		for (const { id, role, required, state } of inbox.values()) {
+			// An evicted report may already have been acknowledged and is no longer retrievable.
+			if (state !== "launch_failed" && manager.status(id)?.acknowledged !== false) continue;
+			notices.push({
+				id,
+				role,
+				required,
+				status: state,
+				retrieval: state === "launch_failed" ? "unavailable" : "task_result",
+			});
+		}
+		if (notices.length)
+			this._appendCustomMessage(
+				{
+					role: "custom",
+					customType: "subagent_task_notice",
+					display: false,
+					details: undefined,
+					content: JSON.stringify(notices),
+					timestamp: Date.now(),
+				},
+				true,
+			);
+		inbox.clear();
 	}
 
 	private _initializeRuntime(): void {
@@ -1117,6 +1212,8 @@ export class AgentSession {
 		this.agent.prepareRequest = async (request, signal) => {
 			const failed = this._failedResponse;
 			this._failedResponse = undefined;
+			// Already taking a request: after turn commits and queued input, before projection and hooks.
+			if (!failed && !this._retryAttempt && !signal?.aborted && this._taskInbox?.size) this._flushTaskInbox();
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
 				const delivery = this._taskTools?.watch(projection);
@@ -1224,6 +1321,30 @@ export class AgentSession {
 		if (batch) for (const key of batch.values()) this._taskTools?.rollback(key);
 	}
 
+	/** Subscribe before draining so completion or input during cache accounting cannot be lost. */
+	private async _parkTaskPoll(tools: TaskTools, signal?: AbortSignal): Promise<void> {
+		const live = tools.liveRequired;
+		if (!live.length || this.agent.hasQueuedMessages()) return;
+		const wake = Promise.withResolvers<void>();
+		const cancel = AbortSignal.any([
+			this.agent.queuedInputSignal,
+			...(signal ? [signal] : []),
+			...(this._goalController ? [this._goalController.signal] : []),
+		]);
+		const unsubscribe = this._taskManager!.subscribe((status) => {
+			if (status.endedAt !== undefined && live.some((task) => task.id === status.id)) wake.resolve();
+		});
+		const resume = () => wake.resolve();
+		cancel.addEventListener("abort", resume, { once: true });
+		try {
+			await this._cacheWarmer?.drain();
+			if (!cancel.aborted) await wake.promise;
+		} finally {
+			cancel.removeEventListener("abort", resume);
+			unsubscribe();
+		}
+	}
+
 	private _installAgentBoundaryHooks(): void {
 		const previousFinishTurn = this.agent.finishTurn;
 		this.agent.finishTurn = async (turn, signal) => {
@@ -1240,21 +1361,57 @@ export class AgentSession {
 			try {
 				const extensionContinue = await this._dispatchTurnEndBoundary(message, turn.toolResults);
 				const previousDecision = await previousFinishTurn?.(turn, signal);
-				if (batch && this._taskTools) {
+				const tools = this._taskTools;
+				if (tools) {
+					const previousBatch = tools.lastBatch;
 					let disposition: TaskBatchSummary["disposition"] = "success";
 					if (signal?.aborted || this._agentRunAbortRequested || stop === "aborted") disposition = "aborted";
 					else if (previousDecision?.action === "end") disposition = "end";
 					else if (stop === "length") disposition = "length";
 					else if (toolBatch?.terminate) disposition = "terminated";
 					else if (failed) disposition = "failed";
-					this._taskTools.finish(
-						batch,
-						turn,
-						this._entryIdsByMessage.get(message),
-						disposition,
-						disposition === "success" ? this.sessionManager.buildSessionProjection() : undefined,
-					);
-					this._pendingTaskTurn = undefined;
+					const projection =
+						disposition === "success" && (batch || (tools.guarded && turn.toolResults.length))
+							? this.sessionManager.buildSessionProjection()
+							: undefined;
+					if (batch) {
+						tools.finish(batch, turn, this._entryIdsByMessage.get(message), disposition, projection);
+						this._pendingTaskTurn = undefined;
+					}
+					const summary = tools.lastBatch !== previousBatch ? tools.lastBatch : undefined;
+					const evidence =
+						!!projection &&
+						turn.toolResults.some((r) => !batch?.has(r.toolCallId)) &&
+						tools.independentEvidence(turn, batch, this._entryIdsByMessage, projection);
+					const poll = tools.poll(summary, evidence);
+					// Truncation or a permission stop can bypass tool hooks entirely. Respect
+					// that boundary without inventing operations for the polling counter.
+					if (
+						disposition !== "success" &&
+						disposition !== "failed" &&
+						(tools.guarded ||
+							message.content.some(
+								(block) =>
+									block.type === "toolCall" && tools.definitions.some((tool) => tool.name === block.name),
+							))
+					) {
+						tools.notVerifiedReason ??= disposition;
+						return { action: "end" };
+					}
+					if (tools.guarded) {
+						if (this._goalController?.signal.aborted) {
+							tools.notVerifiedReason ??= "goal_off";
+							return { action: "end" };
+						}
+						if (poll === "stop" && !this.agent.hasQueuedMessages()) {
+							tools.notVerifiedReason ??= "repeated_empty_task_controls";
+							return { action: "end" };
+						}
+						if (poll && stop !== "error") {
+							this._deferredTaskTurn = message;
+							return { action: "continue", deferInput: true };
+						}
+					}
 				}
 				if (previousDecision?.action === "end") return previousDecision;
 				if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
@@ -1272,8 +1429,21 @@ export class AgentSession {
 				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
 				: undefined);
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
+			const deferred = this._deferredTaskTurn === turn.message ? this._taskTools : undefined;
+			this._deferredTaskTurn = undefined;
+			if (deferred?.shouldPark) await this._parkTaskPoll(deferred, signal);
+			const cancelled = () =>
+				signal?.aborted || this._agentRunAbortRequested || this._goalController?.signal.aborted;
+			if (deferred && cancelled()) {
+				deferred.notVerifiedReason ??= this._goalController?.signal.aborted ? "goal_off" : "aborted";
+				return { endDeferredTurn: true };
+			}
 			const context = await this._compactBeforeNextAssistantResponse(turn.context);
 			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context }, signal);
+			if (deferred && cancelled()) {
+				deferred.notVerifiedReason ??= this._goalController?.signal.aborted ? "goal_off" : "aborted";
+				return { endDeferredTurn: true };
+			}
 			const nextContext = previousSnapshot?.context ?? context;
 			const runOptions = this._runSystemPromptOptions ?? this._baseSystemPromptOptions;
 			const options = normalizeBuildSystemPromptOptions({
@@ -1499,6 +1669,7 @@ export class AgentSession {
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
+			this._taskTools?.resetPolls();
 			this._overflowRecoveryAttempted = false;
 			const messageText = contentText(event.message.content, "");
 			// Check steering queue first
@@ -1876,6 +2047,7 @@ export class AgentSession {
 	private _disposeResources(): void {
 		if (this._disposed) return;
 		this._disposed = true;
+		this._clearTaskInbox();
 		if (this.ownsRustSymbols) this.rustSymbols.dispose();
 		this._extensionRunner.invalidate(
 			"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
@@ -2401,6 +2573,7 @@ export class AgentSession {
 		this._assertRuntimeReady();
 		this._assertNoManualSidetask();
 		this._foreground?.startRun(!!goal);
+		this._taskTools?.beginRun(this._foreground!.currentRunId);
 		const priorLeaf = goal ? this.sessionManager.getLeafId() : null;
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
@@ -2437,14 +2610,25 @@ export class AgentSession {
 					continue;
 				}
 				if (this._agentRunAbortRequested) break;
+				if (this._taskTools?.notVerifiedReason) break;
 				if (!(await this._runBeforeSettleBoundary())) {
 					if (!goal || !response || !(await this._continueGoal(goal, priorLeaf, response))) break;
 				}
 				if (this._agentRunAbortRequested) break;
 				await this.agent.continue();
 			}
+		} catch (error) {
+			if (this._taskTools?.guarded) this._taskTools.notVerifiedReason ??= "error";
+			throw error;
 		} finally {
 			if (this._pendingTaskTurn) this._rollbackPendingTaskTurn();
+			this._deferredTaskTurn = undefined;
+			if (this._taskTools?.guarded && (this._agentRunAbortRequested || this._taskTools.notVerifiedReason)) {
+				this._taskTools.notVerifiedReason ??= "aborted";
+				const aborted = this._agentRunAbortRequested || this._taskTools.notVerifiedReason === "aborted";
+				if (aborted || this._taskTools.notVerifiedReason !== "goal_off")
+					await this._taskManager!.cancelAndDrainRun(this._foreground!.currentRunId, aborted);
+			}
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = undefined;
 			this._runSystemPromptOptions = undefined;
@@ -2543,6 +2727,8 @@ export class AgentSession {
 			this._retryAttempt = 0;
 		}
 
+		if (this._taskTools?.guarded && message.stopReason === "error") this._taskTools.notVerifiedReason ??= "error";
+		if (this._taskTools?.notVerifiedReason) return this.agent.hasQueuedMessages();
 		if (await this._checkCompaction(message)) {
 			return !this._agentRunAbortRequested;
 		}
@@ -3411,7 +3597,7 @@ export class AgentSession {
 		}
 	}
 
-	private _appendCustomMessage(appMessage: CustomMessage): void {
+	private _appendCustomMessage(appMessage: CustomMessage, isolateObservers = false): void {
 		this.sessionManager.appendCustomMessageEntry(
 			appMessage.customType,
 			appMessage.content,
@@ -3419,8 +3605,8 @@ export class AgentSession {
 			appMessage.details,
 		);
 		this._refreshFinalizedContext();
-		this._emit({ type: "message_start", message: appMessage });
-		this._emit({ type: "message_end", message: appMessage });
+		this._emit({ type: "message_start", message: appMessage }, isolateObservers);
+		this._emit({ type: "message_end", message: appMessage }, isolateObservers);
 	}
 
 	/**
@@ -5053,6 +5239,7 @@ export class AgentSession {
 				gate?.release(true);
 				this._requestProvenance?.invalidate();
 				this._requestProvenance = undefined;
+				if (candidate.mode !== "managed") this._clearTaskInbox();
 				this._taskManager = candidate.mode === "managed" ? this._newTaskManager(candidate) : undefined;
 				const publish = this._taskManager?.fence();
 				await options?.beforeTeardown?.();

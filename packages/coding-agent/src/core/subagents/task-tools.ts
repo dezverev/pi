@@ -148,6 +148,116 @@ export class TaskTools {
 	private pending: Delivery[] = [];
 	private readonly visible = new Map<string, Delivery>();
 	private progress = 0;
+	private seenProgress = 0;
+	private empty = false;
+	private launchOnly = false;
+	private attemptedDelivery = false;
+	private usedControls = false;
+	private readonly evidence = new Set<string>();
+	/** Sticky until a fresh parent run, including across retries and agent.continue(). */
+	notVerifiedReason?: string;
+
+	beginRun(runId: string) {
+		this.run = runId;
+		this.lastBatch = undefined;
+		this.launches = 0;
+		this.notVerifiedReason = undefined;
+		this.usedControls = false;
+		this.evidence.clear();
+		this.resetPolls();
+	}
+
+	resetPolls() {
+		this.seenProgress = this.acknowledgmentCount;
+		this.empty = false;
+		this.launchOnly = false;
+		this.attemptedDelivery = false;
+	}
+
+	get guarded() {
+		return this.usedControls;
+	}
+
+	get liveRequired() {
+		return this.host.manager
+			.list()
+			.filter(
+				(t) =>
+					t.runId === this.run && t.detached && t.required && t.endedAt === undefined && t.state !== "reserved",
+			);
+	}
+
+	/** Only independently committed non-control results count. A mixed script cannot
+	 * vouch for its own output, and a fresh call ID does not make old text new. */
+	independentEvidence(
+		turn: AgentTurnContext,
+		batch: ReadonlyMap<string, object> | undefined,
+		entryIds: WeakMap<object, string>,
+		projection: SessionProjection,
+	) {
+		const entries = new Map(projection.entries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
+		let fresh = false;
+		for (const result of turn.toolResults) {
+			if (
+				batch?.has(result.toolCallId) ||
+				result.isError ||
+				!result.content.some((c) => c.type === "image" || c.text.trim())
+			)
+				continue;
+			const id = entryIds.get(result);
+			const projected = id && entries.get(id);
+			if (
+				!projected ||
+				projected.role !== "toolResult" ||
+				projected.isError ||
+				projected.toolCallId !== result.toolCallId ||
+				projected.toolName !== result.toolName ||
+				!isDeepStrictEqual(projected.content, result.content)
+			)
+				continue;
+			const hash = createHash("sha256")
+				.update(JSON.stringify([result.toolName, result.content]))
+				.digest("hex");
+			if (!this.evidence.has(hash)) {
+				this.evidence.add(hash);
+				fresh = true;
+			}
+		}
+		return fresh;
+	}
+
+	/** A new export gets one chance to reach the provider, never credit before proof. */
+	poll(summary: TaskBatchSummary | undefined, independentEvidence: boolean): "stop" | "defer" | undefined {
+		if (independentEvidence || this.seenProgress !== this.acknowledgmentCount) this.resetPolls();
+		if (!summary?.operations.length) return;
+		this.usedControls = true;
+		if (independentEvidence) return;
+		if (
+			!this.attemptedDelivery &&
+			summary.deliveries.some((d) => this.host.manager.status(d.id)?.acknowledged === false)
+		) {
+			this.attemptedDelivery = true;
+			this.empty = true;
+			return "defer";
+		}
+		// The launch receipt permits independent work. Another launch is not progress;
+		// an actual status/wait after launch is the first opportunity to park.
+		const launch =
+			summary.launched.length > 0 &&
+			!summary.truncated &&
+			summary.operations.every((op) => op.name === "task_start");
+		if (this.empty || (this.launchOnly && (launch || !this.liveRequired.length))) return "stop";
+		if (launch) {
+			this.launchOnly = true;
+			return "defer";
+		}
+		this.empty = true;
+		return "defer";
+	}
+
+	get shouldPark() {
+		return this.empty && !this.attemptedDelivery;
+	}
 
 	/** Monotonic first exposures, independent of repeated reads and subsequent redaction. */
 	get acknowledgmentCount() {
@@ -278,11 +388,7 @@ export class TaskTools {
 	open(key: object, assistant: Assistant, outerId: string, nested = false) {
 		const runId = this.host.currentRun();
 		if (!runId || this.calls.has(key)) throw new Error("Unauthorized task boundary");
-		if (this.run !== runId) {
-			this.run = runId;
-			this.lastBatch = undefined;
-			this.launches = 0;
-		}
+		if (this.run !== runId) this.beginRun(runId);
 		this.calls.set(key, { assistant, runId, nested, outerId, operations: new Map() });
 	}
 

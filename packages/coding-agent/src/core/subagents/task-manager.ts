@@ -64,6 +64,7 @@ export interface TaskStatus extends Omit<TaskIdentity, "cwd"> {
 	detached: boolean;
 	required: boolean;
 	acknowledged: boolean;
+	launchFailed?: true;
 	createdAt: number;
 	queuedAt?: number;
 	startedAt?: number;
@@ -460,6 +461,7 @@ export class SubagentTaskManager {
 		clearTimeout(job.timer);
 		job.unlink?.();
 		job.status.state = "cancelled";
+		job.status.launchFailed = true;
 		job.status.endedAt = Date.now();
 		this.publish(job.status);
 		try {
@@ -726,10 +728,23 @@ export class SubagentTaskManager {
 		});
 	}
 
+	/** Exceptional parent exit must not wait on other runs or independent optional work. */
+	cancelAndDrainRun(runId: string, includeOptional: boolean): Promise<void> {
+		const selected = [...this.live.values()].filter(
+			({ status }) => status.runId === runId && status.detached && (includeOptional || status.required),
+		);
+		for (const job of selected) this.stop(job, "cancelled");
+		return this.untilIdle(() => selected.some((job) => this.live.has(job.status.id)));
+	}
+
 	drain(): Promise<void> {
+		return this.untilIdle(() => this.busy);
+	}
+
+	private untilIdle(busy: () => boolean): Promise<void> {
 		return new Promise((resolve) => {
 			const check = () => {
-				if (this.busy) return;
+				if (busy()) return;
 				this.wake.delete(check);
 				resolve();
 			};
