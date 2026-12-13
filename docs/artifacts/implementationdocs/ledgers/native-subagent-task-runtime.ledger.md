@@ -932,3 +932,23 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:c129a9f4-0553-419f-b992-bff49c933f0c:final:93% -->
 2026-12-13 08:14 UTC — Completed single-use transport. Isolated TMPDIR and HF_TOKEN unset: root `npm run check` passed (formatted four); post-format Vitest packages/codemode sandbox 159 passed and packages/coding-agent suite/agent-session-codemode, suite/agent-session-subagents, subagent-task-tools 225 passed, one optional skip. Real QuickJS and faux sessions verify receipt and report, negative paths, legacy and worker isolation. Nine sources, two tests above and ledger only. No deviations or blockers. Private activation; acknowledgment and live rollout separate.
+
+## 3a.1 — Provider acknowledgment
+
+<!-- implementationsubagent-confidence:08de11b2-e739-4f49-bdbe-05d39421d08c:initial:88% -->
+2026-12-13 08:16 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing commit, request trace, response binding and faux session fixtures support bounded multi-proof and isolated focused checks. No activation.
+
+<!-- implementationsubagent-confidence:08de11b2-e739-4f49-bdbe-05d39421d08c:milestone-1:87% -->
+2026-12-13 08:19 UTC — `packages/coding-agent/src/core/{request-provenance,subagents/task-tools,session-manager}.ts` now track bounded hashes, first exposure and projection revocation. Session edit rejected duplicate anchor; retry unique lease context and wire SDK and tests.
+
+<!-- implementationsubagent-confidence:08de11b2-e739-4f49-bdbe-05d39421d08c:milestone-2:87% -->
+2026-12-13 08:20 UTC — Wired `agent-session.ts`, `sdk.ts` and `test/suite/agent-session-subagents.test.ts` direct/nested, multi-proof, removal, failed responses, replay and usage. Ready for isolated validation.
+
+<!-- implementationsubagent-confidence:08de11b2-e739-4f49-bdbe-05d39421d08c:milestone-3:91% -->
+2026-12-13 08:21 UTC — Isolated focused Vitest 249 passed, one skipped. Root npm run check passed (formatted three). Add explicit manager implementation fence test, bind pending proof to current run and recheck.
+
+<!-- implementationsubagent-confidence:08de11b2-e739-4f49-bdbe-05d39421d08c:milestone-4:92% -->
+2026-12-13 08:22 UTC — Current-run binding and injected implementation with real shared lease passed: same batch, provider callback and length fenced; fresh toolUse released. Focused 250 passed, one skipped; root check passed (formatted suite). Add in-flight edit and replay after temporary redaction before final checks.
+
+<!-- implementationsubagent-confidence:08de11b2-e739-4f49-bdbe-05d39421d08c:final:93% -->
+2026-12-13 08:23 UTC — Completed provider acknowledgment. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted suite); packages/coding-agent Vitest subagent-task-tools, suite/agent-session-subagents and sidetask-selected 251 passed, one optional skip. Faux provider-facing sends and real codemode cover exact direct/nested proofs, multiple reports, temporary filtering, replay, in-flight and later edits, unsuccessful responses, fence and single-count progress without new usage. Five core files, suite and ledger above only. No deviations or blockers; no live provider, project-model suite or build. Settlement consumers and activation remain separate.

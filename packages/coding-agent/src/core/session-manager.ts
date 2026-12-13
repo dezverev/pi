@@ -1264,7 +1264,6 @@ export class SessionManager {
 	}
 
 	private _appendEntry(entry: SessionEntry): void {
-		if (entry.type === "context_edit" || entry.type === "compaction") this.#invalidateProjection?.();
 		const previousLeafId = this.leafId;
 		this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);
@@ -1279,6 +1278,7 @@ export class SessionManager {
 			this.leafId = previousLeafId;
 			throw error;
 		}
+		if (entry.type === "context_edit" || entry.type === "compaction") this.#invalidateProjection?.();
 	}
 
 	/** Append a message as child of current leaf, then advance leaf. Returns entry id.

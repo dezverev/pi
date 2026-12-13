@@ -4,7 +4,7 @@ import type { AgentTool, AgentTurnContext, BeforeToolCallContext } from "@earend
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
-import type { RequestSnapshot } from "../request-provenance.ts";
+import { type DeliveryWatch, type OuterProof, paired } from "../request-provenance.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { ToolDef } from "../tools/index.ts";
 import type { Assistant, DetachedHooks } from "./detached.ts";
@@ -61,13 +61,20 @@ interface Operation extends TaskOperation {
 	block?: { text: string; deliveryToken: string };
 	filtered?: boolean;
 }
+interface Delivery extends OuterProof {
+	id: string;
+	runId: string;
+	callId: string;
+	assistantEntryId: string;
+	toolName: string;
+}
 export interface TaskBatchSummary {
 	assistantEntryId?: string;
 	disposition: "success" | "failed" | "terminated" | "aborted" | "length" | "end";
 	operations: (TaskOperation & { outerId: string })[];
 	truncated: boolean;
 	launched: string[];
-	deliveries: (NonNullable<RequestSnapshot["proof"]> & { id: string; runId: string; callId: string })[];
+	deliveries: Delivery[];
 }
 
 interface BatchCall {
@@ -138,6 +145,77 @@ export class TaskTools {
 	private launches = 0;
 	/** Latest task batch only. Delivery candidates do not acknowledge reports. */
 	lastBatch?: TaskBatchSummary;
+	private pending: Delivery[] = [];
+	private readonly visible = new Map<string, Delivery>();
+	private progress = 0;
+
+	/** Monotonic first exposures, independent of repeated reads and subsequent redaction. */
+	get acknowledgmentCount() {
+		return this.progress;
+	}
+
+	verificationEvidence(id: string) {
+		return this.visible.get(id);
+	}
+
+	get trackingEvidence() {
+		return this.visible.size > 0 || this.pending.length > 0;
+	}
+
+	/** Recheck the active branch after edits, even when settlement needs no further request. */
+	project(projection: SessionProjection) {
+		if (!this.trackingEvidence) return;
+		const entries = new Map(projection.entries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
+		const calls = paired(projection.messages);
+		const survives = (d: Delivery) => {
+			const result = entries.get(d.entryId);
+			const assistant = entries.get(d.assistantEntryId);
+			if (
+				!assistant ||
+				result?.role !== "toolResult" ||
+				result.isError ||
+				result.toolName !== d.toolName ||
+				result.toolCallId !== d.toolCallId ||
+				calls.get(result) !== assistant
+			)
+				return false;
+			const block = result.content[d.block];
+			return block?.type === "text" && createHash("sha256").update(block.text).digest("hex") === d.sha256;
+		};
+		this.pending = this.pending.filter(survives);
+		for (const [id, evidence] of this.visible) if (!survives(evidence)) this.visible.delete(id);
+	}
+
+	/** Consume candidates once. Later history or a failed response cannot issue a new proof. */
+	watch(projection: SessionProjection): DeliveryWatch | undefined {
+		this.project(projection);
+		if (!this.trackingEvidence) return;
+		const candidates = this.pending;
+		this.pending = [];
+		const previous = [...this.visible.values()];
+		const { manager } = this.host;
+		return {
+			targets: [...previous, ...candidates],
+			observe: (proofs, successful) => {
+				const byEntry = new Map(proofs.map((p) => [p.entryId, p]));
+				const proven = (d: Delivery) => {
+					const p = byEntry.get(d.entryId);
+					return p?.sha256 === d.sha256 && p.block === d.block && p.toolCallId === d.toolCallId;
+				};
+				for (const d of previous) if (!proven(d) || !manager.status(d.id)) this.visible.delete(d.id);
+				if (!successful) return;
+				for (const d of candidates) {
+					const status = manager.status(d.id);
+					if (!status || this.host.currentRun() !== d.runId || !proven(d)) continue;
+					if (!status.acknowledged) {
+						manager.acknowledge(d.id);
+						this.progress++;
+					}
+					this.visible.set(d.id, d);
+				}
+			},
+		};
+	}
 
 	constructor(host: TaskToolHost) {
 		this.host = host;
@@ -394,6 +472,7 @@ export class TaskTools {
 			deliveries: [],
 		};
 		this.lastBatch = summary;
+		this.pending = [];
 		const entries = new Map(projection?.entries.map((entry) => [entry.sourceEntry.id, entry.messages]));
 		const assistant = assistantEntryId ? entries.get(assistantEntryId)?.[0] : undefined;
 		for (const [outerId, key] of batch) {
@@ -410,6 +489,7 @@ export class TaskTools {
 			const result = persisted && entries.get(persisted.entryId)?.[0];
 			if (
 				disposition !== "success" ||
+				!assistantEntryId ||
 				!persisted ||
 				!turn.toolResults.includes(persisted.message) ||
 				turn.toolResults.filter((message) => message.toolCallId === outerId).length !== 1 ||
@@ -434,7 +514,9 @@ export class TaskTools {
 						continue;
 					}
 					const block = result.content.findIndex((part) => part.type === "text" && part.text === text);
-					summary.deliveries.push({
+					const delivery = Object.freeze({
+						assistantEntryId,
+						toolName: result.toolName,
 						id,
 						runId,
 						callId,
@@ -443,6 +525,8 @@ export class TaskTools {
 						block,
 						sha256: createHash("sha256").update(text).digest("hex"),
 					});
+					summary.deliveries.push(delivery);
+					this.pending.push(delivery);
 				}
 			} catch {
 				// commit releases expired, revoked or edited receipts in its finally block.

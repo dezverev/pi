@@ -468,7 +468,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				} else cacheWarmer.start(request, cacheContextIsCurrent(model));
 			}
 			const provenance = session.requestProvenance;
-			const pending = provenance?.prepareSend();
+			const pending = options?.sessionId === sessionManager.getSessionId() ? provenance?.prepareSend() : undefined;
 			if (!pending) return modelRuntime.streamSimple(model, context, requestOptions);
 			const transformHeaders = requestOptions.transformHeaders;
 			let transformedHeaders = false;

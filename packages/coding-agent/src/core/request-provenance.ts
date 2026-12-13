@@ -15,14 +15,19 @@ export interface ProvenText extends Position {
 	readonly origin: "user" | "assistant" | "toolResult" | "compactionSummary";
 	readonly text: string;
 }
+export type OuterProof = OuterResultPosition & { readonly sha256: string };
+export interface DeliveryWatch {
+	readonly targets: readonly OuterResultPosition[];
+	observe(proofs: readonly OuterProof[], successful: boolean): void;
+}
 export interface RequestSnapshot {
 	readonly history?: readonly ProvenText[];
-	readonly proof?: OuterResultPosition & { readonly sha256: string };
+	readonly proofs: readonly OuterProof[];
 }
 
 // Require the entire consecutive batch, both before hooks and at send. A result with a
 // reused ID or a changed tool name cannot borrow another call's permission.
-function paired(messages: readonly AgentMessage[]): Map<AgentMessage, AssistantMessage> {
+export function paired(messages: readonly AgentMessage[]): Map<AgentMessage, AssistantMessage> {
 	const seen = new Set<string>();
 	const returned = new Set<string>();
 	const ambiguous = new Set<string>();
@@ -121,16 +126,19 @@ class ProjectionTrace {
 	private output?: WeakRef<Message[]>;
 	private valid = true;
 	private readonly history: boolean;
-	private readonly target?: OuterResultPosition;
+	private readonly targets: Map<string, OuterResultPosition>;
+	readonly delivery?: DeliveryWatch;
 
 	constructor(
 		projection: SessionProjection,
 		history: boolean,
-		target?: OuterResultPosition,
+		targets: readonly OuterResultPosition[],
 		native?: NativeResultOrigins,
+		delivery?: DeliveryWatch,
 	) {
 		this.history = history;
-		this.target = target;
+		this.delivery = delivery;
+		this.targets = new Map(targets.map((target) => [target.entryId, target]));
 		this.input = new WeakRef(projection.messages);
 		const pairs = paired(projection.messages);
 		const ids = new Set<string>();
@@ -181,7 +189,7 @@ class ProjectionTrace {
 			if (!origin || message.role !== origin.role) return this.failed();
 			this.origins.delete(input[index]);
 			this.origins.set(message, origin);
-			if (!origin.history && !(origin.tool && origin.entryId === this.target?.entryId)) continue;
+			if (!origin.history && !(origin.tool && this.targets.has(origin.entryId))) continue;
 			if (message.role === "compactionSummary") origin.scalar = true;
 			else if (message.role === "user" || message.role === "assistant" || message.role === "toolResult") {
 				if (typeof message.content === "string") origin.scalar = true;
@@ -236,7 +244,7 @@ class ProjectionTrace {
 	finish(messages: Message[]): RequestSnapshot | undefined {
 		if (!this.valid || this.output?.deref() !== messages) return;
 		const history: ProvenText[] | undefined = this.history ? [] : undefined;
-		let proof: RequestSnapshot["proof"];
+		const proofs: OuterProof[] = [];
 		const pairs = paired(messages);
 		for (const message of messages) {
 			const origin = this.origins.get(message);
@@ -275,16 +283,20 @@ class ProjectionTrace {
 				if (used.has(block) || typeof part.text !== "string") return;
 				used.add(block);
 				if (origin.history) history?.push(Object.freeze({ entryId, block, origin: role, text: part.text }));
-				if (
-					this.target?.entryId === entryId &&
-					this.target.block === block &&
-					origin.tool?.id === this.target.toolCallId
-				) {
-					proof = Object.freeze({ ...this.target, sha256: createHash("sha256").update(part.text).digest("hex") });
+				const target = this.targets.get(entryId);
+				if (target?.block === block && origin.tool?.id === target.toolCallId) {
+					proofs.push(
+						Object.freeze({
+							entryId,
+							block,
+							toolCallId: target.toolCallId,
+							sha256: createHash("sha256").update(part.text).digest("hex"),
+						}),
+					);
 				}
 			}
 		}
-		return Object.freeze({ history: history && Object.freeze(history), proof });
+		return Object.freeze({ history: history && Object.freeze(history), proofs: Object.freeze(proofs) });
 	}
 }
 
@@ -300,7 +312,7 @@ function prefixDigest(history: readonly ProvenText[], length: number) {
 export class RequestProvenance {
 	private readonly history: boolean;
 	private readonly background: boolean;
-	private target?: OuterResultPosition;
+	private targets: OuterResultPosition[] = [];
 	private active?: ProjectionTrace;
 	private issued?: WeakRef<AssistantMessage>;
 	private snapshot?: RequestSnapshot;
@@ -312,14 +324,15 @@ export class RequestProvenance {
 		this.background = tasks.backgroundExecution;
 	}
 
-	watchOuterResult(target?: OuterResultPosition) {
+	watchOuterResults(targets: readonly OuterResultPosition[]) {
 		if (this.background)
-			this.target = target && { entryId: target.entryId, block: target.block, toolCallId: target.toolCallId };
+			this.targets = targets.slice(0, 64).map(({ entryId, block, toolCallId }) => ({ entryId, block, toolCallId }));
 	}
 	isCurrent(snapshot: RequestSnapshot) {
 		return this.current.has(snapshot);
 	}
-	invalidate() {
+	invalidate(projectionChanged = false) {
+		if (!projectionChanged) this.active?.delivery?.observe([], false);
 		this.current = new WeakSet();
 		this.prefix = undefined;
 		this.clearCutoff();
@@ -329,9 +342,12 @@ export class RequestProvenance {
 		this.issued = undefined;
 		this.snapshot = undefined;
 	}
-	begin(projection: SessionProjection, native?: NativeResultOrigins) {
+	begin(projection: SessionProjection, native?: NativeResultOrigins, delivery?: DeliveryWatch) {
 		this.clearCutoff();
-		if (this.history || this.target) this.active = new ProjectionTrace(projection, this.history, this.target, native);
+		if (delivery) this.watchOuterResults(delivery.targets);
+		if (this.history || this.targets.length)
+			this.active = new ProjectionTrace(projection, this.history, this.targets, native, delivery);
+		this.targets = [];
 	}
 	transform(messages: AgentMessage[]) {
 		if (!this.active?.matches(messages)) this.invalidate();
@@ -366,9 +382,11 @@ export class RequestProvenance {
 			},
 			bind: (message: AssistantMessage) => {
 				if (this.active !== trace) return;
-				this.active = undefined;
 				if (!this.snapshot) return this.invalidate();
-				if (message.stopReason !== "stop" && message.stopReason !== "toolUse") return this.clearCutoff();
+				this.active = undefined;
+				const successful = message.stopReason === "stop" || message.stopReason === "toolUse";
+				trace.delivery?.observe(this.snapshot.proofs, successful);
+				if (!successful) return this.clearCutoff();
 				this.issued = new WeakRef(message);
 				this.current.add(this.snapshot);
 			},

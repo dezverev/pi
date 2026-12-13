@@ -676,7 +676,7 @@ export class AgentSession {
 
 		if (this._effectiveSubagentExecution.mode === "managed") {
 			this._taskManager = this._newTaskManager(this._effectiveSubagentExecution);
-			this._movementLease = this.sessionManager.acquireMovementLease(() => this._requestProvenance?.invalidate());
+			this._movementLease = this.sessionManager.acquireMovementLease(this._projectionChanged);
 		}
 		try {
 			this._initializeRuntime();
@@ -687,6 +687,11 @@ export class AgentSession {
 			throw error;
 		}
 	}
+
+	private _projectionChanged = () => {
+		this._requestProvenance?.invalidate(true);
+		if (this._taskTools?.trackingEvidence) this._taskTools.project(this.sessionManager.buildSessionProjection());
+	};
 
 	private _newTaskManager(snapshot: SubagentExecutionSnapshot): SubagentTaskManager {
 		const { SubagentTaskManager } = loadManaged();
@@ -1114,8 +1119,11 @@ export class AgentSession {
 			this._failedResponse = undefined;
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
-				if (previousPrepareRequest) this._requestProvenance?.invalidate();
-				else this._requestProvenance?.begin(projection, this._nativeResults);
+				const delivery = this._taskTools?.watch(projection);
+				if (previousPrepareRequest) {
+					delivery?.observe([], false);
+					this._requestProvenance?.invalidate();
+				} else this._requestProvenance?.begin(projection, this._nativeResults, delivery);
 				const canonicalContext = {
 					...request.context,
 					messages: projection.messages,
@@ -5038,7 +5046,7 @@ export class AgentSession {
 			this._assertReloadIdle();
 			this._assertOpen();
 			if (!gate && candidate.mode === "managed")
-				this._movementLease = this.sessionManager.acquireMovementLease(() => this._requestProvenance?.invalidate());
+				this._movementLease = this.sessionManager.acquireMovementLease(this._projectionChanged);
 			try {
 				if (this._movementLease) await this._cacheWarmer?.drain();
 				this._assertOpen();

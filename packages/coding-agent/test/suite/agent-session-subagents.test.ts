@@ -303,7 +303,7 @@ describe("built-in subagents", () => {
 			result("read", "visible");
 			const entryId = result("task_result", "receipt");
 			const target = { entryId, block: 0, toolCallId: "receipt" };
-			run.session.requestProvenance!.watchOuterResult(target);
+			run.session.requestProvenance!.watchOuterResults([target]);
 			let sent: TranscriptContext | undefined;
 			run.setResponses([
 				(ctx) => {
@@ -321,7 +321,10 @@ describe("built-in subagents", () => {
 				"receipt",
 			]);
 			const snapshot = run.session.requestProvenance!.latest;
-			expect(snapshot?.proof).toEqual({ ...target, sha256: createHash("sha256").update("receipt").digest("hex") });
+			expect(snapshot?.proofs[0]).toEqual({
+				...target,
+				sha256: createHash("sha256").update("receipt").digest("hex"),
+			});
 			expect(snapshot?.history?.map((b) => b.text)).toEqual(sidetask ? ["next"] : undefined);
 		},
 	);
@@ -367,7 +370,7 @@ describe("built-in subagents", () => {
 				timestamp: 1,
 			});
 			const transport = run.session.requestProvenance!;
-			transport.watchOuterResult({ entryId, block: 0, toolCallId: call.id });
+			transport.watchOuterResults([{ entryId, block: 0, toolCallId: call.id }]);
 			let text: string | undefined;
 			run.setResponses([
 				(ctx) => {
@@ -379,7 +382,7 @@ describe("built-in subagents", () => {
 			await run.session.prompt("next");
 			expect(text).toContain("same");
 			expect(transport.latest?.history).toBeUndefined();
-			expect(transport.latest?.proof?.sha256).toEqual(
+			expect(transport.latest?.proofs[0]?.sha256).toEqual(
 				action === "remap" ? createHash("sha256").update("redacted").digest("hex") : undefined,
 			);
 		},
@@ -1628,14 +1631,181 @@ describe("built-in subagents", () => {
 				sha256: createHash("sha256").update(report.text).digest("hex"),
 			},
 		]);
-		expect(manager.status(id)?.acknowledged).toBe(false);
+		expect(manager.status(id)?.acknowledged).toBe(true);
+		expect(tools.verificationEvidence(id)).toEqual(tools.lastBatch?.deliveries[0]);
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("task_result", { id }, { id: "filtered" })], { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
 		]);
 		await session.prompt("filtered");
 		expect(tools.lastBatch?.deliveries).toEqual([]);
-		expect(manager.status(id)?.acknowledged).toBe(false);
+		expect(manager.status(id)?.acknowledged).toBe(true);
+		expect(tools.acknowledgmentCount).toBe(1);
+		session.sessionManager.appendContextEdit(result!.id, null);
+		expect(tools.verificationEvidence(id)).toBeUndefined();
+		expect(manager.status(id)?.acknowledged).toBe(true);
+	});
+
+	test.each(["length", "aborted", "error", "redacted", "suppressed", "payload", "in-flight edit"] as const)(
+		"no acknowledgment after %s or later replay",
+		async (kind) => {
+			let replay = false;
+			const run = await taskSession([
+				(pi) => {
+					if (kind === "payload") pi.on("before_provider_request", async () => ({ payload: {} }));
+					pi.on("context", async (event) => {
+						if (replay) return;
+						for (const m of event.messages)
+							if (m.role === "toolResult" && m.toolCallId === "retrieve") {
+								if (kind === "redacted" && m.content[0]?.type === "text") m.content[0].text += "!";
+								if (kind === "suppressed") m.content = [];
+							}
+					});
+				},
+			]);
+			const { session } = run;
+			const manager = session.subagentTaskManager!;
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_start", launch)], { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+				fauxAssistantMessage("done"),
+			]);
+			await session.prompt("start");
+			await manager.drain();
+			const id = manager.list()[0].id;
+			const tools = taskTools(session);
+			const stopReason = kind === "length" || kind === "aborted" || kind === "error" ? kind : "stop";
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_result", { id }, { id: "retrieve" })], { stopReason: "toolUse" }),
+				() => {
+					if (kind === "in-flight edit")
+						session.sessionManager.appendContextEdit(tools.lastBatch!.deliveries[0].entryId, null);
+					return fauxAssistantMessage("answer", { stopReason });
+				},
+				fauxAssistantMessage("later"),
+			]);
+			await session.prompt("result");
+			expect(tools.lastBatch?.deliveries).toHaveLength(1);
+			expect(manager.status(id)?.acknowledged).toBe(false);
+			replay = true;
+			run.setResponses([fauxAssistantMessage("later")]);
+			await session.prompt("again");
+			expect(tools.acknowledgmentCount).toBe(0);
+			expect(tools.verificationEvidence(id)).toBeUndefined();
+		},
+	);
+
+	test("acknowledges multiple surviving reports once only after actual responses", async () => {
+		let redact = false;
+		const run = await taskSession([
+			(pi) => {
+				pi.on("context", async (event) => {
+					if (!redact) return;
+					for (const m of event.messages)
+						if (m.role === "toolResult" && m.toolCallId.startsWith("read0")) m.content = [];
+				});
+			},
+		]);
+		const { session } = run;
+		const manager = session.subagentTaskManager!;
+		const tools = taskTools(session);
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("task_start", launch), fauxToolCall("task_start", launch)], {
+				stopReason: "toolUse",
+			}),
+			...Array.from({ length: 3 }, () => fauxAssistantMessage("done")),
+		]);
+		await session.prompt("start");
+		await manager.drain();
+		const ids = manager.list().map((t) => t.id);
+		expect(ids).toHaveLength(2);
+		const usage = () => session.sessionManager.getBranch().filter((e) => e.type === "usage");
+		const before = usage();
+		const ack = vi.spyOn(manager, "acknowledge");
+		const sent: string[] = [];
+		const counts: number[] = [];
+		for (const suffix of ["a", "b"]) {
+			run.setResponses([
+				fauxAssistantMessage(
+					ids.map((id, i) => fauxToolCall("task_result", { id }, { id: `read${i}${suffix}` })),
+					{ stopReason: "toolUse" },
+				),
+				(ctx) => {
+					counts.push(tools.acknowledgmentCount);
+					for (const m of ctx.messages)
+						if (m.role === "toolResult" && m.toolCallId.endsWith(suffix) && m.toolName === "task_result")
+							sent.push(JSON.parse(contentText(m.content)).id);
+					return fauxAssistantMessage("answer");
+				},
+			]);
+			await session.prompt("read");
+			expect(session.requestProvenance!.latest?.history).toBeUndefined();
+			expect(tools.acknowledgmentCount).toBe(2);
+		}
+		expect(counts).toEqual([0, 2]);
+		expect(sent).toEqual([...ids, ...ids]);
+		expect(ack).toHaveBeenCalledTimes(2);
+		expect(usage()).toEqual(before);
+		redact = true;
+		run.setResponses([fauxAssistantMessage("answer")]);
+		await session.prompt("after removal");
+		expect(tools.verificationEvidence(ids[0])).toBeUndefined();
+		expect(tools.verificationEvidence(ids[1])).toBeDefined();
+	});
+
+	test("implementation fence survives retrieval, same-batch calls and length until a fresh acknowledged report", async () => {
+		const attempts: string[] = [];
+		const run = await taskSession([
+			(pi) => {
+				pi.on("tool_result", async (event) => {
+					if (event.toolName === "task_result") probe("same batch");
+				});
+			},
+		]);
+		const manager = run.session.subagentTaskManager!;
+		let serial = 0;
+		const reserve = () =>
+			manager.reserve({
+				owner: manager.owner,
+				runId: "implementation",
+				turnId: "turn",
+				callId: `piece${serial++}`,
+				role: "implementationsubagent",
+				title: "test",
+				model: "test",
+				thinking: "off",
+				cwd: root,
+				recheck: () => {},
+				execute: async () => ({ state: "completed", value: { handoffAccepted: true } }),
+			});
+		function probe(stage: string) {
+			try {
+				reserve().rollback();
+				attempts.push(`released: ${stage}`);
+			} catch (error) {
+				attempts.push(String(error).includes("fenced") ? stage : String(error));
+			}
+		}
+		const ticket = reserve();
+		ticket.commit();
+		await manager.drain();
+		expect(manager.status(ticket.id)?.state).toBe("completed");
+		for (const stopReason of ["length", "toolUse"] as const) {
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_result", { id: ticket.id })], { stopReason: "toolUse" }),
+				() => {
+					probe("provider");
+					return stopReason === "length"
+						? fauxAssistantMessage("partial", { stopReason })
+						: fauxAssistantMessage([fauxToolCall("task_status", {})], { stopReason });
+				},
+				fauxAssistantMessage("done"),
+			]);
+			await run.session.prompt("retrieve");
+			probe(stopReason);
+		}
+		expect(attempts).toEqual(["same batch", "provider", "length", "same batch", "provider", "released: toolUse"]);
+		expect(taskTools(run.session).acknowledgmentCount).toBe(1);
 	});
 
 	test("suppression releases the shared implementation lease without starting the worker", async () => {
@@ -1841,7 +2011,8 @@ describe("built-in subagents", () => {
 		expect(contentText(result.content)).toContain(id);
 		await script(run, `return (await tools.task_result({id:${JSON.stringify(id)}})).deliveryToken`, "retrieve");
 		expect(tools.lastBatch?.deliveries).toMatchObject([{ id, toolCallId: "retrieve", block: 1 }]);
-		expect(manager.status(id)?.acknowledged).toBe(false);
+		expect(manager.status(id)?.acknowledged).toBe(true);
+		expect(tools.verificationEvidence(id)).toEqual(tools.lastBatch?.deliveries[0]);
 	});
 
 	async function script(run: Harness, code: string, id: string) {
