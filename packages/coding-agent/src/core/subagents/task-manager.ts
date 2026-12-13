@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { UsageTotals } from "../usage-totals.ts";
 import type { SubagentName } from "./names.ts";
 
 type Role = SubagentName | "sidetask";
@@ -51,6 +52,7 @@ interface Child {
 	startedAt: number;
 	endedAt?: number;
 	failed?: boolean;
+	hasReceipt?: boolean;
 	progress?: TaskProgress;
 }
 
@@ -68,6 +70,7 @@ export interface TaskStatus extends Omit<TaskIdentity, "cwd"> {
 	endedAt?: number;
 	reason?: string;
 	possiblePartialEdits?: boolean;
+	accountingIncomplete?: boolean;
 	progress?: TaskProgress;
 	childCount: number;
 	activeChildren: number;
@@ -80,6 +83,8 @@ export interface TaskContext {
 	readonly signal: AbortSignal;
 	readonly deadline: number;
 	update(progress: TaskProgress): void;
+	drainChildren(): Promise<void>;
+	finishChild(failed: boolean, receipts: { totals?: UsageTotals; incomplete: boolean }): void;
 	child<T>(role: Role, work: (context: TaskContext) => Promise<T>): Promise<T>;
 }
 
@@ -486,6 +491,17 @@ export class SubagentTaskManager {
 			id,
 			signal,
 			deadline: job.expires,
+			async drainChildren() {
+				while (children.size) await Promise.all(children);
+			},
+			finishChild: (failed, { totals, incomplete }) => {
+				if (!open || !child) return;
+				child.hasReceipt = totals !== undefined;
+				// Replace (never add to) live estimates with inclusive receipts, including shutdown.
+				if (totals) child.progress = progress({ ...child.progress, ...totals });
+				if (failed || incomplete) child.failed = true;
+				if (incomplete) status.accountingIncomplete = true;
+			},
 			update: (input) => {
 				if (!open || signal.aborted) return;
 				(child ?? status).progress = progress(input);
@@ -553,6 +569,10 @@ export class SubagentTaskManager {
 			result = { state: "failed", reason: "cleanup_failed", value: null };
 		}
 		try {
+			if (status.accountingIncomplete) {
+				result = { ...result, state: "failed", reason: "accounting_incomplete" };
+				if (thrown) thrown = { error: new Error("accounting incomplete", { cause: thrown.error }) };
+			}
 			status.state = job.stop === "cancelled" ? "cancelled" : job.stop ? "failed" : result.state;
 			// Only reason codes belong in status events; explanations stay in the canonical result.
 			const code = result.reason && /^[a-zA-Z0-9_-]{1,64}$/.test(result.reason) ? result.reason : undefined;
@@ -584,7 +604,10 @@ export class SubagentTaskManager {
 				this.rejectedRuns.add(status.runId);
 			}
 			this.publish(status);
-			if (job.stop) job.reject?.(new Error(status.reason));
+			if (job.stop)
+				job.reject?.(
+					new Error(status.accountingIncomplete ? `${status.reason}: accounting incomplete` : status.reason),
+				);
 			else if (thrown) job.reject?.(thrown.error);
 			else job.resolve?.(result);
 		} finally {

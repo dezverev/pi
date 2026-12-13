@@ -20,8 +20,10 @@ import { createSubagentSettings, getSubagentModels, loadSubagentProfile } from "
 import { readProjectSubagentModel } from "./project-model.ts";
 
 import type { RustSymbols } from "./rust-symbols.ts";
+import type { TaskContext } from "./task-manager.ts";
 
 export interface ChildEnvironment {
+	taskContext?: TaskContext;
 	allowImplementationDebugging?: boolean;
 	allowReadSubagent: boolean;
 	excludedTools?: readonly string[];
@@ -85,8 +87,84 @@ export async function runChildAgent(
 	parentSignal?: AbortSignal,
 	onProgress?: (activity: ChildActivity) => void,
 ): Promise<ChildResult> {
+	if (!environment.taskContext) return executeChild(task, environment, parentSignal, onProgress);
+	return environment.taskContext.child(task.name, async (context) => {
+		const signal = parentSignal ? AbortSignal.any([parentSignal, context.signal]) : context.signal;
+		const cleanup: WorkerCleanup = {};
+		const receipts = { incomplete: false };
+		let cleanupFailed = false;
+		let result: ChildResult | undefined;
+		const attempt = async (step?: () => unknown, accounting = false) => {
+			try {
+				await step?.();
+			} catch {
+				cleanupFailed = true;
+				if (accounting) receipts.incomplete = true;
+			}
+		};
+		try {
+			result = await executeChild(
+				task,
+				{ ...environment, taskContext: context },
+				signal,
+				(snapshot) => {
+					const { model, usage, latestOutputChars, toolCalls } = snapshot;
+					context.update({
+						...usage,
+						model,
+						latestOutputChars,
+						calls: toolCalls.length,
+						errors: toolCalls.filter((call) => call.isError).length,
+					});
+					try {
+						onProgress?.(snapshot);
+					} catch {
+						// A foreground observer cannot invalidate the worker.
+					}
+				},
+				cleanup,
+			);
+		} finally {
+			await attempt(() => context.drainChildren());
+			await attempt(cleanup.unsubscribe);
+			await attempt(cleanup.unlink);
+			await attempt(cleanup.shutdown);
+			await attempt(cleanup.drain, true);
+			await attempt(() => {
+				if (cleanup.manager)
+					recordChildUsage(cleanup.manager.getEntries(), task.name, environment.appendUsage, receipts);
+			}, true);
+			await attempt(cleanup.flush);
+			await attempt(cleanup.dispose);
+			context.finishChild(cleanupFailed || result?.status !== "completed", receipts);
+		}
+		if (!cleanupFailed && !receipts.incomplete) return result;
+		const reason = receipts.incomplete ? "accounting incomplete" : "child cleanup failed";
+		return { ...result, status: "failed" as const, text: `${reason}: ${result.text}` };
+	});
+}
+
+interface WorkerCleanup {
+	manager?: SessionManager;
+	unsubscribe?: () => void;
+	unlink?: () => void;
+	shutdown?: () => Promise<boolean>;
+	drain?: () => Promise<void>;
+	flush?: () => Promise<void>;
+	dispose?: () => void;
+}
+
+async function executeChild(
+	task: ChildTask,
+	environment: ChildEnvironment,
+	parentSignal?: AbortSignal,
+	onProgress?: (activity: ChildActivity) => void,
+	cleanup?: WorkerCleanup,
+): Promise<ChildResult> {
 	const timeoutMinutes = task.name === "visual-critic" ? 5 : task.name === "implementationsubagent" ? 45 : 30;
-	const timeout = AbortSignal.timeout(timeoutMinutes * 60_000);
+	const timeout = AbortSignal.timeout(
+		Math.max(0, Math.min(timeoutMinutes * 60_000, (environment.taskContext?.deadline ?? Infinity) - Date.now())),
+	);
 	const signal = parentSignal ? AbortSignal.any([timeout, parentSignal]) : timeout;
 	const activity = createChildActivity();
 	const startedAt = performance.now();
@@ -111,7 +189,18 @@ export async function runChildAgent(
 				(createToolNameMatcher(tools)("debuggersubagent") &&
 					!settingsManager.getSettings().defaultTools?.includes("-debuggersubagent")));
 		const instructions = isImplementation ? getImplementationInstructions(canDebug) : task.instructions;
-		const services = await loadSubagentProfile({ ...profile, instructions }, settingsManager);
+		const services = await loadSubagentProfile(
+			{
+				...profile,
+				instructions,
+				onRuntimeCreated: cleanup
+					? (runtime) => {
+							cleanup.flush = () => runtime.settleCredentialWrites();
+						}
+					: undefined,
+			},
+			settingsManager,
+		);
 		const { agentDir, modelRuntime } = services;
 		if (environment.blockToolImages) settingsManager.applyOverrides({ images: { blockImages: true } });
 		const model = selectModel(
@@ -157,8 +246,13 @@ export async function runChildAgent(
 			environment.persist && task.name !== "visual-critic"
 				? SessionManager.create(cwd, sessionDir ? resolve(cwd, sessionDir) : getDefaultSessionDir(cwd, agentDir))
 				: SessionManager.inMemory(cwd);
+		if (cleanup) {
+			cleanup.manager = sessionManager;
+			signal.throwIfAborted();
+		}
 		const { session } = await createAgentSession({
 			subagentHost: "worker",
+			workerTaskContext: environment.taskContext,
 			...services,
 			subagentAgentDir: environment.agentDir,
 			blockSubagentToolImages: environment.blockToolImages,
@@ -169,10 +263,18 @@ export async function runChildAgent(
 			tools,
 			excludeTools,
 		});
+		if (cleanup) {
+			cleanup.dispose = () => session.dispose();
+			cleanup.drain = () => session.drainWorkerUsage();
+			cleanup.shutdown = () =>
+				emitSessionShutdownEvent(session.extensionRunner, { type: "session_shutdown", reason: "quit" });
+			signal.throwIfAborted();
+		}
 		const stop = () => {
 			void session.abort();
 		};
 		signal.addEventListener("abort", stop, { once: true });
+		if (cleanup) cleanup.unlink = () => signal.removeEventListener("abort", stop);
 		let final: AssistantMessage | undefined;
 		let interrupted: { status: "failed" | "loop_detected"; text: string } | undefined;
 		const repeated = createLoopCheck();
@@ -201,6 +303,7 @@ export async function runChildAgent(
 				}
 			}
 		});
+		if (cleanup) cleanup.unsubscribe = unsubscribe;
 		try {
 			await session.bindExtensions({ mode: "print" });
 			signal.throwIfAborted();
@@ -238,15 +341,17 @@ export async function runChildAgent(
 					`No complete report (stop: ${final?.stopReason ?? "none"}).${text ? `\n\nPartial output:\n${text}` : ""}`,
 			};
 		} finally {
-			unsubscribe();
-			signal.removeEventListener("abort", stop);
-			try {
-				await emitSessionShutdownEvent(session.extensionRunner, { type: "session_shutdown", reason: "quit" });
-			} finally {
-				// Harvest persisted accounting, including nested scouts and extension shutdown usage.
-				session.dispose();
-				recordChildUsage(sessionManager.getEntries(), task.name, environment.appendUsage);
-				await modelRuntime.settleCredentialWrites();
+			if (!cleanup) {
+				unsubscribe();
+				signal.removeEventListener("abort", stop);
+				try {
+					await emitSessionShutdownEvent(session.extensionRunner, { type: "session_shutdown", reason: "quit" });
+				} finally {
+					// Harvest persisted accounting, including nested scouts and extension shutdown usage.
+					session.dispose();
+					recordChildUsage(sessionManager.getEntries(), task.name, environment.appendUsage);
+					await modelRuntime.settleCredentialWrites();
+				}
 			}
 		}
 	} catch (error) {

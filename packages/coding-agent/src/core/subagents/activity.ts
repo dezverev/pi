@@ -29,11 +29,21 @@ export interface ChildActivity {
 }
 
 /** Pass the child's incurred usage to its immediate parent without adding it to model context. */
-export function recordChildUsage(entries: SessionEntry[], name: SubagentName, appendUsage: AppendUsageHandler): void {
+export function recordChildUsage(
+	entries: SessionEntry[],
+	name: SubagentName,
+	appendUsage: AppendUsageHandler,
+	managed?: { totals?: UsageTotals; incomplete: boolean },
+): void {
 	const totals = new Map<string, UsageRecord>();
 	for (const entry of entries) {
 		const recorded = getEntryUsage(entry);
-		if (!recorded || (recorded.usage.totalTokens === 0 && recorded.usage.cost.total === 0)) continue;
+		if (!recorded) continue;
+		if (managed) {
+			managed.totals ??= createUsageTotals();
+			addUsageToTotals(managed.totals, recorded.usage);
+		}
+		if (recorded.usage.totalTokens === 0 && recorded.usage.cost.total === 0) continue;
 		const { provider, usage } = recorded;
 		// Tools and summaries can report usage without identifying a model.
 		const origin =
@@ -41,12 +51,21 @@ export function recordChildUsage(entries: SessionEntry[], name: SubagentName, ap
 				? { provider: "subagent", model: "tools-and-summaries" }
 				: { provider, model: recorded.model };
 		const note = entry.type === "usage" && entry.kind === "subagent" ? entry.note : name;
-		const key = JSON.stringify([origin.provider, origin.model, note]);
+		// Each nested receipt is already grouped by its originating worker. Keep siblings independent.
+		const child = managed && entry.type === "usage" && entry.kind === "subagent" ? entry.id : undefined;
+		const key = JSON.stringify([child, origin.provider, origin.model, note]);
 		const previous = totals.get(key);
 		if (previous) previous.usage = combineUsage(previous.usage, usage);
 		else totals.set(key, { kind: "subagent", ...origin, usage, note });
 	}
-	for (const record of totals.values()) appendUsage(record);
+	for (const record of totals.values()) {
+		try {
+			appendUsage(record);
+		} catch (error) {
+			if (!managed) throw error;
+			managed.incomplete = true; // May already have committed. Never retry.
+		}
+	}
 }
 
 /** Tracks child activity for progress and saved tool details, separately from the model-visible report. */

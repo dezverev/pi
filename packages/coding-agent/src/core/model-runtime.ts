@@ -108,6 +108,8 @@ interface ModelRuntimeSnapshot {
 }
 
 export interface CreateModelRuntimeOptions {
+	/** Allow a worker to own credential cleanup even when initial refresh fails. */
+	onRuntimeCreated?: (runtime: ModelRuntime) => void;
 	/** Credential storage. Defaults to the file at authPath. */
 	credentials?: CredentialStore;
 	authPath?: string;
@@ -249,6 +251,7 @@ export class ModelRuntime implements Models {
 		);
 		runtime.configureRadiusProviders();
 		runtime.rebuildProviders();
+		options.onRuntimeCreated?.(runtime);
 		const refreshFromNetwork = runtime.modelNetworkEnabled && options.allowModelNetwork === true;
 		const controller =
 			refreshFromNetwork && options.modelRefreshTimeoutMs !== undefined ? new AbortController() : undefined;

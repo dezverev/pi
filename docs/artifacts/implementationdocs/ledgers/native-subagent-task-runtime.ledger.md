@@ -161,3 +161,37 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:19aaee83-fa5a-4dea-ab24-1fe738e28eb0:final:97% -->
 2026-12-13 03:53 UTC — Completed transition validation recovery. Root `env -u HF_TOKEN npm run check` exited 0: Biome checked 1,466 files with no fixes or diagnostics, import checks, both typechecks and browser smoke passed. Together with 66/66 focused tests this clears prior blockers. Only three tests above and ledger changed; no deviations, remaining work or blockers for this handoff.
+
+## 1c.1 — Managed child environment and accounting
+
+<!-- implementationsubagent-confidence:f912810f-7dfe-48d3-a9ed-23ee31ba3d2f:initial:79% -->
+2026-12-13 03:55 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Blocked before edits: `packages/coding-agent/src/core/agent-session.ts:4163–4176` constructs fresh descendant environments; `sdk.ts:469–484` has no worker context forwarding. Neither bridge file is approved. Shared RustSymbols is not worker-specific; ambient task state would risk unrelated sessions.
+
+<!-- implementationsubagent-confidence:f912810f-7dfe-48d3-a9ed-23ee31ba3d2f:final:79% -->
+2026-12-13 03:55 UTC — Blocked pending approval for worker-only forwarding through both files. Corrected ledger anchor case. Ledger only; no tests run. Child cleanup, accounting, propagation and focused verification remain pending. No root dispatch changes.
+
+## 1c.1 — Managed child cleanup and accounting
+
+<!-- implementationsubagent-confidence:afd04a53-049a-4f15-950e-099c7b145b68:initial:90% -->
+2026-12-13 03:57 UTC — In progress. Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Worker bridges authorized. TaskContext scopes, profile acquisition and suite faux fixtures support isolated cleanup, sticky accounting failure and focused validation without root dispatch. No blockers.
+
+<!-- implementationsubagent-confidence:afd04a53-049a-4f15-950e-099c7b145b68:milestone-1:89% -->
+2026-12-13 03:58 UTC — Added worker forwarding and replay drain, pre-refresh runtime ownership callback, independent usage groups and sticky TaskContext accounting state in `packages/coding-agent/src/core/{agent-session,sdk,model-runtime,subagents/{profile,activity,task-manager}}.ts`. Next bind child acquisition, progress and cleanup and test nested failures.
+
+<!-- implementationsubagent-confidence:afd04a53-049a-4f15-950e-099c7b145b68:milestone-2:88% -->
+2026-12-13 03:59 UTC — `subagents/child.ts` now scopes managed execution, inherits cancellation/deadline, maps progress and registers independent finalizers from model creation onward. Direct flow retains former cleanup. Next exercise setup, cancellation, ambiguous transfer and nested worker behavior.
+
+<!-- implementationsubagent-confidence:afd04a53-049a-4f15-950e-099c7b145b68:milestone-3:88% -->
+2026-12-13 04:00 UTC — Added managed faux-provider failure tests in `packages/coding-agent/test/suite/agent-session-subagents.test.ts` including footer and stats. Ready for requested focused suite and root check.
+
+<!-- implementationsubagent-confidence:afd04a53-049a-4f15-950e-099c7b145b68:milestone-4:92% -->
+2026-12-13 04:01 UTC — Suite passed 76, skipped 1; root npm run check passed and formatted four files. Strengthen direct deadline and partial session setup evidence, include final receipt totals in managed progress even after cancellation, then repeat checks.
+
+<!-- implementationsubagent-confidence:afd04a53-049a-4f15-950e-099c7b145b68:milestone-5:91% -->
+2026-12-13 04:02 UTC — Final totals now replace live usage, with undefined vs zero preserved. Added delayed dispatch clock and failing subscription case and shutdown cost assertion. Ready for repeat validation.
+
+<!-- implementationsubagent-confidence:afd04a53-049a-4f15-950e-099c7b145b68:milestone-6:89% -->
+2026-12-13 04:02 UTC — Suite 77 passed, 1 skipped. Root check stopped at Biome noAssignInExpressions in activity.ts:42. Separate totals initialization from accumulation and rerun.
+
+<!-- implementationsubagent-confidence:afd04a53-049a-4f15-950e-099c7b145b68:final:93% -->
+2026-12-13 04:03 UTC — Completed managed child cleanup and accounting. Split initialization; root `env -u HF_TOKEN npm run check` passed without fixes. From packages/coding-agent `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-subagents.test.ts` passed 77, skipped 1. Faux execution confirms nested failure propagation, cancellation, setup and shutdown accounting, observer isolation, progress, stats/footer and legacy fixture. Only seven core files, suite and ledger above changed. No blockers/deviations; root dispatch and live workflows remain separate.

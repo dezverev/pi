@@ -25,6 +25,7 @@ import {
 	SettingsManager,
 } from "./settings-manager.ts";
 import type { RustSymbols } from "./subagents/rust-symbols.ts";
+import type { TaskContext } from "./subagents/task-manager.ts";
 import { time } from "./timings.ts";
 import {
 	createBashTool,
@@ -110,6 +111,7 @@ export interface CreateAgentSessionOptions {
 	settingsManager?: SettingsManager;
 	/** Defaults to foreground SDK. Use sdk-long-lived only with awaited host teardown. */
 	subagentHost?: SubagentHost;
+	workerTaskContext?: TaskContext;
 	/** Session start event metadata for extension runtime startup. */
 	sessionStartEvent?: SessionStartEvent;
 }
@@ -482,6 +484,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		extensionRunnerRef,
 		sessionStartEvent: options.sessionStartEvent,
 		subagentHost: options.subagentHost,
+		workerTaskContext: options.workerTaskContext,
 	});
 
 	const extensionsResult = resourceLoader.getExtensions();

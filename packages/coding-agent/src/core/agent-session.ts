@@ -150,7 +150,7 @@ import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goa
 import { parseSubagentCommand, subagentArgumentHint, subagentName } from "./subagents/names.ts";
 import { configureSubagentModel, configureSubagentThinking, describeSubagentProfile } from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
-import { SubagentTaskManager } from "./subagents/task-manager.ts";
+import { SubagentTaskManager, type TaskContext } from "./subagents/task-manager.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
 	buildSystemPrompt,
@@ -281,6 +281,7 @@ export type SubagentHost = "interactive" | "rpc" | "print" | "json" | "sdk" | "s
 
 export interface AgentSessionConfig {
 	subagentHost?: SubagentHost;
+	workerTaskContext?: TaskContext;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settingsManager: SettingsManager;
@@ -435,6 +436,7 @@ export class AgentSession {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
 	private readonly _subagentHost: SubagentHost;
+	private readonly workerTaskContext?: TaskContext;
 	private _effectiveSubagentExecution: SubagentExecutionSnapshot;
 	private _taskManager?: SubagentTaskManager;
 	private _movementLease?: SessionMovementLease;
@@ -583,6 +585,7 @@ export class AgentSession {
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
 		this._subagentHost = config.subagentHost ?? "sdk";
+		if (this._subagentHost === "worker") this.workerTaskContext = config.workerTaskContext;
 		this._effectiveSubagentExecution =
 			this.subagentHost === "worker"
 				? Object.freeze({ mode: "legacy", tasks: Object.freeze({ ...SETTINGS_DEFAULTS.subagentTasks }) })
@@ -1567,6 +1570,11 @@ export class AgentSession {
 			this._unsubscribeAgent();
 			this._unsubscribeAgent = undefined;
 		}
+	}
+
+	/** Finish worker replay receipts before the immediate parent harvests usage. */
+	async drainWorkerUsage(): Promise<void> {
+		if (this.workerTaskContext) await this._cacheWarmer?.drain();
 	}
 
 	/** Keep usage sinks and movement lease until owned work finishes cleanup. */
@@ -4166,6 +4174,7 @@ export class AgentSession {
 					allowReadSubagent: !this._unloadedSubagents.has("readsubagent"),
 					excludedTools: this._excludedToolNames,
 					rustSymbols: this.rustSymbols,
+					taskContext: this.workerTaskContext,
 					cwd: this._cwd,
 					model: this.model,
 					persist: this.sessionFile !== undefined,

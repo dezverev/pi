@@ -22,6 +22,7 @@ interface SubagentProfileOptions {
 	parentAgentDir: string;
 	instructions?: string;
 	signal?: AbortSignal;
+	onRuntimeCreated?: (runtime: ModelRuntime) => void;
 }
 
 export interface SubagentModelChoice {
@@ -143,6 +144,7 @@ export async function loadSubagentProfile(
 	const { name, cwd, parentAgentDir, instructions, signal } = options;
 	const agentDir = profileDir(options);
 	const modelRuntime = await ModelRuntime.create({
+		onRuntimeCreated: options.onRuntimeCreated,
 		authPath: profileFile(agentDir, parentAgentDir, "auth.json"),
 		modelsPath: profileFile(agentDir, parentAgentDir, "models.json"),
 		signal,

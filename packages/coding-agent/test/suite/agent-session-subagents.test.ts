@@ -15,18 +15,24 @@ import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { VirtualTerminal } from "../../../tui/test/virtual-terminal.ts";
 import { getPackageDir } from "../../src/config.ts";
-import type { AgentSession } from "../../src/core/agent-session.ts";
+import { AgentSession } from "../../src/core/agent-session.ts";
 import { estimateTokens } from "../../src/core/compaction/index.ts";
 import type { ExtensionUIContext, InlineExtension } from "../../src/core/extensions/index.ts";
 import { KeybindingsManager } from "../../src/core/keybindings.ts";
+import { ModelRuntime } from "../../src/core/model-runtime.ts";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../src/core/slash-commands.ts";
+import { recordChildUsage } from "../../src/core/subagents/activity.ts";
+import { runChildAgent } from "../../src/core/subagents/child.ts";
 import { IMPLEMENTATION_DOC_ROOT } from "../../src/core/subagents/implementation-docs.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "../../src/core/subagents/names.ts";
+import { RustSymbols } from "../../src/core/subagents/rust-symbols.ts";
+import { SubagentTaskManager } from "../../src/core/subagents/task-manager.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
+import { FooterComponent } from "../../src/modes/interactive/components/footer.ts";
 import { ToolExecutionComponent } from "../../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../../src/utils/ansi.ts";
@@ -1354,6 +1360,193 @@ describe("built-in subagents", () => {
 		expect(render(resumed)).not.toContain(childPath);
 		resumed.setExpanded(true);
 		expect(render(resumed)).toContain(`read (done): {"path":"${childPath}"}`);
+	});
+
+	describe("managed child accounting", () => {
+		afterEach(() => vi.restoreAllMocks());
+
+		function launch(role: "readsubagent" | "debuggersubagent" = "readsubagent", failFirst = false) {
+			const manager = new SubagentTaskManager("parent", 0, 1);
+			const rustSymbols = new RustSymbols(root, agentDir, () => false);
+			const observer = vi.fn(() => {
+				throw new Error("broken observer");
+			});
+			const attempts: string[] = [];
+			const ticket = manager.foreground({
+				owner: manager.owner,
+				turnId: "turn",
+				callId: "call",
+				runId: "run",
+				role,
+				title: "child",
+				model: "selected",
+				thinking: "low",
+				cwd: root,
+				recheck() {},
+				async execute(taskContext) {
+					const value = await runChildAgent(
+						{ name: role, instructions: "Inspect", prompt: "Inspect" },
+						{
+							taskContext,
+							cwd: root,
+							agentDir,
+							rustSymbols,
+							allowReadSubagent: true,
+							blockImages: false,
+							persist: false,
+							appendUsage({ kind, provider, model, usage, note }) {
+								attempts.push(model);
+								harness.session.sessionManager.appendUsage(kind, provider, model, usage, note);
+								if (failFirst && attempts.length === 1) throw new Error("after commit");
+							},
+						},
+						undefined,
+						observer,
+					);
+					return { state: value.status === "completed" ? "completed" : "failed", value };
+				},
+			});
+			return {
+				manager,
+				id: ticket.id,
+				completion: ticket.completion.finally(() => rustSymbols.dispose()),
+				observer,
+				attempts,
+			};
+		}
+
+		test("settles the runtime even when initial model refresh fails, without fabricating a receipt", async () => {
+			const flush = vi.spyOn(ModelRuntime.prototype, "settleCredentialWrites");
+			vi.spyOn(ModelRuntime.prototype, "refresh").mockRejectedValueOnce(new Error("refresh failed"));
+			const run = launch();
+			expect(await run.completion).toMatchObject({ state: "failed", value: { text: "refresh failed" } });
+			expect(flush).toHaveBeenCalledTimes(1);
+			expect(run.manager.status(run.id)?.children).toMatchObject([{ failed: true, hasReceipt: false }]);
+		});
+
+		test("uses the remaining parent deadline and disposes after failed subscription", async () => {
+			const now = Date.now();
+			const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+			const timeout = vi.spyOn(AbortSignal, "timeout");
+			const dispose = vi.spyOn(AgentSession.prototype, "dispose");
+			const flush = vi.spyOn(ModelRuntime.prototype, "settleCredentialWrites");
+			vi.spyOn(AgentSession.prototype, "subscribe").mockImplementationOnce(() => {
+				throw new Error("subscription failed");
+			});
+			const run = launch();
+			clock.mockReturnValue(now + 7000);
+			expect(await run.completion).toMatchObject({ state: "failed", value: { text: "subscription failed" } });
+			expect(timeout).toHaveBeenCalledWith(30 * 60_000 - 7000);
+			expect(dispose).toHaveBeenCalledTimes(1);
+			expect(flush).toHaveBeenCalledTimes(1);
+		});
+
+		test("distinguishes an all-zero receipt from no receipt before filtering", () => {
+			const entries = SessionManager.inMemory(root);
+			const receipts = { incomplete: false };
+			const append = vi.fn();
+			recordChildUsage(entries.getEntries(), "readsubagent", append, receipts);
+			expect(receipts).not.toHaveProperty("totals");
+			entries.appendUsage("external", "aux", "zero", {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			});
+			recordChildUsage(entries.getEntries(), "readsubagent", append, receipts);
+			expect(receipts).toMatchObject({ totals: { cost: 0, input: 0, output: 0 } });
+			expect(append).not.toHaveBeenCalled();
+		});
+
+		test("keeps nested accounting failure sticky even if the debugger returns success", async () => {
+			const append = SessionManager.prototype.appendUsage;
+			vi.spyOn(SessionManager.prototype, "appendUsage").mockImplementation(function (this: SessionManager, ...args) {
+				const entry = append.apply(this, args);
+				if (this !== harness.session.sessionManager && entry.note === "readsubagent")
+					throw new Error("ambiguous nested append");
+				return entry;
+			});
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Locate source" })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("Source"),
+				fauxAssistantMessage("Diagnosis"),
+			]);
+			const run = launch("debuggersubagent");
+			expect(await run.completion).toMatchObject({
+				state: "failed",
+				reason: "accounting_incomplete",
+				value: { text: "Diagnosis" },
+			});
+			const status = run.manager.status(run.id)!;
+			expect(status.children).toMatchObject([
+				{ role: "debuggersubagent", progress: { turns: 2, calls: 1 } },
+				{ role: "readsubagent", parentId: status.children[0].id, failed: true, hasReceipt: true },
+			]);
+			expect(run.attempts.sort()).toEqual(["scout", "vetter"]);
+			expect(run.observer).toHaveBeenCalled();
+		});
+
+		test("cancellation drains and bills the incurred turn once", async () => {
+			const requested = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("ls", {})], { stopReason: "toolUse" }),
+				async () => {
+					requested.resolve();
+					await release.promise;
+					return fauxAssistantMessage("Cancelled");
+				},
+			]);
+			const run = launch();
+			await requested.promise;
+			run.manager.cancel(run.id);
+			release.resolve();
+			await expect(run.completion).rejects.toThrow("cancelled");
+			expect(run.attempts).toEqual(["scout"]);
+			expect(run.manager.status(run.id)).toMatchObject({
+				activeChildren: 0,
+				children: [{ hasReceipt: true, progress: { calls: 1 } }],
+			});
+		});
+
+		test("continues shutdown groups after ambiguous append and flush failure without replay", async () => {
+			const directory = profile("readsubagent", "scout");
+			mkdirSync(join(directory, "extensions"));
+			writeFileSync(
+				join(directory, "extensions", "usage.ts"),
+				`export default pi => pi.on("session_shutdown", () => {
+				for (const model of ["first", "second"]) pi.appendUsage({kind:"external", provider:"aux", model, usage:{input:1,output:0,cacheRead:0,cacheWrite:0,totalTokens:1,cost:{input:1,output:0,cacheRead:0,cacheWrite:0,total:1}}});
+			});`,
+			);
+			const flush = vi
+				.spyOn(ModelRuntime.prototype, "settleCredentialWrites")
+				.mockRejectedValueOnce(new Error("flush failed"));
+			const dispose = vi.spyOn(AgentSession.prototype, "dispose");
+			harness.setResponses([fauxAssistantMessage("Failed", { stopReason: "error", errorMessage: "failed" })]);
+			const run = launch("readsubagent", true);
+			expect(await run.completion).toMatchObject({
+				state: "failed",
+				reason: "accounting_incomplete",
+				value: { text: expect.stringContaining("accounting incomplete") },
+			});
+			expect(run.attempts).toEqual(["scout", "first", "second"]);
+			expect(flush).toHaveBeenCalledTimes(1);
+			expect(dispose).toHaveBeenCalledTimes(1);
+			expect(harness.session.getSessionStats().cost).toBe(2);
+			expect(run.manager.status(run.id)?.children[0].progress?.cost).toBe(2);
+			initTheme("dark");
+			const footer = new FooterComponent(harness.session, {
+				getGitBranch: () => null,
+				getAvailableProviderCount: () => 1,
+				getExtensionStatuses: () => new Map(),
+				onBranchChange: () => () => {},
+			});
+			expect(stripAnsi(footer.render(160).join(""))).toContain("$2.000");
+		});
 	});
 
 	test("counts a failed child's shutdown usage without charging it to the child's model", async () => {
