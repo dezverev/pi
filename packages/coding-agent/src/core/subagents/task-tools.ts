@@ -529,8 +529,9 @@ export class TaskTools {
 		this.calls.set(key, { assistant, runId, nested, outerId, operations: new Map() });
 	}
 
-	/** Before mutable tool_call hooks. Bind both raw and validated inputs. */
-	issue(key: object, { toolCall, args, assistantMessage }: Call) {
+	/** Record an attempt; only validated calls may bind inputs before mutable tool_call hooks. */
+	issue(key: object, context: Call | Omit<Call, "args">) {
+		const { toolCall, assistantMessage } = context;
 		const outer = this.calls.get(key);
 		const { name, id: callId } = toolCall;
 		if (
@@ -538,13 +539,16 @@ export class TaskTools {
 			assistantMessage !== outer.assistant ||
 			!Object.hasOwn(schemas, name) ||
 			(!outer.nested && outer.outerId !== callId) ||
-			outer.operations.has(callId) ||
-			!args ||
-			typeof args !== "object" ||
-			this.issues.has(args)
+			outer.operations.has(callId)
 		)
 			throw new Error("Invalid task call");
 		const operation: Operation = { name: name as Name, callId, ids: [] };
+		if (!("args" in context)) {
+			outer.operations.set(callId, operation);
+			return;
+		}
+		const { args } = context;
+		if (!args || typeof args !== "object" || this.issues.has(args)) throw new Error("Invalid task call");
 		if (outer.nested && (name === "task_start" || name === "task_result")) {
 			if (outer.candidate !== undefined) {
 				outer.candidate = false;

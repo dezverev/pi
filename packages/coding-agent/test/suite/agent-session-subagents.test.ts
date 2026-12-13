@@ -1554,6 +1554,107 @@ describe("built-in subagents", () => {
 		return fauxAssistantMessage([fauxToolCall("task_status", {}, { id })], { stopReason: "toolUse" });
 	}
 
+	test.each([false, true])(
+		"counts invalid controls before hooks without granting goal progress (nested=%s)",
+		async (nested) => {
+			const hooks: string[] = [];
+			const run = await taskSession(
+				[
+					...(nested ? [createCodemodeExtension({ mode: "only" })] : []),
+					(pi) => {
+						pi.on("tool_call", async (event) => {
+							hooks.push(event.toolName);
+						});
+					},
+				],
+				[...taskNames, "readsubagent", ...(nested ? ["codemode"] : [])],
+			);
+			const { session } = run;
+			const requests = parentRequests(session);
+			const attempt = (id: string) =>
+				fauxAssistantMessage(
+					[
+						nested
+							? fauxToolCall(
+									"codemode",
+									{ code: `try { await tools.task_wait({ids:[]}); } catch {} return '${id}';` },
+									{ id },
+								)
+							: fauxToolCall("task_wait", { ids: [] }, { id }),
+					],
+					{ stopReason: "toolUse" },
+				);
+			run.setResponses([attempt("first"), attempt("second"), fauxAssistantMessage("unexpected")]);
+			await session.prompt("invalid waits");
+			expect(requests).toHaveBeenCalledTimes(2);
+			expect(hooks).toEqual(nested ? ["codemode", "codemode"] : []);
+			const tools = taskTools(session);
+			expect(tools.notVerifiedReason).toBe("repeated_empty_task_controls");
+			expect(session.subagentTaskManager!.list()).toEqual([]);
+			const evidence = tools.goalEvidence(session.sessionManager.buildSessionProjection());
+			expect(evidence.controls.size).toBe(2);
+			expect(tools.lastBatch?.operations).toMatchObject([{ name: "task_wait", outerId: "second", ids: [] }]);
+			for (const id of ["first", "second"]) {
+				const result = session.messages.find((m) => m.role === "toolResult" && m.toolCallId === id);
+				if (result?.role !== "toolResult") throw new Error("Missing poll result");
+				expect(result.isError).toBe(!nested);
+				expect(JSON.stringify(result.content)).toContain(nested ? id : "Validation failed for tool");
+			}
+		},
+	);
+
+	test("counts malformed nested launches alongside valid authorized controls exactly once", async () => {
+		const controls: string[] = [];
+		const run = await taskSession(
+			[
+				createCodemodeExtension({ mode: "only" }),
+				(pi) => {
+					pi.on("tool_call", async ({ toolName }) => {
+						if (taskNames.includes(toolName)) controls.push(toolName);
+					});
+				},
+			],
+			[...taskNames, "codemode", "readsubagent"],
+		);
+		const requests = parentRequests(run.session);
+		const attempt = (id: string) =>
+			fauxAssistantMessage(
+				[
+					fauxToolCall(
+						"codemode",
+						{ code: `try { await tools.task_start({}); } catch {} await tools.task_status({}); return '${id}';` },
+						{ id },
+					),
+				],
+				{ stopReason: "toolUse" },
+			);
+		run.setResponses([attempt("one"), attempt("two"), fauxAssistantMessage("unexpected")]);
+		await run.session.prompt("invalid launches");
+		expect(requests).toHaveBeenCalledTimes(2);
+		expect(controls).toEqual(["task_status", "task_status"]);
+		expect(run.session.subagentTaskManager!.list()).toEqual([]);
+		const tools = taskTools(run.session);
+		expect(tools.lastBatch?.operations.map((op) => op.name)).toEqual(["task_start", "task_status"]);
+		expect(tools.notVerifiedReason).toBe("repeated_empty_task_controls");
+	});
+
+	test("ordinary schema errors remain retryable without task polling", async () => {
+		const run = await taskSession();
+		const requests = parentRequests(run.session);
+		const invalid = (id: string) =>
+			fauxAssistantMessage([fauxToolCall("readsubagent", {}, { id })], { stopReason: "toolUse" });
+		run.setResponses([invalid("first"), invalid("second"), fauxAssistantMessage("done")]);
+		await run.session.prompt("ordinary errors");
+		expect(requests).toHaveBeenCalledTimes(3);
+		expect(taskTools(run.session).guarded).toBe(false);
+		expect(
+			run.session.messages.filter(
+				(m) =>
+					m.role === "toolResult" && m.isError && JSON.stringify(m.content).includes("Validation failed for tool"),
+			),
+		).toHaveLength(2);
+	});
+
 	test("counts discarded nested results across different scripts and IDs without paying for a third poll", async () => {
 		const run = await taskSession(
 			[createCodemodeExtension({ mode: "only" })],
@@ -1914,6 +2015,88 @@ describe("built-in subagents", () => {
 			}
 		},
 	);
+
+	test.each(
+		["task_start", "task_status"].flatMap((control) =>
+			["success", "denied", "cleared", "added"].map((mode) => ({ control, mode })),
+		),
+	)("mixed termination with $control: $mode", async ({ control, mode }) => {
+		const dispatch = vi.fn();
+		const run = await taskSession(
+			[
+				(pi) => {
+					pi.registerTool({
+						name: "finish",
+						label: "Finish",
+						description: "Finish",
+						parameters: Type.Object({}),
+						execute: async () => ({
+							content: [{ type: "text", text: "finished" }],
+							details: {},
+							terminate: mode !== "added",
+						}),
+					});
+					pi.on("tool_call", async (event) => {
+						if (event.toolName === "readsubagent") dispatch();
+						if (event.toolName === "finish" && mode === "denied")
+							return { block: true, terminate: true, reason: "permission denied" };
+					});
+					pi.on("turn_end", async (event) => ({ continue: event.toolResults.length > 0 }));
+				},
+			],
+			[...taskNames, "readsubagent", "finish"],
+		);
+		const { session } = run;
+		const requests = parentRequests(session);
+		const events = settlements(session);
+		const finalize = session.agent.afterToolCall!;
+		session.agent.afterToolCall = async (...args) => {
+			const result = await finalize(...args);
+			if (args[0].toolCall.name !== "finish") return result;
+			if (mode === "cleared") args[0].result.terminate = false;
+			return mode === "added" ? { ...result, terminate: true } : result;
+		};
+		run.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall(control, control === "task_start" ? launch : {}), fauxToolCall("finish", {})],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("unexpected continuation"),
+		]);
+		await session.prompt("terminate");
+		expect(getToolResult(run, control).isError).toBe(false);
+		expect(getToolResult(run, "finish").isError).toBe(mode === "denied");
+		expect(taskTools(session).lastBatch, mode).toMatchObject({ disposition: "terminated", launched: [] });
+		expect(dispatch).not.toHaveBeenCalled();
+		expect(session.subagentTaskManager!.list()).toEqual([]);
+		expect(requests).toHaveBeenCalledTimes(1);
+		expect(events).toMatchObject([{ outcome: "not_verified", reasons: ["terminated"] }, "settled"]);
+	});
+
+	test("mixed permission termination keeps legacy continuation without task controls or obligations", async () => {
+		const run = await taskSession(
+			[
+				(pi) => {
+					pi.on("tool_call", async (event) => {
+						if (event.toolCallId === "blocked")
+							return { block: true, terminate: true, reason: "permission denied" };
+					});
+				},
+			],
+			[...taskNames, "readsubagent", "ls"],
+		);
+		const requests = parentRequests(run.session);
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("ls", {}, { id: "blocked" }), fauxToolCall("ls", {}, { id: "allowed" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("normal continuation"),
+		]);
+		await run.session.prompt("ordinary tools");
+		expect(run.session.messages.filter((m) => m.role === "toolResult").map((m) => m.isError)).toEqual([true, false]);
+		expect(requests).toHaveBeenCalledTimes(2);
+		expect(taskTools(run.session).notVerifiedReason).toBeUndefined();
+	});
 
 	test.each([false, true])("a terminating poll drains required work (abort during drain: %s)", async (abort) => {
 		const release = Promise.withResolvers<void>();

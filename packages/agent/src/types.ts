@@ -134,7 +134,13 @@ export interface AfterToolCallContext {
 /** Context passed to completed-turn callbacks. */
 export interface AgentTurnContext {
 	/** Finalized tool outcomes before mutable message events. Absent for turns without tools. */
-	toolBatch?: { readonly terminate: boolean; readonly failed: boolean };
+	toolBatch?: {
+		/** Legacy loop decision: every finalized call requested termination. */
+		readonly terminate: boolean;
+		/** Any permission, original tool result or finalized result requested termination. */
+		readonly anyTermination: boolean;
+		readonly failed: boolean;
+	};
 	/** The assistant message that completed the turn. */
 	message: AssistantMessage;
 	/** Tool result messages emitted for the completed turn. */
@@ -325,6 +331,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Default: "parallel"
 	 */
 	toolExecution?: ToolExecutionMode;
+
+	/** Observe argument preparation or validation failures without authorizing execution. */
+	onInvalidToolCall?: (context: Pick<BeforeToolCallContext, "assistantMessage" | "toolCall">) => void;
 
 	/**
 	 * Called before a tool is executed, after arguments have been validated.

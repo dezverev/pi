@@ -1054,7 +1054,10 @@ export class AgentSession {
 		this.agent.afterToolCall = (context) => this._afterToolCall(context);
 	}
 
-	private _issueTaskCall(context: BeforeToolCallContext, parentId?: string): boolean {
+	private _issueTaskCall(
+		context: BeforeToolCallContext | Pick<BeforeToolCallContext, "assistantMessage" | "toolCall">,
+		parentId?: string,
+	): boolean {
 		const tools = this._taskTools;
 		const batches = this._taskBatches;
 		if (!tools || !batches) return false;
@@ -1062,7 +1065,7 @@ export class AgentSession {
 		const control = tools.definitions.some(({ name }) => name === toolCall.name);
 		const executor = toolCall.name === "codemode" && this.getToolDefinition(toolCall.name)?.execute;
 		const nested = parentId === undefined && !!executor && isCodemodeExecutor(executor);
-		if (!control && !nested) return false;
+		if (!control && (!nested || !("args" in context))) return false;
 		const batch =
 			batches.get(assistantMessage) ?? new Map<string, { nested: boolean; authorized: boolean; closed: boolean }>();
 		batches.set(assistantMessage, batch);
@@ -1081,7 +1084,7 @@ export class AgentSession {
 			const key = { nested, authorized: false, closed: false };
 			tools.open(key, assistantMessage, toolCall.id, nested);
 			batch.set(toolCall.id, key);
-			if (nested && context.args && typeof context.args === "object") {
+			if (nested && "args" in context && context.args && typeof context.args === "object") {
 				const original = toolCall.arguments.code;
 				bindTaskTransport(context.args, {
 					outerId: toolCall.id,
@@ -1248,6 +1251,7 @@ export class AgentSession {
 					tools: this._getCallableTools(),
 					assistantMessage,
 					context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
+					onInvalidToolCall: this._taskTools ? (context) => this._issueTaskCall(context, parentId) : undefined,
 					beforeToolCall: (context) => this._beforeToolCall(context, parentId),
 					afterToolCall: (context) => this._afterToolCall(context, parentId),
 					signal,
@@ -1445,6 +1449,7 @@ export class AgentSession {
 			this._boundaryDispatchedMessages.add(turn.message);
 			const batch = this._taskBatches?.get(turn.message);
 			const { toolBatch, message } = turn;
+			const terminating = toolBatch?.anyTermination || toolBatch?.terminate;
 			const stop = message.stopReason;
 			const failed =
 				batch &&
@@ -1462,7 +1467,7 @@ export class AgentSession {
 					if (signal?.aborted || this._agentRunAbortRequested || stop === "aborted") disposition = "aborted";
 					else if (previousDecision?.action === "end") disposition = "end";
 					else if (stop === "length") disposition = "length";
-					else if (toolBatch?.terminate) disposition = "terminated";
+					else if (terminating) disposition = "terminated";
 					else if (failed) disposition = "failed";
 					const projection =
 						disposition === "success" && (batch || (tools.guarded && turn.toolResults.length))
@@ -3181,6 +3186,11 @@ export class AgentSession {
 			options?.preflightResult?.("handled");
 			return;
 		}
+		// Another prompt can win admission while auth or the preflight promise is pending.
+		// Recheck synchronously before _startRun replaces the managed run ID and obligations.
+		if (this._foreground && this._isAgentRunActive && trigger.messageType === "user") {
+			return this._queuePreparedPrompt(trigger.prompt, trigger.images, options);
+		}
 		const goal = goalSignal && trigger.messageType === "user" ? { signal: goalSignal } : undefined;
 		await this._startRun(
 			trigger,
@@ -3223,17 +3233,7 @@ export class AgentSession {
 
 		// If streaming, queue via steer() or followUp() based on option
 		if (this.isStreaming) {
-			if (!options?.streamingBehavior) {
-				throw new Error(
-					"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-				);
-			}
-			if (options.streamingBehavior === "followUp") {
-				await this._queueFollowUp(expandedText, currentImages);
-			} else {
-				await this._queueSteer(expandedText, currentImages);
-			}
-			preflightResult?.("queued");
+			await this._queuePreparedPrompt(expandedText, currentImages, options);
 			return undefined;
 		}
 
@@ -3258,6 +3258,24 @@ export class AgentSession {
 		}
 
 		return { messageType: "user", prompt: expandedText, images: currentImages };
+	}
+
+	private async _queuePreparedPrompt(
+		text: string,
+		images: ImageContent[] | undefined,
+		options?: PromptOptions,
+	): Promise<void> {
+		if (!options?.streamingBehavior) {
+			throw new Error(
+				"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+			);
+		}
+		if (options.streamingBehavior === "followUp") {
+			await this._queueFollowUp(text, images);
+		} else {
+			await this._queueSteer(text, images);
+		}
+		options.preflightResult?.("queued");
 	}
 
 	private async _tryExecuteSubagentCommand(text: string): Promise<boolean> {
@@ -5272,6 +5290,7 @@ export class AgentSession {
 		this._taskTools =
 			candidate.mode === "managed" && candidate.tasks.backgroundExecution ? this._createTaskTools() : undefined;
 		this._taskBatches = this._taskTools ? new WeakMap() : undefined;
+		if (this._taskTools) this.agent.onInvalidToolCall = (context) => this._issueTaskCall(context);
 		const controls: ToolDefinition[] =
 			this._taskTools?.definitions.map(
 				({ name: toolName, ...tool }): ToolDefinition => ({
@@ -5328,6 +5347,7 @@ export class AgentSession {
 		let native: ToolDefinition[] = [];
 		this._nativeCollisions.clear();
 		this._taskTargetCollisions = undefined;
+		if (this._taskTools) this.agent.onInvalidToolCall = undefined;
 		this._taskTools = undefined;
 		this._taskBatches = undefined;
 		const autoResizeImages = this.settingsManager.getImageAutoResize();

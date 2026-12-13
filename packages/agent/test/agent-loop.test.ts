@@ -1248,7 +1248,7 @@ describe("agentLoop with AgentMessage", () => {
 			model: createModel(),
 			convertToLlm: identityConverter,
 			finishTurn: ({ context, toolResults, toolBatch }) => {
-				expect(toolBatch).toEqual({ terminate: true, failed: false });
+				expect(toolBatch).toEqual({ terminate: true, anyTermination: true, failed: false });
 				ordering.push("finishTurn");
 				expect(toolResults).toHaveLength(1);
 				expect(context.messages.at(-1)?.role).toBe("toolResult");
@@ -1929,7 +1929,7 @@ describe("agentLoop with AgentMessage", () => {
 			convertToLlm: identityConverter,
 			beforeToolCall: async () => ({ block: true, reason: "Blocked by policy", terminate: true }),
 			finishTurn: ({ toolBatch }) => {
-				expect(toolBatch).toEqual({ terminate: true, failed: true });
+				expect(toolBatch).toEqual({ terminate: true, anyTermination: true, failed: true });
 			},
 		};
 
@@ -2023,70 +2023,76 @@ describe("agentLoop with AgentMessage", () => {
 		expect(llmCalls).toBe(2);
 	});
 
-	it("should continue after parallel tool calls when not all tool results terminate", async () => {
-		const toolSchema = obj({ value: str() });
-		const tool: AgentTool<typeof toolSchema, { value: string }> = {
-			name: "echo",
-			label: "Echo",
-			description: "Echo tool",
-			parameters: toolSchema,
-			async execute(_toolCallId, params) {
-				return {
-					content: [{ type: "text", text: `echoed: ${params.value}` }],
-					details: { value: params.value },
-					terminate: params.value === "first",
-				};
-			},
-		};
+	it.each(["parallel", "sequential"] as const)(
+		"continues after mixed %s calls but exposes termination",
+		async (toolExecution) => {
+			const toolSchema = obj({ value: str() });
+			const tool: AgentTool<typeof toolSchema, { value: string }> = {
+				name: "echo",
+				label: "Echo",
+				description: "Echo tool",
+				parameters: toolSchema,
+				async execute(_toolCallId, params) {
+					return {
+						content: [{ type: "text", text: `echoed: ${params.value}` }],
+						details: { value: params.value },
+						terminate: params.value === "first",
+					};
+				},
+			};
 
-		const context: AgentContext = {
-			messages: [],
-			tools: [tool],
-		};
+			const context: AgentContext = {
+				messages: [],
+				tools: [tool],
+			};
 
-		const config: AgentLoopConfig = {
-			model: createModel(),
-			convertToLlm: identityConverter,
-			toolExecution: "parallel",
-		};
+			const config: AgentLoopConfig = {
+				model: createModel(),
+				convertToLlm: identityConverter,
+				toolExecution,
+				finishTurn: ({ toolBatch }) => {
+					if (toolBatch) expect(toolBatch).toEqual({ terminate: false, anyTermination: true, failed: false });
+				},
+			};
 
-		let callIndex = 0;
-		const stream = agentLoop([createUserMessage("echo both")], context, config, undefined, () => {
-			const mockStream = createAssistantMessageEventStream();
-			queueMicrotask(() => {
-				if (callIndex === 0) {
-					const message = createAssistantMessage(
-						[
-							{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
-							{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
-						],
-						"toolUse",
-					);
-					mockStream.push({ type: "done", reason: "toolUse", message });
-				} else {
-					const message = createAssistantMessage([{ type: "text", text: "done" }]);
-					mockStream.push({ type: "done", reason: "stop", message });
-				}
-				callIndex++;
+			let callIndex = 0;
+			const stream = agentLoop([createUserMessage("echo both")], context, config, undefined, () => {
+				const mockStream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					if (callIndex === 0) {
+						const message = createAssistantMessage(
+							[
+								{ type: "toolCall", id: "tool-1", name: "echo", arguments: { value: "first" } },
+								{ type: "toolCall", id: "tool-2", name: "echo", arguments: { value: "second" } },
+							],
+							"toolUse",
+						);
+						mockStream.push({ type: "done", reason: "toolUse", message });
+					} else {
+						const message = createAssistantMessage([{ type: "text", text: "done" }]);
+						mockStream.push({ type: "done", reason: "stop", message });
+					}
+					callIndex++;
+				});
+				return mockStream;
 			});
-			return mockStream;
-		});
 
-		for await (const _event of stream) {
-			// consume
-		}
+			for await (const _event of stream) {
+				// consume
+			}
 
-		const messages = await stream.result();
-		expect(callIndex).toBe(2);
-		expect(messages.map((message) => message.role)).toEqual([
-			"system",
-			"user",
-			"assistant",
-			"toolResult",
-			"toolResult",
-			"assistant",
-		]);
-	});
+			const messages = await stream.result();
+			expect(callIndex).toBe(2);
+			expect(messages.map((message) => message.role)).toEqual([
+				"system",
+				"user",
+				"assistant",
+				"toolResult",
+				"toolResult",
+				"assistant",
+			]);
+		},
+	);
 
 	it("should allow afterToolCall to mark a tool batch as terminating", async () => {
 		const toolSchema = obj({ value: str() });

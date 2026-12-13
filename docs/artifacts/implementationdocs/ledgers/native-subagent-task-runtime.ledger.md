@@ -1223,3 +1223,45 @@ Complementary existing tests in the changed suite: live scout model/progress and
 2026-12-13 10:41 UTC — Root npm run check passed (formatted two). Add interleaved mixed export before first execution, then final verification.
 <!-- implementationsubagent-confidence:1a67a687-b84a-446d-a29a-46aaf00cf836:final:94% -->
 2026-12-13 10:41 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed without fixes; packages/coding-agent Vitest subagent-task-tools, suite/agent-session-subagents and suite/agent-session-codemode passed 319, one optional skip. Real QuickJS/faux sessions and interleaved manager calls cover mutation, repeated and mixed exports, exact token, discard and spill paths. Four sources, two tests above and ledger only. No activation changes, deviations, remaining work or blockers.
+
+## Stage 3 — Parent prompt preflight race
+<!-- implementationsubagent-confidence:96d02231-28a5-4812-be8d-aa048e16cf16:initial:91% -->
+2026-12-13 10:43 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Shared prompt admission can recheck after async auth before run mutation. Controlled RPC session supports deferred auth and a real required launch, plus supplied isolated checks. No blockers.
+<!-- implementationsubagent-confidence:96d02231-28a5-4812-be8d-aa048e16cf16:milestone-1:90% -->
+2026-12-13 10:44 UTC — `packages/coding-agent/src/core/agent-session.ts` rechecks managed ownership synchronously before _startRun and shares already-expanded queue handling with the streaming path. RPC maps existing preflight callback/errors directly. Next exercise delayed authentication and run abort.
+<!-- implementationsubagent-confidence:96d02231-28a5-4812-be8d-aa048e16cf16:milestone-2:90% -->
+2026-12-13 10:44 UTC — Added real in-process RPC race cases in `packages/coding-agent/test/rpc-prompt-response-semantics.test.ts` with deferred auth and target hook, both queues and default rejection. Ready for focused validation.
+<!-- implementationsubagent-confidence:96d02231-28a5-4812-be8d-aa048e16cf16:milestone-3:89% -->
+2026-12-13 10:45 UTC — Isolated trio 331 passed, one skipped, three new fixture failures: session summary omits runId, unlike manager.list() TaskStatus. Aborted IDs and settlement matched. Capture original manager identity and recheck.
+<!-- implementationsubagent-confidence:96d02231-28a5-4812-be8d-aa048e16cf16:milestone-4:92% -->
+2026-12-13 10:45 UTC — Captured original TaskStatus. Root `npm run check` passed (formatted two files), including types. Ready for final isolated trio.
+<!-- implementationsubagent-confidence:96d02231-28a5-4812-be8d-aa048e16cf16:final:94% -->
+2026-12-13 10:46 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; packages/coding-agent Vitest rpc-prompt-response-semantics, suite/agent-session-queue and suite/agent-session-subagents passed 334, one optional skip. In-process RPC through shared SDK prompt path verified delayed rejection or queued delivery, one parent start, original run and required ID on abort, worker drain, one settlement and successful fresh submission. No separate live host. Source, test above and ledger only; no deviations, remaining work or blockers.
+
+## Stage 3 — Mixed termination precedence
+<!-- implementationsubagent-confidence:e0b50654-fd66-4249-aa56-e836540c8ece:initial:90% -->
+2026-12-13 10:47 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Both execution modes finalize calls before shared session disposition; real faux polls and launch fixtures plus isolated checks support focused validation. No blockers.
+<!-- implementationsubagent-confidence:e0b50654-fd66-4249-aa56-e836540c8ece:milestone-1:89% -->
+2026-12-13 10:48 UTC — `packages/agent/src/{types,agent-loop}.ts` capture any termination before result hooks and event mutation, retaining all-final legacy decision. `packages/coding-agent/src/core/agent-session.ts` checks captured disposition before commit. Next exercise permission, success and mutable hooks in both suites.
+<!-- implementationsubagent-confidence:e0b50654-fd66-4249-aa56-e836540c8ece:milestone-2:85% -->
+2026-12-13 10:49 UTC — `packages/agent/test/agent-loop.test.ts` passed 41/41. New `packages/coding-agent/test/suite/agent-session-subagents.test.ts` mixed subset: two failures, terminated disposition but two stream calls instead of one. Investigate shared spy or continuation with debugger; bounded recheck available.
+<!-- implementationsubagent-confidence:e0b50654-fd66-4249-aa56-e836540c8ece:milestone-3:92% -->
+2026-12-13 10:50 UTC — Confirmed debugger finding: harness.session.modelRuntime shared at suite:161. Parameterized control and mode independently. Original subset now passes 8/8 with one stream and zero dispatch each. Root check next.
+<!-- implementationsubagent-confidence:e0b50654-fd66-4249-aa56-e836540c8ece:milestone-4:93% -->
+2026-12-13 10:51 UTC — Isolated root npm run check passed (formatted two tests). Add managed mixed non-control permission regression for legacy continuation, then final validation.
+<!-- implementationsubagent-confidence:e0b50654-fd66-4249-aa56-e836540c8ece:final:94% -->
+2026-12-13 10:52 UTC — Completed mixed termination precedence. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted suite); packages/agent Vitest agent-loop 41/41 and packages/coding-agent Vitest suite/agent-session-subagents and suite/agent-session-boundaries 322 passed, one skipped. Real faux sessions verified successful, denied, cleared and added termination alongside start/status, no commit, dispatch, continuation or verification, plus ordinary mixed permission continuation and existing goal coverage. Three sources, two tests above and ledger only. No deviations, remaining work or blockers.
+
+## Stage 3 — Malformed control polling repair
+<!-- implementationsubagent-confidence:1c8c567e-25e8-4b44-9199-00456bddb001:initial:90% -->
+2026-12-13 10:53 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Shared validation and existing batch keys offer a bounded path; faux request counts and QuickJS fixtures plus isolated root check available.
+<!-- implementationsubagent-confidence:1c8c567e-25e8-4b44-9199-00456bddb001:milestone-1:89% -->
+2026-12-13 10:55 UTC — `packages/agent/src/{agent,agent-loop,types}.ts` observe validation failure independently of hooks; `packages/coding-agent/src/core/{agent-session,subagents/task-tools}.ts` record failed direct/nested operations without binding arguments. Next exercise actual scripts, goal exclusion and unchanged errors.
+<!-- implementationsubagent-confidence:1c8c567e-25e8-4b44-9199-00456bddb001:milestone-2:88% -->
+2026-12-13 10:56 UTC — Added `packages/coding-agent/test/suite/agent-session-subagents.test.ts` cases. Isolated supplied pair 321 passed, one skip, two fixture failures: both polls stopped after two sends and excluded both entries, but task-tools.ts:802 deletes completed call records. Assert retained lastBatch summary instead.
+<!-- implementationsubagent-confidence:1c8c567e-25e8-4b44-9199-00456bddb001:milestone-3:89% -->
+2026-12-13 10:57 UTC — Switched to lastBatch. Root npm run check formatted suite, TS2339 suite:1600: AgentMessage includes messages without content. Narrow by role and repeat checks.
+<!-- implementationsubagent-confidence:1c8c567e-25e8-4b44-9199-00456bddb001:milestone-4:92% -->
+2026-12-13 10:57 UTC — Narrowed result. Supplied isolated Vitest pair passed 323, one optional skip. Both malformed waits recorded once with zero control hooks; changing successful script returns excluded. Add mixed valid status and malformed launch, then final isolated checks.
+<!-- implementationsubagent-confidence:1c8c567e-25e8-4b44-9199-00456bddb001:final:94% -->
+2026-12-13 10:58 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted suite); packages/coding-agent Vitest suite/agent-session-subagents and suite/agent-session-codemode passed 324, one optional skip. Faux sessions and QuickJS verify two sends, no launch, goal exclusion, single authorized status beside invalid launch, ordinary validation errors and legacy fixtures. Five sources, suite above and ledger only. No live providers, deviations, remaining work or blockers.

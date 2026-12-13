@@ -287,8 +287,8 @@ async function runLoop(
 						? await failToolCallsFromTruncatedMessage(toolCalls, emit)
 						: await executeToolCalls(currentContext, message, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);
-				const { terminate, failed } = executedToolBatch;
-				toolBatch = { terminate, failed };
+				const { terminate, anyTermination, failed } = executedToolBatch;
+				toolBatch = { terminate, anyTermination, failed };
 				hasMoreToolCalls = !terminate;
 
 				for (const result of toolResults) {
@@ -527,7 +527,7 @@ async function failToolCallsFromTruncatedMessage(
 		await emitToolResultMessage(toolResultMessage, emit);
 		messages.push(toolResultMessage);
 	}
-	return { messages, terminate: false, failed: true };
+	return { messages, terminate: false, anyTermination: false, failed: true };
 }
 
 /**
@@ -553,6 +553,7 @@ async function executeToolCalls(
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
 	terminate: boolean;
+	anyTermination: boolean;
 	failed: boolean;
 };
 
@@ -565,6 +566,7 @@ async function executeToolCallsSequential(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallOutcome[] = [];
+	let anyTermination = false;
 	const messages: ToolResultMessage[] = [];
 
 	for (const toolCall of toolCalls) {
@@ -585,6 +587,7 @@ async function executeToolCallsSequential(
 			};
 		} else {
 			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
+			anyTermination ||= executed.result.terminate === true;
 			finalized = await finalizeExecutedToolCall(
 				currentContext,
 				assistantMessage,
@@ -595,6 +598,7 @@ async function executeToolCallsSequential(
 			);
 		}
 
+		anyTermination ||= finalized.result.terminate === true;
 		await emitToolExecutionEnd(finalized, emit);
 		const toolResultMessage = createToolResultMessage(finalized);
 		await emitToolResultMessage(toolResultMessage, emit);
@@ -605,6 +609,7 @@ async function executeToolCallsSequential(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(finalizedCalls),
+		anyTermination,
 		failed: finalizedCalls.some((call) => call.isError),
 	};
 }
@@ -618,6 +623,7 @@ async function executeToolCallsParallel(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
+	let anyTermination = false;
 
 	for (const toolCall of toolCalls) {
 		await emit({
@@ -634,6 +640,7 @@ async function executeToolCallsParallel(
 				result: preparation.result,
 				isError: preparation.isError,
 			} satisfies FinalizedToolCallOutcome;
+			anyTermination ||= finalized.result.terminate === true;
 			await emitToolExecutionEnd(finalized, emit);
 			finalizedCalls.push(finalized);
 			continue;
@@ -650,6 +657,7 @@ async function executeToolCallsParallel(
 				return finalized;
 			}
 			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
+			anyTermination ||= executed.result.terminate === true;
 			const finalized = await finalizeExecutedToolCall(
 				currentContext,
 				assistantMessage,
@@ -658,6 +666,7 @@ async function executeToolCallsParallel(
 				config,
 				signal,
 			);
+			anyTermination ||= finalized.result.terminate === true;
 			await emitToolExecutionEnd(finalized, emit);
 			return finalized;
 		});
@@ -676,6 +685,7 @@ async function executeToolCallsParallel(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
+		anyTermination,
 		failed: orderedFinalizedCalls.some((call) => call.isError),
 	};
 }
@@ -701,8 +711,8 @@ type ExecutedToolCallOutcome = {
 
 type FinalizedToolCallOutcome = AgentToolCallOutcome;
 
-/** The `beforeToolCall` and `afterToolCall` hooks of {@link AgentLoopConfig}. */
-export type ToolCallHooks = Pick<AgentLoopConfig, "beforeToolCall" | "afterToolCall">;
+/** Tool preparation and execution hooks of {@link AgentLoopConfig}. */
+export type ToolCallHooks = Pick<AgentLoopConfig, "onInvalidToolCall" | "beforeToolCall" | "afterToolCall">;
 
 type ToolUpdateSink = (partialResult: AgentToolResult<any>) => Promise<void> | void;
 
@@ -752,9 +762,11 @@ async function prepareToolCall(
 		};
 	}
 
+	let validated = false;
 	try {
 		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
 		const validatedArgs = validateToolArguments(tool, preparedToolCall);
+		validated = true;
 		if (config.beforeToolCall) {
 			const beforeResult = await config.beforeToolCall(
 				{
@@ -791,6 +803,13 @@ async function prepareToolCall(
 			args: validatedArgs,
 		};
 	} catch (error) {
+		if (!validated && config.onInvalidToolCall) {
+			try {
+				config.onInvalidToolCall({ assistantMessage, toolCall });
+			} catch {
+				// Observation must not replace the original validation error.
+			}
+		}
 		return {
 			kind: "immediate",
 			result: createErrorToolResult(error instanceof Error ? error.message : String(error)),

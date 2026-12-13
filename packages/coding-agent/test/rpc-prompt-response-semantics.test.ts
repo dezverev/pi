@@ -417,6 +417,69 @@ describe("RPC prompt response semantics", () => {
 		},
 	);
 
+	it.each([undefined, "steer", "followUp"] as const)(
+		"preserves the owning run across delayed prompt auth (%s)",
+		async (behavior) => {
+			const { client, runtimeHost, cleanup } = await startRpcMode({ ...managed, launch: true });
+			const { session } = runtimeHost;
+			const auth = Promise.withResolvers<void>();
+			const worker = Promise.withResolvers<void>();
+			try {
+				const check = session.modelRuntime.checkAuth.bind(session.modelRuntime);
+				vi.spyOn(session.modelRuntime, "hasConfiguredAuth").mockReturnValueOnce(false);
+				const pending = vi.spyOn(session.modelRuntime, "checkAuth").mockImplementationOnce(async (provider) => {
+					await auth.promise;
+					return check(provider);
+				});
+				vi.spyOn(session.extensionRunner, "emitToolCall").mockImplementation(async (event) => {
+					if (event.toolName !== "sidetask") return;
+					await worker.promise;
+					return { block: true };
+				});
+				const starts = vi.spyOn(session.agent, "prompt");
+				const delayed = client.prompt("delayed", undefined, behavior);
+				await vi.waitFor(() => expect(pending).toHaveBeenCalledOnce());
+				expect(await client.prompt("delegate")).toBe("started");
+				await vi.waitFor(() =>
+					expect(session.listSubagentTasks()).toMatchObject([{ state: "running", required: true }]),
+				);
+				const [task] = session.subagentTaskManager!.list();
+				auth.resolve();
+				if (behavior) {
+					expect(await delayed).toBe("queued");
+					await vi.waitFor(() =>
+						expect(
+							session.messages.some((m) => m.role === "user" && JSON.stringify(m.content).includes("delayed")),
+						).toBe(true),
+					);
+				} else {
+					await expect(delayed).rejects.toThrow(/already processing/);
+				}
+				expect(starts).toHaveBeenCalledOnce();
+				expect(session.isIdle).toBe(false);
+				const abort = client.abort();
+				await vi.waitFor(() => expect(session.listSubagentTasks()[0].state).toBe("draining"));
+				worker.resolve();
+				await abort;
+				await session.waitForIdle();
+				expect(session.listSubagentTasks()[0].state).toBe("cancelled");
+				const lines = parseOutputLines(rpcIo.outputLines);
+				expect(lines.filter((e) => e.command === "prompt")).toHaveLength(2);
+				expect(lines.filter((e) => e.type === "task_run_outcome" || e.type === "agent_settled")).toMatchObject([
+					{ type: "task_run_outcome", runId: task.runId, outcome: "aborted", ids: [task.id] },
+					{ type: "agent_settled", aborted: true },
+				]);
+				expect(await client.prompt("fresh")).toBe("started");
+				await session.waitForIdle();
+				expect(starts).toHaveBeenCalledTimes(2);
+			} finally {
+				auth.resolve();
+				worker.resolve();
+				await cleanup();
+			}
+		},
+	);
+
 	it("reports a required model launch failure before settlement without a second prompt response", async () => {
 		const { client, runtimeHost, cleanup } = await startRpcMode({ ...managed, launch: true });
 		try {
