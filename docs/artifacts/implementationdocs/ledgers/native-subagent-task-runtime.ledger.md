@@ -321,3 +321,62 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:4c37cd0f-b428-4a74-98c4-e064484515ee:final:93% -->
 2026-12-13 04:48 UTC — Completed managed foreground cancellation. HF_TOKEN unset: from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/subagent-task-manager.test.ts test/suite/agent-session-subagents.test.ts` again passed 126, skipped 1. Root `npm run check` passed. Fake-clock timeout, rejected late success, faux nested implementation, partial vetting and legacy fixtures verified; no live provider or online builds. Seven files above and ledger only. No deviations, remaining work or blockers for this piece.
+
+## Stage 1 review repair — managed receipt observers
+
+<!-- implementationsubagent-confidence:7e822ef4-e3d9-4ac6-8cb5-b2f303862cc2:initial:92% -->
+2026-12-13 04:49 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Separate append and emit seams plus real root and nested fixtures support focused observer and persistence checks. No blockers.
+
+<!-- implementationsubagent-confidence:7e822ef4-e3d9-4ac6-8cb5-b2f303862cc2:milestone-1:92% -->
+2026-12-13 04:50 UTC — `packages/coding-agent/src/core/agent-session.ts` isolates managed usage listeners only after append. `test/suite/agent-session-subagents.test.ts` adds root and nested throw/rejection coverage alongside sticky failure cases. Ready for focused checks.
+
+<!-- implementationsubagent-confidence:7e822ef4-e3d9-4ac6-8cb5-b2f303862cc2:milestone-2:94% -->
+2026-12-13 04:50 UTC — Requested HF_TOKEN-unset agent-session-subagents Vitest suite passed 111, skipped 1. Real sessions confirmed continued notification and sticky append errors. Root check next.
+
+<!-- implementationsubagent-confidence:7e822ef4-e3d9-4ac6-8cb5-b2f303862cc2:final:94% -->
+2026-12-13 04:50 UTC — Completed. Root `npm run check` passed; Biome formatted the suite. Managed root and nested receipt paths exercised with faux transport, legacy fixture passed; legacy throw semantics preserved by unchanged direct invocation. Only source, suite and ledger above changed. No deviations, remaining work or blockers.
+
+## Stage 1 review repair — worker dispatch scope
+
+<!-- implementationsubagent-confidence:f83ed458-9414-459a-96e3-5e40490341b9:initial:79% -->
+2026-12-13 04:52:32 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Two independently shippable outcomes: admission-to-send model/effort binding (`foreground.ts`, `child.ts`, SDK stream) and registration-time nested role permission parity (`agent-session.ts:4318–4328`). The latter changes the child tool set independently of transport and needs distinct before/after reload checks. Stopped under single-piece rule.
+
+<!-- implementationsubagent-confidence:f83ed458-9414-459a-96e3-5e40490341b9:final:79% -->
+2026-12-13 04:52:32 UTC — Needs decomposition. Ledger only; no implementation or tests run. Request separate dispatch binding and frozen permission assignments, each with the supplied suite and root check. Both remain pending; no other blockers or deviations.
+
+## Stage 1 review repair — managed worker profile binding
+
+<!-- implementationsubagent-confidence:3944e264-c6b9-4ece-8383-aec15655b475:initial:88% -->
+2026-12-13 04:54 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Worker runtime and queue seams support binding before extension changes, comparing prepared requests and testing real faux calls and queued changes. No permission work or blockers.
+
+<!-- implementationsubagent-confidence:3944e264-c6b9-4ece-8383-aec15655b475:milestone-1:86% -->
+2026-12-13 04:57 UTC — `packages/coding-agent/src/core/{model-runtime,subagents/{child,foreground,profile,task-manager}}.ts`: wired queued automatic resolution, single-use role runtime transfer and post-header/pre-provider guard for managed workers. Next test actual extension model and effort switches, queue cancellation and unchanged legacy.
+
+<!-- implementationsubagent-confidence:3944e264-c6b9-4ece-8383-aec15655b475:milestone-2:86% -->
+2026-12-13 04:58 UTC — Added worker hooks and automatic admission tests to `packages/coding-agent/test/suite/agent-session-subagents.test.ts`, using faux requests and simulated availability change. Ready for focused checks.
+
+<!-- implementationsubagent-confidence:3944e264-c6b9-4ece-8383-aec15655b475:milestone-3:91% -->
+2026-12-13 04:58 UTC — Supplied suite 121 passed, 1 skipped; root check passed and formatted six files. Next exercise mismatched prepared requests with unchanged session state, harden callback admission against synchronous throws and rerun.
+
+<!-- implementationsubagent-confidence:3944e264-c6b9-4ece-8383-aec15655b475:milestone-4:91% -->
+2026-12-13 04:59 UTC — Added isolated request model and reasoning mismatch probes and async callback capture. Ready for final root and focused checks.
+
+<!-- implementationsubagent-confidence:3944e264-c6b9-4ece-8383-aec15655b475:final:93% -->
+2026-12-13 05:00 UTC — Completed managed worker profile repair. Root `env -u HF_TOKEN npm run check` passed (formatted suite); from `packages/coding-agent` `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-subagents.test.ts` passed 123, skipped 1. Faux provider requests confirm session-start and later switch prevention, second-turn and prepared-request drift denial, automatic fallback, queue cancellation and legacy switching. Five core files, suite and ledger above only. No blockers or deviations. Checks concern worker model/effort selection and simple-stream dispatch, not arbitrary custom wire payloads or live providers. Permission repair remains separate.
+
+## Stage 1 review repair — specialist registration parity
+
+<!-- implementationsubagent-confidence:bf2eeea2-b339-4f93-81f2-c5bafdc42fd3:initial:92% -->
+2026-12-13 05:01 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Shared environment and existing permission fixtures support bounded parity changes and supplied checks. No blockers.
+
+<!-- implementationsubagent-confidence:bf2eeea2-b339-4f93-81f2-c5bafdc42fd3:milestone-1:92% -->
+2026-12-13 05:02 UTC — `packages/coding-agent/src/core/agent-session.ts` uses registered flags in both modes without changing callable/exclusion guards. `test/suite/agent-session-subagents.test.ts` exercises saved changes before nested calls and reload. Ready for checks.
+
+<!-- implementationsubagent-confidence:bf2eeea2-b339-4f93-81f2-c5bafdc42fd3:milestone-2:93% -->
+2026-12-13 05:02 UTC — Supplied Vitest passed 124, skipped 1 including queued callable denial and both nested role calls. Add explicit managed scout hard exclusion alongside legacy then repeat suite and root check.
+
+<!-- implementationsubagent-confidence:bf2eeea2-b339-4f93-81f2-c5bafdc42fd3:milestone-3:93% -->
+2026-12-13 05:02 UTC — Added managed debugger exclusion fixture using the same declared tool assertions as legacy. Ready for final checks.
+
+<!-- implementationsubagent-confidence:bf2eeea2-b339-4f93-81f2-c5bafdc42fd3:final:94% -->
+2026-12-13 05:02 UTC — Completed. HF_TOKEN unset: root `npm run check` passed (Biome formatted one file); from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-subagents.test.ts` passed 125, skipped 1. Faux nested calls, reload registration/guidance, hard exclusions and queued revocation verified. Only source, suite and ledger above changed. No deviations, remaining work or blockers.

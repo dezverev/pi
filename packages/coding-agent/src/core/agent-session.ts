@@ -1212,9 +1212,18 @@ export class AgentSession {
 	}
 
 	/** Emit an event to all listeners */
-	private _emit(event: AgentSessionEvent): void {
+	private _emit(event: AgentSessionEvent, isolateObservers = false): void {
 		for (const l of this._eventListeners) {
-			l(event);
+			if (!isolateObservers) {
+				l(event);
+				continue;
+			}
+			// An observer cannot undo a committed receipt or prevent its delivery to others.
+			try {
+				void Promise.resolve(l(event)).catch(() => {});
+			} catch {
+				// Synchronous observer failure.
+			}
 		}
 	}
 
@@ -4311,12 +4320,8 @@ export class AgentSession {
 			this._foreground = this._taskManager ? new ForegroundDispatch() : undefined;
 			const environment = (): ChildEnvironment => ({
 				agentDir: this._subagentAgentDir,
-				allowImplementationDebugging:
-					allowImplementationDebugging &&
-					(!this._foreground || this.settingsManager.getAllowImplementationDebugging()),
-				allowReadSubagent:
-					!this._unloadedSubagents.has("readsubagent") &&
-					(!this._foreground || this.settingsManager.getUseReadSubagent()),
+				allowImplementationDebugging,
+				allowReadSubagent: !this._unloadedSubagents.has("readsubagent"),
 				excludedTools: this._excludedToolNames,
 				rustSymbols: this.rustSymbols,
 				taskContext: this.workerTaskContext,
@@ -4992,7 +4997,7 @@ export class AgentSession {
 
 	private _appendUsage({ kind, provider, model, usage, note }: UsageRecord): void {
 		const entry = this.sessionManager.appendUsage(kind, provider, model, usage, note);
-		this._emit({ type: "entry_appended", entry });
+		this._emit({ type: "entry_appended", entry }, !!(this._taskManager || this.workerTaskContext));
 	}
 
 	/**

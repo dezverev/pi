@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { type Api, type AssistantMessage, contentText, type ImageContent, type Model } from "@earendil-works/pi-ai";
+import { clampThinkingLevel } from "@earendil-works/pi-ai/compat";
+import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
 import type { AppendUsageHandler } from "../extensions/index.ts";
 import { emitSessionShutdownEvent } from "../extensions/runner.ts";
 import {
@@ -10,6 +12,7 @@ import {
 	LIST_MCP_RESOURCES_TOOL,
 	READ_MCP_RESOURCE_TOOL,
 } from "../mcp-servers.ts";
+import type { ModelRuntime } from "../model-runtime.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
 import type { SettingsManager } from "../settings-manager.ts";
@@ -25,6 +28,7 @@ import type { TaskContext } from "./task-manager.ts";
 export interface ChildEnvironment {
 	taskContext?: TaskContext;
 	checkProfile?: (model: string, thinking: string) => void;
+	takeQueuedRuntime?: () => ModelRuntime | undefined;
 	allowImplementationDebugging?: boolean;
 	allowReadSubagent: boolean;
 	excludedTools?: readonly string[];
@@ -194,6 +198,7 @@ async function executeChild(
 			{
 				...profile,
 				instructions,
+				queuedRuntime: environment.takeQueuedRuntime?.(),
 				onRuntimeCreated: cleanup
 					? (runtime) => {
 							cleanup.flush = () => runtime.settleCredentialWrites();
@@ -211,7 +216,10 @@ async function executeChild(
 			readProjectModel(environment.cwd, task.name),
 			environment.model,
 		);
-		activity.selectModel(`${model.provider}/${model.id}`);
+		const reference = `${model.provider}/${model.id}`;
+		const expected = cleanup ? workerThinking(model, settingsManager) : undefined;
+		if (expected) environment.checkProfile?.(reference, expected);
+		activity.selectModel(reference);
 		onProgress?.(activity.snapshot());
 		if (task.images && (environment.blockImages || settingsManager.getBlockImages())) {
 			throw new Error("Images are blocked by Pi settings; no visual review was performed.");
@@ -251,6 +259,7 @@ async function executeChild(
 			cleanup.manager = sessionManager;
 			signal.throwIfAborted();
 		}
+		const { provider, id } = model;
 		const { session } = await createAgentSession({
 			subagentHost: "worker",
 			workerTaskContext: environment.taskContext,
@@ -264,7 +273,16 @@ async function executeChild(
 			tools,
 			excludeTools,
 		});
+		const checkSession = () => {
+			if (session.model?.provider !== provider || session.model.id !== id || session.thinkingLevel !== expected)
+				throw new Error(`${task.name} worker profile changed after admission`);
+		};
 		if (cleanup) {
+			modelRuntime.guardWorkerRequests((request, thinking) => {
+				checkSession();
+				if (request.provider !== provider || request.id !== id || thinking !== expected)
+					throw new Error(`${task.name} request profile changed after admission`);
+			});
 			cleanup.dispose = () => session.dispose();
 			cleanup.drain = () => session.drainWorkerUsage();
 			cleanup.shutdown = () =>
@@ -314,7 +332,7 @@ async function executeChild(
 				session.getCallableToolNames().length === 0 &&
 				loader.getAgentsFiles().agentsFiles.length === 0 &&
 				loader.getExtensions().extensions.every((extension) => extension.path.startsWith("builtin:"));
-			environment.checkProfile?.(`${model.provider}/${model.id}`, session.thinkingLevel);
+			if (cleanup) checkSession();
 			await session.prompt(task.prompt, {
 				expandPromptTemplates: false,
 				images: task.images,
@@ -382,7 +400,16 @@ function readProjectModel(cwd: string, name: SubagentName): ReturnType<typeof re
 	}
 }
 
-function selectModel(
+export function workerThinking(model: Model<Api>, settings: SettingsManager) {
+	return clampThinkingLevel(
+		model,
+		settings.getModelThinkingLevel(model.provider, model.id) ??
+			settings.getDefaultThinkingLevel() ??
+			DEFAULT_THINKING_LEVEL,
+	);
+}
+
+export function selectModel(
 	name: SubagentName,
 	available: readonly Model<Api>[],
 	settings: SettingsManager,

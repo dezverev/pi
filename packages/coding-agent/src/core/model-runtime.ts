@@ -744,6 +744,14 @@ export class ModelRuntime implements Models {
 		return this.stream(model, context, options).result();
 	}
 
+	private workerGuard?: (model: Model<Api>, thinking: string) => void;
+
+	/** A managed worker owns its runtime exclusively. Revalidate after async auth/header hooks. */
+	guardWorkerRequests(check: (model: Model<Api>, thinking: string) => void): void {
+		if (this.workerGuard) throw new Error("Worker profile already bound");
+		this.workerGuard = check;
+	}
+
 	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
 		if (isVirtualModel(model)) {
@@ -776,7 +784,20 @@ export class ModelRuntime implements Models {
 			async () => {
 				assertChatModel(model);
 				const prepared = await this.prepareRequest(model, options);
-				return prepared.provider.streamSimple(prepared.model, transcript, prepared.options as SimpleStreamOptions);
+				const request = prepared.options as SimpleStreamOptions;
+				const guard = this.workerGuard;
+				if (guard) {
+					const check = () => guard(prepared.model, request.reasoning ?? "off");
+					check();
+					const onPayload = request.onPayload;
+					if (onPayload)
+						request.onPayload = async (...args) => {
+							const payload = await onPayload(...args);
+							check();
+							return payload;
+						};
+				}
+				return prepared.provider.streamSimple(prepared.model, transcript, request);
 			},
 			undefined,
 			options?.signal,

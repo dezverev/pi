@@ -332,6 +332,37 @@ describe("built-in subagents", () => {
 		}
 	});
 
+	function observeReceipts(session: AgentSession, deliveries: string[]) {
+		session.subscribe((event) => {
+			if (event.type !== "entry_appended" || event.entry.type !== "usage") return;
+			deliveries.push("throw");
+			throw new Error("sync observer");
+		});
+		session.subscribe(async (event) => {
+			if (event.type !== "entry_appended" || event.entry.type !== "usage") return;
+			deliveries.push("reject");
+			throw new Error("async observer");
+		});
+		session.subscribe((event) => {
+			if (event.type === "entry_appended" && event.entry.type === "usage") deliveries.push(event.entry.model);
+		});
+	}
+
+	test("managed receipt observer failures do not fail the scout or starve later subscribers", async () => {
+		const run = await start({ mode: "managed" });
+		const deliveries: string[] = [];
+		observeReceipts(run.session, deliveries);
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Locate config" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("See config.ts"),
+			fauxAssistantMessage("done"),
+		]);
+		await run.session.prompt("Find config");
+		expect(deliveries).toEqual(["throw", "reject", "scout"]);
+		expect(run.session.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(1);
+		expect(run.session.subagentTaskManager?.list()).toMatchObject([{ state: "completed" }]);
+	});
+
 	test("managed scout fails on ambiguous accounting without replaying the worker or transfer", async () => {
 		const run = await start({ mode: "managed" });
 		const sm = run.session.sessionManager;
@@ -361,56 +392,188 @@ describe("built-in subagents", () => {
 		]);
 	});
 
-	test.each(["permission", "model", "project", "thinking", "tools", "auth", "store"])(
-		"managed queued scout rejects changed %s without launching a child",
+	test.each([
+		["managed", "session_start", "model"],
+		["managed", "session_start", "thinking"],
+		["managed", "before_agent_start", "model"],
+		["managed", "before_provider_headers", "thinking"],
+		["managed", "context", "second"],
+		["legacy", "session_start", "model"],
+		["legacy", "session_start", "thinking"],
+	] as const)("%s worker %s switching %s checks actual requests", async (mode, event, change) => {
+		const directory = join(profile("readsubagent", "scout", { defaultThinkingLevel: "low" }), "extensions");
+		mkdirSync(directory);
+		writeFileSync(
+			join(directory, "switch.ts"),
+			`export default function(pi) {
+			let calls = 0;
+			pi.on('${event}', async (_, ctx) => {
+				${change === "second" ? "if (++calls < 2) return;" : ""}
+				${change === "model" ? "await pi.setModel(ctx.modelRegistry.find('faux', 'vetter'));" : "pi.setThinkingLevel('high');"}
+			});
+		}`,
+		);
+		const run = await start({ mode });
+		const sent: string[] = [];
+		run.setResponses([
+			(_context, options, _index, model) => {
+				sent.push(`${model.provider}/${model.id}:${options?.reasoning ?? "off"}`);
+				return change === "second"
+					? fauxAssistantMessage([fauxToolCall("ls", {})], { stopReason: "toolUse" })
+					: fauxAssistantMessage("report");
+			},
+			() => {
+				sent.push("unexpected second request");
+				return fauxAssistantMessage("report");
+			},
+		]);
+		const scout = run.session.agent.state.tools.find((t) => t.name === "readsubagent")!;
+		const result = await scout.execute("switch", { question: "Locate config" });
+		if (mode === "legacy") {
+			expect(sent).toEqual([change === "model" ? "faux/vetter:off" : "faux/scout:high"]);
+		} else {
+			expect(sent).toEqual(change === "second" ? ["faux/scout:low"] : []);
+			expect(JSON.stringify(result)).toContain("profile changed after admission");
+			expect(run.session.subagentTaskManager!.list()[0].state).toBe("failed");
+		}
+	});
+
+	test.each(["model", "reasoning"])(
+		"managed worker rejects isolated request %s drift despite unchanged session",
 		async (change) => {
+			profile("readsubagent", "scout", { defaultThinkingLevel: "low" });
 			const run = await start({ mode: "managed" });
-			const manager = run.session.subagentTaskManager!;
-			const release = Promise.withResolvers<void>();
-			const hold = manager.foreground({
-				owner: manager.owner,
-				runId: "hold",
-				callId: "hold",
-				turnId: "hold",
-				role: "readsubagent",
-				model: "hold",
-				thinking: "off",
-				title: "hold",
-				cwd: root,
-				recheck() {},
-				async execute() {
-					await release.promise;
-					return { state: "completed", value: null };
-				},
-			});
-			const scout = run.session.agent.state.tools.find((t) => t.name === "readsubagent")!;
-			const call = scout.execute("queued", { question: "Locate config" });
-			expect(manager.list().find((t) => t.callId === "queued")).toMatchObject({
-				state: "queued",
-				model: "faux/scout",
-			});
-			if (change === "permission") run.session.setActiveToolsByName(["read"]);
-			if (change === "model") profile("readsubagent", "vetter");
-			if (change === "project") {
-				mkdirSync(join(root, ".zzpi", "subagents"), { recursive: true });
-				writeFileSync(
-					join(root, ".zzpi", "subagents", "readsubagent.json"),
-					JSON.stringify({ provider: "faux", model: "vetter" }),
+			const sent = vi.fn(() => fauxAssistantMessage("unexpected report"));
+			run.setResponses([sent]);
+			const stream = ModelRuntime.prototype.streamSimple;
+			const spy = vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation(function (
+				this: ModelRuntime,
+				model,
+				context,
+				options,
+			) {
+				return stream.call(
+					this,
+					change === "model" ? { ...model, id: "vetter" } : model,
+					context,
+					change === "reasoning" ? { ...options, reasoning: "high" } : options,
 				);
+			});
+			try {
+				const scout = run.session.agent.state.tools.find((t) => t.name === "readsubagent")!;
+				const result = await scout.execute("drift", { question: "Locate config" });
+				expect(JSON.stringify(result)).toContain("request profile changed after admission");
+				expect(sent).not.toHaveBeenCalled();
+			} finally {
+				spy.mockRestore();
 			}
-			if (change === "thinking") profile("readsubagent", "scout", { defaultThinkingLevel: "high" });
-			if (change === "tools") profile("readsubagent", "scout", { defaultTools: ["+bash"] });
-			if (change === "auth" || change === "store")
-				writeFileSync(
-					join(agentDir, change === "auth" ? "auth.json" : "models-store.json"),
-					JSON.stringify({ changed: true }),
-				);
-			release.resolve();
-			await hold.completion;
-			await expect(call).rejects.toThrow(/no longer callable|profile changed/);
-			expect(manager.list().find((t) => t.callId === "queued")).toMatchObject({ state: "failed", childCount: 0 });
 		},
 	);
+
+	test.each([
+		"automatic",
+		"automatic drift",
+		"automatic cancel",
+		"permission",
+		"model",
+		"project",
+		"thinking",
+		"tools",
+		"auth",
+		"store",
+	])("managed queued scout validates admission binding: %s", async (change) => {
+		const run = await start({ mode: "managed" });
+		const manager = run.session.subagentTaskManager!;
+		const release = Promise.withResolvers<void>();
+		const hold = manager.foreground({
+			owner: manager.owner,
+			runId: "hold",
+			callId: "hold",
+			turnId: "hold",
+			role: "readsubagent",
+			model: "hold",
+			thinking: "off",
+			title: "hold",
+			cwd: root,
+			recheck() {},
+			async execute() {
+				await release.promise;
+				return { state: "completed", value: null };
+			},
+		});
+		const scout = run.session.agent.state.tools.find((t) => t.name === "readsubagent")!;
+		const automatic = change.startsWith("automatic");
+		if (automatic) writeFileSync(join(agentDir, "subagents", "readsubagent", "settings.json"), "{}");
+		const call = scout.execute("queued", { question: "Locate config" });
+		expect(manager.list().find((t) => t.callId === "queued")).toMatchObject({
+			state: "queued",
+			model: automatic ? "automatic" : "faux/scout",
+		});
+		if (automatic) {
+			const sent: string[] = [];
+			run.setResponses([
+				(_context, options, _index, model) => {
+					sent.push(`${model.provider}/${model.id}:${options?.reasoning ?? "off"}`);
+					return fauxAssistantMessage("report");
+				},
+			]);
+			const queued = manager.list().find((t) => t.callId === "queued")!;
+			if (change === "automatic cancel") {
+				manager.cancel(queued.id);
+				await expect(call).rejects.toThrow(/cancelled/);
+			} else {
+				await vi.waitFor(() =>
+					expect(manager.status(queued.id)).toMatchObject({
+						model: "faux/parent",
+						thinking: "off",
+						state: "queued",
+					}),
+				);
+			}
+			const snapshot = ModelRuntime.prototype.getAvailableSnapshot;
+			const spy = vi.spyOn(ModelRuntime.prototype, "getAvailableSnapshot").mockImplementation(function (
+				this: ModelRuntime,
+			) {
+				const models = snapshot.call(this);
+				return change === "automatic drift"
+					? [{ ...run.getModel(), provider: "openai", id: "gpt-6.2-sol" }, ...models]
+					: models;
+			});
+			try {
+				release.resolve();
+				await hold.completion;
+				if (change !== "automatic cancel") {
+					const result = await call;
+					if (change === "automatic drift")
+						expect(JSON.stringify(result)).toContain("profile changed after admission");
+				}
+				expect(sent).toEqual(change === "automatic" ? ["faux/parent:off"] : []);
+			} finally {
+				spy.mockRestore();
+			}
+			return;
+		}
+		if (change === "permission") run.session.setActiveToolsByName(["read"]);
+		if (change === "model") profile("readsubagent", "vetter");
+		if (change === "project") {
+			mkdirSync(join(root, ".zzpi", "subagents"), { recursive: true });
+			writeFileSync(
+				join(root, ".zzpi", "subagents", "readsubagent.json"),
+				JSON.stringify({ provider: "faux", model: "vetter" }),
+			);
+		}
+		if (change === "thinking") profile("readsubagent", "scout", { defaultThinkingLevel: "high" });
+		if (change === "tools") profile("readsubagent", "scout", { defaultTools: ["+bash"] });
+		if (change === "auth" || change === "store")
+			writeFileSync(
+				join(agentDir, change === "auth" ? "auth.json" : "models-store.json"),
+				JSON.stringify({ changed: true }),
+			);
+		release.resolve();
+		await hold.completion;
+		await expect(call).rejects.toThrow(/no longer callable|profile changed/);
+		expect(manager.list().find((t) => t.callId === "queued")).toMatchObject({ state: "failed", childCount: 0 });
+	});
 
 	test("managed admission keys follow issuing messages and navigation and reload use the current owner", async () => {
 		const run = await start({ mode: "managed" });
@@ -586,6 +749,9 @@ describe("built-in subagents", () => {
 		setKeybindings(new KeybindingsManager());
 		const definition = run.session.getToolDefinition(name);
 		if (!definition) throw new Error("Missing debugger tool");
+		// The registered debugger retains its scout until the next generation.
+		run.session.settingsManager.setUseReadSubagent(false);
+		expect(run.session.getToolDefinition("readsubagent")).toBeDefined();
 		expect(definition.parameters).toMatchObject({
 			additionalProperties: false,
 			required: ["task", "evidence"],
@@ -705,17 +871,34 @@ describe("built-in subagents", () => {
 		card.updateResult(result, false);
 		expect(render()).toContain("completed · faux/vetter");
 		expect(render()).not.toContain(args.evidence);
+		await run.session.reload();
+		expect(run.session.getToolDefinition("readsubagent")).toBeUndefined();
 	});
 
 	test.each([
-		{ useReadSubagent: false, excludeTools: ["bash"], emptySystemPrompt: true },
-		{ useReadSubagent: true, excludeTools: ["bash", "readsubagent"], emptySystemPrompt: false },
+		{ mode: "legacy" as const, useReadSubagent: false, excludeTools: ["bash"], emptySystemPrompt: true },
+		{
+			mode: "legacy" as const,
+			useReadSubagent: true,
+			excludeTools: ["bash", "readsubagent"],
+			emptySystemPrompt: false,
+		},
+		{
+			mode: "managed" as const,
+			useReadSubagent: true,
+			excludeTools: ["bash", "readsubagent"],
+			emptySystemPrompt: false,
+		},
 	])(
 		"respects the parent scout and shell restrictions for the debugger: %j",
-		async ({ useReadSubagent, excludeTools, emptySystemPrompt }) => {
+		async ({ mode, useReadSubagent, excludeTools, emptySystemPrompt }) => {
 			const name = "debuggersubagent";
 			if (emptySystemPrompt) writeFileSync(join(agentDir, "subagents", name, "SYSTEM.md"), "");
-			const run = await start({ settingsManager: SettingsManager.inMemory({ useReadSubagent }), excludeTools });
+			const run = await start({
+				mode,
+				settingsManager: SettingsManager.inMemory({ useReadSubagent }),
+				excludeTools,
+			});
 			const requests: TranscriptContext[] = [];
 			run.setResponses([
 				fauxAssistantMessage(
@@ -1023,7 +1206,7 @@ describe("built-in subagents", () => {
 		);
 	});
 
-	test("an opted-in worker consults the debugger, fixes and rechecks in the same session", async () => {
+	bothModes("%s opted-in worker consults the debugger, fixes and rechecks in the same session", async (mode) => {
 		const name = "implementationsubagent";
 		const ledger = `${IMPLEMENTATION_DOC_ROOT}/ledgers/nested/export.ledger.md`;
 		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
@@ -1037,6 +1220,7 @@ describe("built-in subagents", () => {
 			defaultTools: ["+edit", "+write", "+debuggersubagent", "+implementationsubagent", "+vettingagents"],
 		});
 		const run = await start({
+			mode,
 			settingsManager: SettingsManager.create(root, agentDir),
 			tools: [name],
 			excludeTools: ["gr*p"],
@@ -1793,6 +1977,26 @@ describe("built-in subagents", () => {
 			recordChildUsage(entries.getEntries(), "readsubagent", append, receipts);
 			expect(receipts).toMatchObject({ totals: { cost: 0, input: 0, output: 0 } });
 			expect(append).not.toHaveBeenCalled();
+		});
+
+		test("isolates receipt observers on the managed debugger receiving nested scout usage", async () => {
+			const deliveries: string[] = [];
+			const subscribe = AgentSession.prototype.subscribe;
+			vi.spyOn(AgentSession.prototype, "subscribe").mockImplementationOnce(function (this: AgentSession, listener) {
+				observeReceipts(this, deliveries);
+				return subscribe.call(this, listener);
+			});
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Locate source" })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("Source"),
+				fauxAssistantMessage("Diagnosis"),
+			]);
+			const run = launch("debuggersubagent");
+			expect(await run.completion).toMatchObject({ state: "completed" });
+			expect(deliveries).toEqual(["throw", "reject", "scout"]);
+			expect(run.attempts.sort()).toEqual(["scout", "vetter"]);
 		});
 
 		test("keeps nested accounting failure sticky even if the debugger returns success", async () => {

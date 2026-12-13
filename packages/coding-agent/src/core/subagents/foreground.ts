@@ -3,11 +3,12 @@ import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
 import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
+import type { ModelRuntime } from "../model-runtime.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
 import type { ToolDef } from "../tools/index.ts";
-import type { ChildEnvironment } from "./child.ts";
+import { type ChildEnvironment, selectModel, workerThinking } from "./child.ts";
 import { type SubagentName, subagentName } from "./names.ts";
-import { createSubagentSettings, profileFile } from "./profile.ts";
+import { createRoleRuntime, createSubagentSettings, getSubagentModels, profileFile } from "./profile.ts";
 import { readProjectSubagentModel } from "./project-model.ts";
 import type { SubagentTaskManager } from "./task-manager.ts";
 import { createSubagentTools } from "./tools.ts";
@@ -108,6 +109,8 @@ export class ForegroundDispatch {
 					if (selection(role, cwd, environment()).key !== key)
 						throw new Error(`${role} profile changed after admission`);
 				};
+				let queuedRuntime: ModelRuntime | undefined;
+				let bound: { model: string; thinking: string } | undefined;
 				const { completion } = manager.foreground({
 					owner: manager.owner,
 					runId: this.runId,
@@ -122,19 +125,54 @@ export class ForegroundDispatch {
 					cwd,
 					signal,
 					recheck,
+					// Use the actual role registry, not the parent's availability or an assumed fallback.
+					// Do not load worker extensions while waiting for a slot.
+					bindQueuedProfile:
+						model === "automatic" || model.includes("*")
+							? async (signal) => {
+									const profile = { name: role, cwd, parentAgentDir: env.agentDir, signal };
+									const settings = createSubagentSettings(profile);
+									try {
+										const runtime = await createRoleRuntime({
+											...profile,
+											onRuntimeCreated(runtime) {
+												queuedRuntime = runtime;
+											},
+										});
+										recheck();
+										const selected = selectModel(
+											role,
+											getSubagentModels(role, runtime),
+											settings,
+											readProjectSubagentModel(env.cwd, role),
+											env.model,
+										);
+										bound = {
+											model: `${selected.provider}/${selected.id}`,
+											thinking: workerThinking(selected, settings),
+										};
+										return bound;
+									} finally {
+										await queuedRuntime?.settleCredentialWrites();
+									}
+								}
+							: undefined,
 					execute: async (taskContext, token) => {
-						let resolved: string | undefined;
 						const invocation: ChildEnvironment = {
 							...env,
 							taskContext,
+							takeQueuedRuntime() {
+								const runtime = queuedRuntime;
+								queuedRuntime = undefined;
+								return runtime;
+							},
 							checkProfile(actual, level) {
 								recheck();
 								if (model !== "automatic" && !model.includes("*") && actual !== model)
 									throw new Error(`${role} resolved a different model after admission`);
-								const reference = `${actual}:${level}`;
-								if (resolved && resolved !== reference)
-									throw new Error(`${role} profile changed between lenses`);
-								resolved = reference;
+								if (bound && (bound.model !== actual || bound.thinking !== level))
+									throw new Error(`${role} profile changed after admission`);
+								bound ??= { model: actual, thinking: level };
 								taskContext.selectProfile?.(actual, level);
 							},
 						};

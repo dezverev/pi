@@ -23,6 +23,7 @@ interface SubagentProfileOptions {
 	instructions?: string;
 	signal?: AbortSignal;
 	onRuntimeCreated?: (runtime: ModelRuntime) => void;
+	queuedRuntime?: ModelRuntime;
 }
 
 export interface SubagentModelChoice {
@@ -136,19 +137,28 @@ export function createSubagentSettings(options: SubagentProfileOptions): Setting
 	return SettingsManager.create(options.cwd, profileDir(options), { projectTrusted: false });
 }
 
+export function createRoleRuntime(options: SubagentProfileOptions) {
+	const agentDir = profileDir(options);
+	return ModelRuntime.create({
+		onRuntimeCreated: options.onRuntimeCreated,
+		authPath: profileFile(agentDir, options.parentAgentDir, "auth.json"),
+		modelsPath: profileFile(agentDir, options.parentAgentDir, "models.json"),
+		signal: options.signal,
+	});
+}
+
 /** Load the same trusted role resources and credentials for model selection and child execution. */
 export async function loadSubagentProfile(
 	options: SubagentProfileOptions,
 	settingsManager = createSubagentSettings(options),
 ) {
-	const { name, cwd, parentAgentDir, instructions, signal } = options;
+	const { name, cwd, instructions, signal } = options;
 	const agentDir = profileDir(options);
-	const modelRuntime = await ModelRuntime.create({
-		onRuntimeCreated: options.onRuntimeCreated,
-		authPath: profileFile(agentDir, parentAgentDir, "auth.json"),
-		modelsPath: profileFile(agentDir, parentAgentDir, "models.json"),
-		signal,
-	});
+	const modelRuntime = options.queuedRuntime ?? (await createRoleRuntime(options));
+	if (options.queuedRuntime) {
+		options.onRuntimeCreated?.(modelRuntime);
+		await modelRuntime.refresh({ allowNetwork: false, signal });
+	}
 	// An explicitly selected codemode keeps its normal capabilities. The scout default is only for batching tools.
 	const scoutBatching =
 		name === "readsubagent" && !createToolNameMatcher(settingsManager.getDefaultTools([]) ?? [])("codemode");

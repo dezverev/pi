@@ -106,6 +106,8 @@ export interface ImplementationLease {
 
 export interface TaskRequest<T> extends TaskIdentity {
 	signal?: AbortSignal;
+	/** Resolve ambiguous worker defaults on admission when dispatch must wait. */
+	bindQueuedProfile?(signal: AbortSignal): Promise<{ model: string; thinking: string }>;
 	/** Compare the frozen binding with current permissions/profile; throw on drift. */
 	recheck(binding: Readonly<TaskIdentity>, context: TaskContext): void | Promise<void>;
 	execute(context: TaskContext, implementationToken?: symbol): Promise<TaskResult<T>>;
@@ -116,6 +118,7 @@ type TaskCompletion<T> = Omit<TaskResult<T>, "state"> & { state: Terminal };
 interface Live {
 	status: TaskStatus;
 	controller: AbortController;
+	binding?: Promise<void>;
 	lease?: ImplementationLease;
 	timer?: ReturnType<typeof setTimeout>;
 	expires: number;
@@ -286,6 +289,18 @@ export class SubagentTaskManager {
 			job.resolve = (result) => resolve(result as TaskCompletion<T>);
 			job.reject = reject;
 		});
+		const bind = request.bindQueuedProfile;
+		if (bind && !job.lease && (this.free <= 0 || this.queue.length)) {
+			job.binding = (async () => {
+				const { model, thinking } = await bind(job.controller.signal);
+				if (job.stop) return;
+				job.status.model = model.slice(0, 256);
+				job.status.thinking = thinking.slice(0, 32);
+				this.publish(job.status);
+			})();
+			// Dispatch observes the rejection; queued cancellation must drain it too.
+			void job.binding.catch(() => {});
+		}
 		this.enqueue(job);
 		return { id: job.status.id, completion };
 	}
@@ -388,6 +403,7 @@ export class SubagentTaskManager {
 			expires: 0,
 			start: () =>
 				this.scope(job, id, async (context) => {
+					if (job.binding) await job.binding;
 					await recheck(binding, context);
 					if (Date.now() >= job.expires) this.stop(job, "timeout");
 					context.signal.throwIfAborted();
@@ -641,7 +657,13 @@ export class SubagentTaskManager {
 		if (job.status.state === "queued") {
 			const index = this.queue.indexOf(job);
 			if (index >= 0) this.queue.splice(index, 1);
-			this.finish(job, { state: "failed", value: null });
+			const finish = () => this.finish(job, { state: "failed", value: null });
+			if (job.binding) {
+				job.status.state = "draining";
+				this.publish(job.status);
+				job.controller.abort(new Error(reason));
+				void job.binding.then(finish, finish);
+			} else finish();
 		} else {
 			job.status.state = "draining";
 			job.status.reason = reason;
