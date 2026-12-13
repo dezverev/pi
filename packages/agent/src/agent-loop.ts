@@ -256,10 +256,16 @@ async function runLoop(
 			}
 
 			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
+			const { message, toolCalls, stopReason } = await streamAssistantResponse(
+				currentContext,
+				config,
+				signal,
+				emit,
+				streamFunction,
+			);
 			newMessages.push(message);
 
-			if (message.stopReason === "error" || message.stopReason === "aborted") {
+			if (stopReason === "error" || stopReason === "aborted") {
 				lastCompletedTurn = {
 					message,
 					toolResults: [],
@@ -272,9 +278,6 @@ async function runLoop(
 				return;
 			}
 
-			// Check for tool calls
-			const toolCalls = message.content.filter((c) => c.type === "toolCall");
-
 			const toolResults: ToolResultMessage[] = [];
 			let toolBatch: PrepareNextTurnContext["toolBatch"];
 			hasMoreToolCalls = false;
@@ -283,9 +286,9 @@ async function runLoop(
 				// every tool call in the message may carry truncated arguments. Fail
 				// them all instead of executing potentially borked calls.
 				const executedToolBatch =
-					message.stopReason === "length"
+					stopReason === "length"
 						? await failToolCallsFromTruncatedMessage(toolCalls, emit)
-						: await executeToolCalls(currentContext, message, config, signal, emit);
+						: await executeToolCalls(currentContext, message, toolCalls, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);
 				const { terminate, anyTermination, failed } = executedToolBatch;
 				toolBatch = { terminate, anyTermination, failed };
@@ -411,7 +414,7 @@ async function streamAssistantResponse(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
-): Promise<AssistantMessage> {
+): Promise<{ message: AssistantMessage; toolCalls: AgentToolCall[]; stopReason: AssistantMessage["stopReason"] }> {
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	if (config.transformContext) {
@@ -439,7 +442,10 @@ async function streamAssistantResponse(
 	let partialMessage: AssistantMessage | null = null;
 	let addedPartial = false;
 
-	for await (const event of response) {
+	// Providers can reuse partial blocks (including toolcall_end.toolCall) in the final message.
+	for await (const providerEvent of response) {
+		const event =
+			config.isolateToolCalls && "partial" in providerEvent ? structuredClone(providerEvent) : providerEvent;
 		switch (event.type) {
 			case "start":
 				partialMessage = event.partial;
@@ -469,31 +475,30 @@ async function streamAssistantResponse(
 				break;
 
 			case "done":
-			case "error": {
-				const finalMessage = await result();
-				if (addedPartial) {
-					context.messages[context.messages.length - 1] = finalMessage;
-				} else {
-					context.messages.push(finalMessage);
-				}
-				if (!addedPartial) {
-					await emit({ type: "message_start", message: { ...finalMessage } });
-				}
-				await emit({ type: "message_end", message: finalMessage });
-				return finalMessage;
-			}
+			case "error":
+				return await finish();
 		}
 	}
 
-	const finalMessage = await result();
-	if (addedPartial) {
-		context.messages[context.messages.length - 1] = finalMessage;
-	} else {
-		context.messages.push(finalMessage);
-		await emit({ type: "message_start", message: { ...finalMessage } });
+	return finish();
+
+	async function finish() {
+		const message = await result();
+		// Keep the issuer identity for provenance but capture the entire batch before
+		// even the first listener can rewrite a later call or append a new one.
+		const calls = () => message.content.filter((block) => block.type === "toolCall");
+		const snapshot = config.isolateToolCalls
+			? { toolCalls: structuredClone(calls()), stopReason: message.stopReason }
+			: undefined;
+		if (addedPartial) {
+			context.messages[context.messages.length - 1] = message;
+		} else {
+			context.messages.push(message);
+			await emit({ type: "message_start", message: { ...message } });
+		}
+		await emit({ type: "message_end", message });
+		return { message, ...(snapshot ?? { toolCalls: calls(), stopReason: message.stopReason }) };
 	}
-	await emit({ type: "message_end", message: finalMessage });
-	return finalMessage;
 }
 
 /**
@@ -536,11 +541,11 @@ async function failToolCallsFromTruncatedMessage(
 async function executeToolCalls(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
+	toolCalls: AgentToolCall[],
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
-	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
 	const hasSequentialToolCall = toolCalls.some(
 		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
 	);
@@ -557,6 +562,15 @@ type ExecutedToolCallBatch = {
 	failed: boolean;
 };
 
+function emitToolStart(toolCall: AgentToolCall, config: AgentLoopConfig, emit: AgentEventSink) {
+	return emit({
+		type: "tool_execution_start",
+		toolCallId: toolCall.id,
+		toolName: toolCall.name,
+		args: config.isolateToolCalls ? structuredClone(toolCall.arguments) : toolCall.arguments,
+	});
+}
+
 async function executeToolCallsSequential(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
@@ -570,13 +584,7 @@ async function executeToolCallsSequential(
 	const messages: ToolResultMessage[] = [];
 
 	for (const toolCall of toolCalls) {
-		await emit({
-			type: "tool_execution_start",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			args: toolCall.arguments,
-		});
-
+		await emitToolStart(toolCall, config, emit);
 		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
 		let finalized: FinalizedToolCallOutcome;
 		if (preparation.kind === "immediate") {
@@ -626,12 +634,7 @@ async function executeToolCallsParallel(
 	let anyTermination = false;
 
 	for (const toolCall of toolCalls) {
-		await emit({
-			type: "tool_execution_start",
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			args: toolCall.arguments,
-		});
+		await emitToolStart(toolCall, config, emit);
 
 		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
 		if (preparation.kind === "immediate") {

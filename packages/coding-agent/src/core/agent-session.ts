@@ -5461,6 +5461,7 @@ export class AgentSession {
 			const allowImplementationDebugging =
 				this._isAllowedTool("implementationsubagent") && this.settingsManager.getAllowImplementationDebugging();
 			this._foreground = this._taskManager ? createForegroundDispatch() : undefined;
+			this.agent.isolateToolCalls = !!this._foreground;
 			const environment = (): ChildEnvironment => ({
 				agentDir: this._subagentAgentDir,
 				allowImplementationDebugging,

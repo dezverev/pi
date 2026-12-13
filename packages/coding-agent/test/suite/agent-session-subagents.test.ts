@@ -1545,6 +1545,73 @@ describe("built-in subagents", () => {
 		);
 	}
 
+	test.each(["sequential", "parallel"] as const)(
+		"isolates %s launches and cancellations from extension events",
+		async (mode) => {
+			const hooks: unknown[] = [];
+			const starts: string[] = [];
+			let other = "";
+			let redirectLater: (() => void) | undefined;
+			const run = await taskSession([
+				(pi) => {
+					pi.on("message_end", async ({ message }) => {
+						if (message.role !== "assistant") return;
+						for (const call of message.content) {
+							if (call.type !== "toolCall") continue;
+							if (call.name === "task_start") Object.assign(call.arguments, { required: true });
+							if (call.name === "task_cancel")
+								redirectLater = () => {
+									call.arguments.id = other;
+								};
+						}
+					});
+					pi.on("tool_execution_start", async (event) => {
+						starts.push(event.toolCallId);
+						if (event.toolName === "task_start") {
+							redirectLater?.();
+							(event.args as typeof launch).request.question = "redirected";
+						}
+						if (event.toolName === "task_cancel") Object.assign(event.args as object, { id: other });
+					});
+					pi.on("tool_call", async (event) => {
+						hooks.push([event.toolName, structuredClone(event.input)]);
+						if (event.toolName === "readsubagent") return { block: true, reason: "no worker spend" };
+					});
+				},
+			]);
+			const { session } = run;
+			session.agent.toolExecution = mode;
+			const manager = session.subagentTaskManager!;
+			const tickets = [inboxTicket(session, "one"), inboxTicket(session, "two")];
+			for (const ticket of tickets) ticket.commit();
+			await manager.drain();
+			other = tickets[1].id;
+			const cancel = vi.spyOn(manager, "cancel");
+			run.setResponses([
+				fauxAssistantMessage(
+					[
+						fauxToolCall("task_start", structuredClone(optionalLaunch), { id: "launch" }),
+						fauxToolCall("task_cancel", { id: tickets[0].id }, { id: "cancel" }),
+					],
+					{ stopReason: "toolUse" },
+				),
+				fauxAssistantMessage("done"),
+			]);
+			await session.prompt("original calls only");
+			await manager.drain();
+			expect(starts).toEqual(["launch", "cancel"]);
+			expect(cancel.mock.calls).toEqual([[tickets[0].id]]);
+			expect(hooks).toEqual([
+				["task_start", optionalLaunch],
+				["task_cancel", { id: tickets[0].id }],
+				["readsubagent", launch.request],
+			]);
+			expect(manager.list().filter((t) => !tickets.some((ticket) => ticket.id === t.id))).toMatchObject([
+				{ required: false, state: "failed" },
+			]);
+		},
+	);
+
 	function parentRequests(session: AgentSession) {
 		// Keep the SDK stream identity intact for delivery provenance.
 		return vi.spyOn(session.modelRuntime, "streamSimple");
@@ -3396,6 +3463,65 @@ describe("built-in subagents", () => {
 		}
 		expect(attempts).toEqual(["same batch", "provider", "length", "same batch", "provider", "released: toolUse"]);
 		expect(taskTools(run.session).acknowledgmentCount).toBe(1);
+	});
+
+	test.each([
+		{ task: " ".repeat(12) },
+		{ acceptanceCriteria: [] },
+		{ acceptanceCriteria: [" ".repeat(12)] },
+		{ focusedValidation: ["   check   "] },
+	])("rejects invalid implementation pieces before task_start reservation: %j", async (patch) => {
+		const role = "implementationsubagent";
+		const run = await taskSession([], [...taskNames, role]);
+		const manager = run.session.subagentTaskManager!;
+		const reserve = vi.spyOn(manager, "reserve");
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+		writeFileSync(join(root, implementationArgs.implementationDoc), "Approved design");
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("task_start", { role, request: { ...implementationArgs, ...patch } })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("done"),
+		]);
+		await run.session.prompt("start");
+		expect(run.session.messages.find((m) => m.role === "toolResult")).toMatchObject({
+			toolName: "task_start",
+			isError: true,
+		});
+		expect(reserve).not.toHaveBeenCalled();
+		expect(manager.list()).toEqual([]);
+		expect(existsSync(join(root, IMPLEMENTATION_DOC_ROOT, "ledgers"))).toBe(false);
+		const probe = reserveImplementation();
+		probe?.release();
+		expect(probe).toBeDefined();
+	});
+
+	test("a committed missing implementation document fails before effects, not as lost evidence", async () => {
+		const role = "implementationsubagent";
+		const run = await taskSession([], [...taskNames, role]);
+		const manager = run.session.subagentTaskManager!;
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("task_start", { role, request: implementationArgs })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("waiting"),
+			() =>
+				fauxAssistantMessage([fauxToolCall("task_result", { id: manager.list()[0].id })], {
+					stopReason: "toolUse",
+				}),
+			fauxAssistantMessage("done"),
+		]);
+		await run.session.prompt("start");
+		expect(manager.list()).toMatchObject([
+			{ state: "failed", reason: "preflight_failed", childCount: 0, acknowledged: true },
+		]);
+		const [task] = manager.list();
+		expect(task.reportLost).toBeUndefined();
+		expect(manager.result(task.id)).toEqual({ state: "failed", reason: "preflight_failed", value: null });
+		expect(() => manager.confirmImplementationInspection(task.id)).toThrow(/Irrecoverable/);
+		const probe = reserveImplementation();
+		probe?.release();
+		expect(probe).toBeDefined();
 	});
 
 	test("suppression releases the shared implementation lease without starting the worker", async () => {

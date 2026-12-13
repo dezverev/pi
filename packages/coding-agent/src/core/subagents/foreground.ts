@@ -139,7 +139,14 @@ export class ForegroundDispatch {
 	}
 
 	private register(tool: ToolDef, prepare: NativeTarget["prepare"], contextForking = false): ToolDef {
-		this.targets.set(tool.name, { tool, prepare, contextForking });
+		this.targets.set(tool.name, {
+			tool,
+			prepare,
+			contextForking,
+			// Match the native exception in the host module graph, not the lazy loader's cache.
+			preflightError:
+				tool.name === "implementationsubagent" ? this.services.ImplementationPreflightError : undefined,
+		});
 		return {
 			...tool,
 			execute: async (callId, args, signal, onUpdate, ctx) => {

@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
 import { Value } from "typebox/value";
 import type { ToolDef } from "../tools/index.ts";
+import type { ImplementationPreflightError } from "./implementation.ts";
+import { type NormalizedImplementationPiece, normalizeImplementationPiece } from "./implementation-piece.ts";
 import { validateSidetask } from "./sidetask.ts";
 import type { SubagentTaskManager, TaskContext, TaskRequest, TaskResult } from "./task-manager.ts";
 
@@ -11,6 +13,7 @@ type Result = Awaited<ReturnType<ToolDef["execute"]>>;
 export type NativeTarget = {
 	tool: ToolDef;
 	contextForking?: boolean;
+	preflightError?: typeof ImplementationPreflightError;
 	prepare(
 		callId: string,
 		input: object,
@@ -71,7 +74,7 @@ function canonicalResult(native: TaskResult<Result>, filtered: Result): TaskResu
 }
 
 export function reserveTarget(
-	{ tool, prepare, contextForking }: NativeTarget,
+	{ tool, prepare, contextForking, preflightError }: NativeTarget,
 	args: unknown,
 	assistant: Assistant | undefined,
 	turnId: string,
@@ -91,6 +94,10 @@ export function reserveTarget(
 		)
 			throw new Error(`Invalid ${role} input`);
 		if (role === "sidetask") validateSidetask(value, contextForking);
+		if (role === "implementationsubagent") {
+			const { task, acceptanceCriteria, focusedValidation } = value as NormalizedImplementationPiece;
+			normalizeImplementationPiece(task, acceptanceCriteria, focusedValidation);
+		}
 	}
 	validate(input);
 	freezeInput(input);
@@ -126,7 +133,9 @@ export function reserveTarget(
 				let native: TaskResult<Result>;
 				try {
 					native = await execute(context, token, ctx);
-				} catch {
+				} catch (error) {
+					if (preflightError && error instanceof preflightError)
+						return { state: "failed", reason: "preflight_failed", value: null, beforeEffects: true };
 					// No result filter has authorized worker exception text for retention.
 					return { state: "failed", reason: "target_exception", value: null, reportLost: true };
 				}

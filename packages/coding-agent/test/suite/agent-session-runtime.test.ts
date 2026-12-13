@@ -397,6 +397,130 @@ describe("AgentSessionRuntime characterization", () => {
 		expect(start).toHaveBeenCalledOnce();
 	});
 
+	it.each(["new", "switch", "import", "fork", "memory fork"])(
+		"drains an unpublished %s replacement on quit",
+		async (method) => {
+			const acquired = Promise.withResolvers<AgentSession>();
+			const release = Promise.withResolvers<void>();
+			const cleanup = Promise.withResolvers<void>();
+			const { runtime } = await createRuntimeForTest(() => {}, {
+				managed: true,
+				inMemory: method === "memory fork",
+			});
+			const seam = runtime as unknown as { factory: CreateAgentSessionRuntimeFactory };
+			const factory = seam.factory;
+			vi.spyOn(seam, "factory").mockImplementation(async (options) => {
+				const result = await factory(options);
+				acquired.resolve(result.session);
+				await release.promise;
+				return result;
+			});
+			const old = runtime.session;
+			await old.prompt("first");
+			const shutdown = vi.spyOn(old, "shutdown");
+			const oldSettle = vi.spyOn(old.modelRuntime, "settleCredentialWrites");
+			const rebind = vi.fn();
+			const invalidate = vi.fn();
+			runtime.setRebindSession(rebind);
+			runtime.setBeforeSessionInvalidate(invalidate);
+			const transition =
+				method === "new"
+					? runtime.newSession()
+					: method === "switch"
+						? runtime.switchSession(old.sessionFile!)
+						: method === "import"
+							? runtime.importFromJsonl(old.sessionFile!)
+							: runtime.fork(old.sessionManager.getLeafId()!, { position: "at" });
+			const candidate = await acquired.promise;
+			const nextShutdown = vi.spyOn(candidate, "shutdown");
+			const settle = vi.spyOn(candidate.modelRuntime, "settleCredentialWrites");
+			const manager = candidate.subagentTaskManager!;
+			const started = Promise.withResolvers<AbortSignal>();
+			const ticket = manager.foreground({
+				...request(manager),
+				async execute({ signal }) {
+					started.resolve(signal);
+					await cleanup.promise;
+					return { state: "completed", value: undefined };
+				},
+			});
+			const signal = await started.promise;
+			const done = runtime.dispose();
+			const finished = vi.fn();
+			void done.then(finished);
+			try {
+				expect(runtime.dispose()).toBe(done);
+				await expect(runtime.newSession()).rejects.toThrow(/shutting down/);
+				expect(finished).not.toHaveBeenCalled();
+				release.resolve();
+				await expect(transition).rejects.toThrow(/shutting down/);
+				expect(signal.aborted).toBe(true);
+				expect(settle).not.toHaveBeenCalled();
+				expect(finished).not.toHaveBeenCalled();
+			} finally {
+				release.resolve();
+				cleanup.resolve();
+			}
+			await done;
+			await expect(ticket.completion).rejects.toThrow(/cancelled/);
+			expect(runtime.dispose()).toBe(done);
+			expect(runtime.session).toBe(old);
+			expect(rebind).not.toHaveBeenCalled();
+			expect(invalidate).toHaveBeenCalledOnce();
+			expect(shutdown).toHaveBeenCalledOnce();
+			expect(oldSettle).toHaveBeenCalledOnce();
+			expect(nextShutdown).toHaveBeenCalledOnce();
+			expect(settle).toHaveBeenCalledOnce();
+			expect(() => manager.reserve(request(manager))).toThrow(/Inactive/);
+			candidate.sessionManager.resetLeaf();
+		},
+	);
+
+	it("joins outgoing shutdown once and skips factory acquisition when quit wins", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const hook = vi.fn(async () => {
+			entered.resolve();
+			await release.promise;
+		});
+		const { runtime } = await createRuntimeForTest(
+			(pi) => {
+				pi.on("session_shutdown", hook);
+			},
+			{ managed: true },
+		);
+		const factory = vi.spyOn(runtime as unknown as { factory: CreateAgentSessionRuntimeFactory }, "factory");
+		const shutdown = vi.spyOn(runtime.session, "shutdown");
+		const transition = runtime.newSession();
+		await entered.promise;
+		const done = runtime.dispose();
+		release.resolve();
+		await expect(transition).rejects.toThrow(/shutting down/);
+		await done;
+		expect(hook).toHaveBeenCalledOnce();
+		expect(shutdown).toHaveBeenCalledOnce();
+		expect(factory).not.toHaveBeenCalled();
+	});
+
+	it("does not wait on a replacement preflight hook to quit", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { runtime } = await createRuntimeForTest(
+			(pi) => {
+				pi.on("session_before_switch", async () => {
+					entered.resolve();
+					await release.promise;
+				});
+			},
+			{ managed: true },
+		);
+		const transition = runtime.newSession();
+		await entered.promise;
+		await runtime.dispose();
+		release.resolve();
+		await expect(transition).rejects.toThrow(/shutting down/);
+	});
+
 	it.each(["raw", "session", "runtime"])("fences until shutdown usage is recorded (%s)", async (method) => {
 		const { runtime } = await createRuntimeForTest(() => {});
 		const { session } = runtime;

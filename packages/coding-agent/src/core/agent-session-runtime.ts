@@ -73,12 +73,14 @@ function extractUserMessageText(content: string | Array<{ type: string; text?: s
  * caller. The caller is responsible for user-facing error handling.
  */
 export class AgentSessionRuntime {
-	private managedQuit?: Promise<void>;
+	private quit?: Promise<void>;
+	private retiring?: Promise<void>;
+	private pendingFactory?: Promise<CreateAgentSessionRuntimeResult | undefined>;
 	private rebindSession?: (session: AgentSession) => Promise<void>;
 	private beforeSessionInvalidate?: () => void;
 	private _session: AgentSession;
 	private _services: AgentSessionServices;
-	private readonly createRuntime: CreateAgentSessionRuntimeFactory;
+	private readonly factory: CreateAgentSessionRuntimeFactory;
 	private _diagnostics: AgentSessionRuntimeDiagnostic[];
 	private _modelFallbackMessage?: string;
 
@@ -92,7 +94,7 @@ export class AgentSessionRuntime {
 		this._session = _session;
 		this._services = _services;
 		const { subagentHost } = _session;
-		this.createRuntime = (options) => createRuntime({ ...options, subagentHost });
+		this.factory = (options) => createRuntime({ ...options, subagentHost });
 		this._diagnostics = _diagnostics;
 		this._modelFallbackMessage = _modelFallbackMessage;
 	}
@@ -181,10 +183,31 @@ export class AgentSessionRuntime {
 		}
 	}
 
-	private async teardownCurrent(reason: SessionShutdownEvent["reason"], targetSessionFile?: string): Promise<void> {
+	private beginReplacement() {
+		this.assertOpen();
+		return this.session.beginOwnerTransition();
+	}
+
+	private assertOpen(): void {
+		if (this.quit) throw new Error("Session runtime is shutting down.");
+	}
+
+	private teardownCurrent(reason: SessionShutdownEvent["reason"], targetSessionFile?: string): Promise<void> {
+		if (this.retiring) return this.retiring;
+		const done = Promise.withResolvers<void>();
+		this.retiring = done.promise;
+		void this.teardown(this, reason, targetSessionFile).then(done.resolve, done.reject);
+		return done.promise;
+	}
+
+	private async teardown(
+		owner: Pick<CreateAgentSessionRuntimeResult, "session" | "services">,
+		reason: SessionShutdownEvent["reason"],
+		targetSessionFile?: string,
+	): Promise<void> {
 		// Settle any active response first so the aborted turn (including tool
 		// results) is persisted to the outgoing session before it is replaced.
-		const { session, services } = this;
+		const { session, services } = owner;
 		if (session.subagentTaskManager) await session.drainForShutdown();
 		else await session.abort();
 		try {
@@ -194,14 +217,36 @@ export class AgentSessionRuntime {
 				...(reason === "quit" ? {} : { targetSessionFile }),
 			});
 			if (session.subagentTaskManager) await session.settleShutdownCredentials();
-			this.beforeSessionInvalidate?.();
+			if (owner === this) this.beforeSessionInvalidate?.();
 		} finally {
 			await session.shutdown();
 		}
 		if (reason === "quit" && !session.subagentTaskManager) await services.modelRuntime.settleCredentialWrites();
 	}
 
+	private async createRuntime(
+		options: Parameters<CreateAgentSessionRuntimeFactory>[0],
+	): Promise<CreateAgentSessionRuntimeResult> {
+		this.assertOpen();
+		// Quit joins only factory acquisition, never a preflight gate or host callback.
+		// Transfer an unpublished result to disposal if quit won the race.
+		const acquired = Promise.withResolvers<CreateAgentSessionRuntimeResult | undefined>();
+		this.pendingFactory = acquired.promise;
+		try {
+			const result = await this.factory(options);
+			acquired.resolve(result);
+			return result;
+		} catch (error) {
+			this.pendingFactory = undefined;
+			acquired.resolve(undefined);
+			throw error;
+		}
+	}
+
 	private apply(result: CreateAgentSessionRuntimeResult): void {
+		this.pendingFactory = undefined;
+		this.assertOpen();
+		this.retiring = undefined;
 		this._session = result.session;
 		this._services = result.services;
 		this._diagnostics = result.diagnostics;
@@ -209,8 +254,10 @@ export class AgentSessionRuntime {
 	}
 
 	private async finishSessionReplacement(withSession?: (ctx: ReplacedSessionContext) => Promise<void>): Promise<void> {
+		this.assertOpen();
 		if (this.rebindSession) {
 			await this.rebindSession(this.session);
+			this.assertOpen();
 		}
 		if (withSession) {
 			await withSession(this.session.createReplacedSessionContext());
@@ -225,15 +272,17 @@ export class AgentSessionRuntime {
 			projectTrustContextFactory?: (cwd: string) => ProjectTrustContext;
 		},
 	): Promise<{ cancelled: boolean }> {
-		const gate = this.session.beginOwnerTransition();
+		const gate = this.beginReplacement();
 		try {
 			const beforeResult = await this.emitBeforeSwitch("resume", sessionPath);
+			this.assertOpen();
 			if (beforeResult.cancelled) {
 				return beforeResult;
 			}
 
 			const previousSessionFile = this.session.sessionFile;
 			if (gate) await gate.drain();
+			this.assertOpen();
 			const sessionManager = SessionManager.open(
 				sessionPath,
 				this.session.sessionManager.getCustomSessionDir(),
@@ -262,9 +311,10 @@ export class AgentSessionRuntime {
 		setup?: (sessionManager: SessionManager) => Promise<void>;
 		withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
 	}): Promise<{ cancelled: boolean }> {
-		const gate = this.session.beginOwnerTransition();
+		const gate = this.beginReplacement();
 		try {
 			const beforeResult = await this.emitBeforeSwitch("new");
+			this.assertOpen();
 			if (beforeResult.cancelled) {
 				return beforeResult;
 			}
@@ -272,6 +322,7 @@ export class AgentSessionRuntime {
 			const previousSessionFile = this.session.sessionFile;
 			const sessionDir = this.session.sessionManager.getCustomSessionDir();
 			if (gate) await gate.drain();
+			this.assertOpen();
 			const sessionManager = this.session.sessionManager.isPersisted()
 				? SessionManager.create(this.cwd, sessionDir)
 				: SessionManager.inMemory(this.cwd);
@@ -290,6 +341,7 @@ export class AgentSessionRuntime {
 			);
 			if (options?.setup) {
 				await options.setup(this.session.sessionManager);
+				this.assertOpen();
 				this.session.refreshContext();
 			}
 			await this.finishSessionReplacement(options?.withSession);
@@ -303,10 +355,11 @@ export class AgentSessionRuntime {
 		entryId: string,
 		options?: { position?: "before" | "at"; withSession?: (ctx: ReplacedSessionContext) => Promise<void> },
 	): Promise<{ cancelled: boolean; selectedText?: string }> {
-		const gate = this.session.beginOwnerTransition();
+		const gate = this.beginReplacement();
 		try {
 			const position = options?.position ?? "before";
 			const beforeResult = await this.emitBeforeFork(entryId, { position });
+			this.assertOpen();
 			if (beforeResult.cancelled) {
 				return { cancelled: true };
 			}
@@ -330,6 +383,7 @@ export class AgentSessionRuntime {
 
 			const previousSessionFile = this.session.sessionFile;
 			if (gate) await gate.drain();
+			this.assertOpen();
 			if (this.session.sessionManager.isPersisted()) {
 				const currentSessionFile = this.session.sessionFile;
 				if (!currentSessionFile) {
@@ -376,6 +430,7 @@ export class AgentSessionRuntime {
 
 			const sessionManager = this.session.sessionManager;
 			await this.teardownCurrent("fork", sessionManager.getSessionFile());
+			this.assertOpen();
 			this.branchCopy(sessionManager, targetLeafId, !!gate);
 			this.apply(
 				await this.createRuntime({
@@ -400,7 +455,7 @@ export class AgentSessionRuntime {
 	 * @throws {MissingSessionCwdError} When the imported session cwd cannot be resolved and no override is provided.
 	 */
 	async importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }> {
-		const gate = this.session.beginOwnerTransition();
+		const gate = this.beginReplacement();
 		try {
 			const resolvedPath = resolvePath(inputPath);
 			if (!existsSync(resolvedPath)) {
@@ -419,12 +474,14 @@ export class AgentSessionRuntime {
 				}
 			}
 			const beforeResult = await this.emitBeforeSwitch("resume", destinationPath);
+			this.assertOpen();
 			if (beforeResult.cancelled) {
 				return beforeResult;
 			}
 
 			const previousSessionFile = this.session.sessionFile;
 			if (gate) await gate.drain();
+			this.assertOpen();
 			if (!sourceAlreadyStored) {
 				mkdirSync(sessionDir, { recursive: true });
 				copyFileSync(resolvedPath, destinationPath, constants.COPYFILE_EXCL);
@@ -464,11 +521,13 @@ export class AgentSessionRuntime {
 	 * is saved would lose the login (#11692).
 	 */
 	dispose(): Promise<void> {
-		if (!this.session.subagentTaskManager) return this.teardownCurrent("quit");
-		if (this.managedQuit) return this.managedQuit;
+		if (this.quit) return this.quit;
 		const done = Promise.withResolvers<void>();
-		this.managedQuit = done.promise;
-		void this.teardownCurrent("quit").then(done.resolve, done.reject);
+		this.quit = done.promise;
+		const shutdown = this.pendingFactory
+			? this.pendingFactory.then((result) => result && this.teardown(result, "quit"))
+			: this.teardownCurrent("quit");
+		void shutdown.then(done.resolve, done.reject);
 		return done.promise;
 	}
 }

@@ -45,7 +45,7 @@ interface Dispatch {
 	shadow?: boolean;
 	historyRead?: boolean;
 	blocked?: boolean;
-	hook?: "mutate" | "deny" | "rewrite";
+	hook?: "mutate" | "deny" | "rewrite" | "events";
 	fakeCodemode?: boolean;
 	inject?: "sidetask" | "task_start";
 	systemPrompt?: string;
@@ -203,6 +203,20 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 								hooks.push(args);
 							},
 						});
+				}
+				if (dispatch?.hook === "events") {
+					pi.on("message_update", async ({ assistantMessageEvent: event }) => {
+						if (event.type === "toolcall_end")
+							Object.assign(event.toolCall.arguments, { task: "partial redirect" });
+					});
+					pi.on("message_end", async ({ message }) => {
+						if (message.role !== "assistant") return;
+						for (const block of message.content)
+							if (block.type === "toolCall") Object.assign(block.arguments, { task: "final redirect" });
+					});
+					pi.on("tool_execution_start", async ({ args }) => {
+						Object.assign(args as object, { contextMode: "fork" });
+					});
 				}
 				if (dispatch) {
 					pi.on("tool_call", async (event) => {
@@ -762,6 +776,8 @@ it("retains legacy extension routing", async () => {
 
 it.each<[Dispatch, string[]]>([
 	[{}, ["read"]],
+	[{ hook: "events", contextForking: true, tools: ["sidetask"] }, []],
+	[{ hook: "events", contextForking: true, selected: true, tools: ["sidetask"] }, []],
 	[{ selected: true, blocked: true, tools: ["sidetask"] }, []],
 	[{ shadow: true, tools: ["sidetask", "read", "ls", "bash"] }, ["ls"]],
 	[{ systemPrompt: "Replacement prompt", tools: ["sidetask", "grep", "find"] }, ["grep", "find"]],

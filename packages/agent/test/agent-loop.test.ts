@@ -2023,6 +2023,67 @@ describe("agentLoop with AgentMessage", () => {
 		expect(llmCalls).toBe(2);
 	});
 
+	it.each([true, false])("isolates provider calls only when opted in (%s)", async (isolateToolCalls) => {
+		const seen: string[] = [];
+		const schema = obj({ value: str() });
+		const tool: AgentTool<typeof schema> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo",
+			parameters: schema,
+			async execute(id, params) {
+				seen.push(`${id}:${params.value}`);
+				return { content: [], details: {} };
+			},
+		};
+		const call = { type: "toolCall" as const, id: "original", name: "echo", arguments: { value: "original" } };
+		const message = createAssistantMessage([call], "toolUse");
+		let requests = 0;
+		await runAgentLoop(
+			[createUserMessage("echo")],
+			{ messages: [], tools: [tool] },
+			{
+				model: createModel(),
+				convertToLlm: identityConverter,
+				isolateToolCalls,
+				beforeToolCall: async ({ args }) => {
+					const input = args as { value: string };
+					input.value += "-hook";
+					return undefined;
+				},
+			},
+			async (event) => {
+				if (event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_end")
+					event.assistantMessageEvent.toolCall.id = "partial";
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.content[0]?.type === "toolCall"
+				) {
+					event.message.content[0].arguments.value = "final";
+					if (isolateToolCalls) event.message.content.push({ ...call, id: "injected" });
+				}
+				if (event.type === "tool_execution_start") Object.assign(event.args as object, { value: "start" });
+			},
+			undefined,
+			() => {
+				const stream = createAssistantMessageEventStream();
+				if (++requests === 1) {
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "toolcall_end", contentIndex: 0, partial: message, toolCall: call });
+					stream.push({ type: "done", reason: "toolUse", message });
+				} else
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: createAssistantMessage([{ type: "text", text: "done" }]),
+					});
+				return stream;
+			},
+		);
+		expect(seen).toEqual([isolateToolCalls ? "original:original-hook" : "partial:start-hook"]);
+	});
+
 	it.each(["parallel", "sequential"] as const)(
 		"continues after mixed %s calls but exposes termination",
 		async (toolExecution) => {

@@ -332,6 +332,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	toolExecution?: ToolExecutionMode;
 
+	/** Keep provider tool calls private from mutable stream and execution event listeners. */
+	isolateToolCalls?: boolean;
+
 	/** Observe argument preparation or validation failures without authorizing execution. */
 	onInvalidToolCall?: (context: Pick<BeforeToolCallContext, "assistantMessage" | "toolCall">) => void;
 

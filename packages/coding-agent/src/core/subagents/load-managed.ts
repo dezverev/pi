@@ -3,6 +3,7 @@ import { isBunBinary, isBundledNode } from "../../config.ts";
 import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
 import { admitSidetask, selectModel, workerThinking } from "./child.ts";
 import type * as Managed from "./foreground.ts";
+import { ImplementationPreflightError } from "./implementation.ts";
 import { subagentName } from "./names.ts";
 import { createRoleRuntime, createSubagentSettings, getSubagentModels, profileFile } from "./profile.ts";
 import { readProjectSubagentModel } from "./project-model.ts";
@@ -32,6 +33,7 @@ function foregroundServices() {
 		profileFile,
 		readProjectSubagentModel,
 		createSubagentTools,
+		ImplementationPreflightError,
 	};
 }
 
