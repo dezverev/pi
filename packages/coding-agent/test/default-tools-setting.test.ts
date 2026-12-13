@@ -11,7 +11,7 @@ import type { ToolDefinition } from "../src/core/extensions/types.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { type CreateAgentSessionOptions, createAgentSession, type InlineExtension } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
-import { DEFAULT_TOOL_NAMES, SettingsManager, type SubagentExecutionSnapshot } from "../src/core/settings-manager.ts";
+import { DEFAULT_TOOL_NAMES, SettingsManager } from "../src/core/settings-manager.ts";
 import { SUBAGENT_NAMES } from "../src/core/subagents/names.ts";
 
 const BUILTINS = ["bash", "edit", "find", "grep", "ls", "powershell", "read", "write", ...SUBAGENT_NAMES].sort();
@@ -376,23 +376,6 @@ describe("defaultTools setting", () => {
 					subagentTasks: { sidetask: true },
 					defaultTools,
 				});
-			beforeEach(() => {
-				const prototype = AgentSession.prototype as unknown as {
-					_createManagedToolDefinitions(candidate: SubagentExecutionSnapshot): ToolDefinition[];
-				};
-				const real = prototype._createManagedToolDefinitions;
-				vi.spyOn(prototype, "_createManagedToolDefinitions").mockImplementation(function (
-					this: typeof prototype,
-					...args
-				) {
-					return [
-						...real.apply(this, args),
-						...(args[0].tasks.backgroundExecution
-							? [tool("task_start", "native"), tool("task_result", "native")]
-							: []),
-					];
-				});
-			});
 			afterEach(() => {
 				vi.restoreAllMocks();
 			});
@@ -416,6 +399,7 @@ describe("defaultTools setting", () => {
 					settingsManager,
 					sessionManager,
 					resourceLoader,
+					subagentHost: "sdk-long-lived",
 					...options,
 					model: getModel("anthropic", "claude-sonnet-4-5")!,
 				});

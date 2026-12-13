@@ -410,6 +410,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				// Start prompt handling immediately, but emit the authoritative response only after
 				// prompt preflight succeeds. Queued and immediately handled prompts also count as success.
 				let preflightSucceeded = false;
+				let manualReceipt: string | undefined;
 				// Extension commands run inside prompt(); defer shutdown requests until it settles.
 				activeCommands++;
 				void session
@@ -417,13 +418,20 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						images: command.images,
 						streamingBehavior: command.streamingBehavior,
 						source: "rpc",
+						manualTaskReceipt: async (taskId) => {
+							output(success(id, "prompt", { disposition: "handled", taskId }));
+							manualReceipt = taskId;
+							await waitForRawStdoutBackpressure();
+						},
 						preflightResult: (disposition) => {
 							preflightSucceeded = true;
 							output(success(id, "prompt", { disposition }));
 						},
 					})
 					.catch((e) => {
-						if (!preflightSucceeded) {
+						if (manualReceipt) {
+							createExtensionUIContext().notify(`Sidetask ${manualReceipt} was not launched.`, "error");
+						} else if (!preflightSucceeded) {
 							output(error(id, "prompt", e.message));
 						}
 					})

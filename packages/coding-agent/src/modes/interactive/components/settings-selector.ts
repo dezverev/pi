@@ -77,6 +77,7 @@ export interface SettingsConfig {
 		mode: SubagentExecutionSnapshot["mode"];
 		maxConcurrentTasks?: number;
 		sidetask?: boolean;
+		backgroundExecution?: boolean;
 		message: string;
 	};
 	implementationGuidance: ImplementationGuidance;
@@ -127,7 +128,7 @@ export interface SettingsCallbacks {
 	onUseVettingAgentsChange: (enabled: boolean) => void;
 	onUseImplementationSubagentChange: (enabled: boolean) => void;
 	onSubagentExecutionChange: (
-		change: SubagentExecutionSnapshot["mode"] | number | boolean,
+		change: SubagentExecutionSnapshot["mode"] | number | boolean | { backgroundExecution: boolean },
 	) => Promise<SettingsConfig["subagentExecution"]>;
 	onImplementationGuidanceChange: (guidance: ImplementationGuidance) => void;
 	onAllowImplementationDebuggingChange: (enabled: boolean) => void;
@@ -520,6 +521,14 @@ export class SettingsSelectorComponent extends Container {
 					label: "Use sidetask",
 					description: execution.message,
 					currentValue: String(execution.sidetask),
+					values: ["false", "true"],
+				});
+			if (execution.backgroundExecution !== undefined)
+				executionItems.push({
+					id: "background-execution",
+					label: "Background subagent tasks",
+					description: execution.message,
+					currentValue: String(execution.backgroundExecution),
 					values: ["false", "true"],
 				});
 			if (execution.maxConcurrentTasks !== undefined)
@@ -987,6 +996,7 @@ export class SettingsSelectorComponent extends Container {
 					case "skill-commands":
 						callbacks.onEnableSkillCommandsChange(newValue === "true");
 						break;
+					case "background-execution":
 					case "use-sidetask":
 					case "subagent-execution-mode":
 					case "max-concurrent-tasks":
@@ -994,21 +1004,25 @@ export class SettingsSelectorComponent extends Container {
 						// SettingsList cycles optimistically. Keep the verified value until readback succeeds.
 						this.settingsList.updateValue(
 							id,
-							id === "use-sidetask"
-								? String(execution.sidetask)
-								: id === "max-concurrent-tasks"
-									? String(execution.maxConcurrentTasks)
-									: execution.mode,
+							id === "background-execution"
+								? String(execution.backgroundExecution)
+								: id === "use-sidetask"
+									? String(execution.sidetask)
+									: id === "max-concurrent-tasks"
+										? String(execution.maxConcurrentTasks)
+										: execution.mode,
 						);
 						if (savingExecution) break;
 						savingExecution = true;
 						void callbacks
 							.onSubagentExecutionChange(
-								id === "use-sidetask"
-									? newValue === "true"
-									: id === "max-concurrent-tasks"
-										? Number(newValue)
-										: (newValue as SubagentExecutionSnapshot["mode"]),
+								id === "background-execution"
+									? { backgroundExecution: newValue === "true" }
+									: id === "use-sidetask"
+										? newValue === "true"
+										: id === "max-concurrent-tasks"
+											? Number(newValue)
+											: (newValue as SubagentExecutionSnapshot["mode"]),
 							)
 							.then((saved) => {
 								savingExecution = false;
@@ -1017,11 +1031,13 @@ export class SettingsSelectorComponent extends Container {
 								for (const item of executionItems) {
 									const limit = item.id === "max-concurrent-tasks";
 									item.currentValue =
-										item.id === "use-sidetask"
-											? String(saved.sidetask)
-											: limit
-												? String(saved.maxConcurrentTasks)
-												: saved.mode;
+										item.id === "background-execution"
+											? String(saved.backgroundExecution)
+											: item.id === "use-sidetask"
+												? String(saved.sidetask)
+												: limit
+													? String(saved.maxConcurrentTasks)
+													: saved.mode;
 									item.description = limit ? `Top-level calls per session. ${saved.message}` : saved.message;
 								}
 							});

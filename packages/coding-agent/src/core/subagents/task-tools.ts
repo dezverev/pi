@@ -43,7 +43,7 @@ type Projection = { content: readonly { type: string; text?: string }[]; isError
 
 export interface TaskToolHost {
 	manager: SubagentTaskManager;
-	dispatch: Pick<ForegroundDispatch, "reserve">;
+	dispatch: Pick<ForegroundDispatch, "reserve"> & Partial<Pick<ForegroundDispatch, "reserveManualSidetask">>;
 	hooks: DetachedHooks;
 	/** Undefined outside an authorized long-lived parent run. */
 	currentRun(): string | undefined;
@@ -442,6 +442,24 @@ export class TaskTools {
 		};
 	}
 
+	readonly guidance =
+		"Use task_start only for independent work. Specialist routing takes precedence: keep initial orientation with the scout, diagnosis with the debugger and review with the assigned reviewers. Only non-gating research may be optional. Do not poll in loops; use task_wait or await notices. Consume each required task_result before finishing. Use task_cancel for unwanted work; cancellation does not undo edits or satisfy a requirement. During implementation avoid conflicting writes, Git mutations and dependent steps. Review the handoff, diff, ledger and validation before advancing; delivery is not acceptance.";
+
+	eligibleRoles(candidate: ReadonlySet<string>) {
+		return [...SUBAGENT_NAMES, "sidetask"].filter((role) => this.host.callableNative(role, candidate));
+	}
+
+	launcher(tool: AgentTool, roles: string[]): AgentTool {
+		return {
+			...tool,
+			description: `${tool.description} Eligible roles: ${roles.join(", ")}.`,
+			parameters: Type.Object(
+				{ ...schemas.task_start.properties, role: Type.Union(roles.map((role) => Type.Literal(role))) },
+				strict,
+			),
+		};
+	}
+
 	constructor(host: TaskToolHost) {
 		this.host = host;
 		const descriptions = {
@@ -462,17 +480,13 @@ export class TaskTools {
 					? undefined
 					: ({ callable }) => {
 							const candidate = new Set(callable.map((tool) => tool.name));
-							const roles = [...SUBAGENT_NAMES, "sidetask"].filter((role) =>
-								host.callableNative(role, candidate),
-							);
+							const roles = this.eligibleRoles(candidate);
 							if (
 								!roles.length ||
 								Object.keys(schemas).some((control) => !host.callableNative(control, candidate))
 							)
 								return { hiddenDeclarations: [name] };
-							return {
-								descriptions: { task_start: `${descriptions.task_start} Eligible roles: ${roles.join(", ")}.` },
-							};
+							return {};
 						},
 			execute: (callId, args, signal) => this.execute(name, callId, args, signal),
 		}));
@@ -488,10 +502,11 @@ export class TaskTools {
 			const start = name === "task_start";
 			if (start && (!roles.length || !Object.keys(schemas).every((control) => names.has(control)))) return [];
 			const example = start ? "{role, request}" : "{id}";
+			const declaration = start ? this.launcher(tool, roles) : tool;
 			return [
 				{
-					...tool,
-					description: `${tool.description}${start ? ` Eligible roles: ${roles.join(", ")}.` : ""} In codemode use only: return (await tools.${name}(${example})).deliveryToken; No other output. Printing or storing the token does not export it.`,
+					...declaration,
+					description: `${declaration.description} In codemode use only: return (await tools.${name}(${example})).deliveryToken; No other output. Printing or storing the token does not export it.`,
 					outputSchema: Type.Object({
 						id,
 						role: Type.String(),
@@ -541,14 +556,20 @@ export class TaskTools {
 		this.issues.set(args, { key, operation, original, call: toolCall });
 	}
 
+	private canLaunch(role: string) {
+		return (
+			this.host.callableNative(role) && Object.keys(schemas).every((control) => this.host.callableNative(control))
+		);
+	}
+
+	reserveManualSidetask(task: string, id: string, signal: AbortSignal) {
+		const { dispatch, hooks } = this.host;
+		if (!dispatch.reserveManualSidetask || !this.canLaunch("sidetask")) throw new Error("Task permission denied");
+		return dispatch.reserveManualSidetask(task, id, hooks, signal);
+	}
+
 	private authorize(outer: BatchCall, name: Name, role?: string) {
-		if (
-			this.host.currentRun() !== outer.runId ||
-			!this.host.callableNative(name) ||
-			(role &&
-				(!this.host.callableNative(role) ||
-					Object.keys(schemas).some((control) => !this.host.callableNative(control))))
-		)
+		if (this.host.currentRun() !== outer.runId || !this.host.callableNative(name) || (role && !this.canLaunch(role)))
 			throw new Error("Task permission denied");
 	}
 

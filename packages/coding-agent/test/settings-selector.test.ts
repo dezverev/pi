@@ -96,6 +96,7 @@ describe("SettingsSelectorComponent", () => {
 				mode,
 				maxConcurrentTasks: mode === "managed" ? 16 : undefined,
 				sidetask: mode === "managed" ? false : undefined,
+				backgroundExecution: mode === "managed" ? false : undefined,
 				message: "Saved; run /reload",
 			};
 			const config = {
@@ -110,7 +111,8 @@ describe("SettingsSelectorComponent", () => {
 				.fn<SettingsCallbacks["onSubagentExecutionChange"]>()
 				.mockResolvedValueOnce(undefined)
 				.mockResolvedValueOnce({ ...execution, maxConcurrentTasks: 1, message: "Saved limit 1" })
-				.mockResolvedValueOnce({ ...execution, sidetask: true, message: "Saved sidetask" });
+				.mockResolvedValueOnce({ ...execution, sidetask: true, message: "Saved sidetask" })
+				.mockResolvedValueOnce({ ...execution, backgroundExecution: true, message: "Saved background" });
 			const list = new SettingsSelectorComponent(config, {
 				onSubagentExecutionChange,
 			} as unknown as SettingsCallbacks).getSettingsList();
@@ -118,6 +120,7 @@ describe("SettingsSelectorComponent", () => {
 			const render = () => stripAnsi(list.render(120).join("\n"));
 			expect(render()).toContain("Subagent execution mode");
 			expect(render()).toContain("Saved; run /reload");
+			expect(render().includes("Background subagent tasks")).toBe(mode === "managed");
 			expect(render().includes("Use sidetask")).toBe(mode === "managed");
 			expect(render().includes("Max concurrent subagent tasks")).toBe(mode === "managed");
 			list.handleInput("\r");
@@ -135,6 +138,11 @@ describe("SettingsSelectorComponent", () => {
 				await Promise.resolve();
 				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith(true);
 				expect(render()).toContain("Saved sidetask");
+				list.selectItem("background-execution");
+				list.handleInput("\r");
+				await Promise.resolve();
+				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith({ backgroundExecution: true });
+				expect(render()).toContain("Saved background");
 			}
 		},
 	);

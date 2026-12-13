@@ -72,7 +72,7 @@ function canonicalResult(native: TaskResult<Result>, filtered: Result): TaskResu
 export function reserveTarget(
 	{ tool, prepare }: NativeTarget,
 	args: unknown,
-	assistant: Assistant,
+	assistant: Assistant | undefined,
 	turnId: string,
 	callId: string,
 	{ authorize, filter }: DetachedHooks,

@@ -393,6 +393,8 @@ export interface PromptOptions {
 	source?: InputSource;
 	/** Internal hook used by RPC mode to observe how an accepted prompt was dispatched. Not called if the prompt is rejected. */
 	preflightResult?: (disposition: PromptDisposition) => void;
+	/** RPC must flush a manual background receipt before the reservation can commit. */
+	manualTaskReceipt?: (taskId: string) => Promise<void>;
 }
 
 /** Options for model/thinking mutations. */
@@ -2406,8 +2408,13 @@ export class AgentSession {
 					"Cannot remove controls needed for required task delivery. Wait or abort the run.",
 				);
 			}
-			if (!controls) hidden.add("task_start");
-			this._taskLaunchAvailable = controls && !!reachable("task_start");
+			const roles = this._taskTools.eligibleRoles(new Set([...active].filter(reachable)));
+			if (!controls || !roles.length) hidden.add("task_start");
+			else
+				declared = declared.map((tool) =>
+					tool.name === "task_start" ? this._taskTools!.launcher(tool, roles) : tool,
+				);
+			this._taskLaunchAvailable = controls && roles.length > 0 && !!reachable("task_start");
 		}
 		this._hiddenDeclarations = hidden;
 		this.agent.state.tools = declared;
@@ -3404,9 +3411,27 @@ export class AgentSession {
 				throw new Error("Manual sidetask requires a UI notification channel for results.");
 			const model = this.model;
 			if (!model) throw new Error(formatNoModelSelectedMessage());
+			const id = crypto.randomUUID();
+			if (this._taskTools) {
+				const ticket = this._taskTools.reserveManualSidetask(task, id, signal);
+				try {
+					signal.throwIfAborted();
+					if (options?.manualTaskReceipt) await options.manualTaskReceipt(ticket.id);
+					else {
+						await ui.notify(`Optional sidetask reserved: ${ticket.id}`, "info");
+						await options?.preflightResult?.("handled");
+					}
+					signal.throwIfAborted();
+					ticket.commit();
+				} catch (error) {
+					ticket.rollback();
+					throw error;
+				}
+				return;
+			}
 			const call = {
 				type: "toolCall" as const,
-				id: crypto.randomUUID(),
+				id,
 				name: "sidetask",
 				arguments: { task, contextMode: "explicit" },
 			};
@@ -3465,7 +3490,9 @@ export class AgentSession {
 	}
 
 	/** @internal Read verified preferences or save a single control without changing this generation. */
-	async subagentExecutionStatus(change?: SubagentExecutionSnapshot["mode"] | number | boolean) {
+	async subagentExecutionStatus(
+		change?: SubagentExecutionSnapshot["mode"] | number | boolean | { backgroundExecution: boolean },
+	) {
 		if (this.subagentHost === "worker") throw new Error("Subagent preferences belong to the parent session.");
 		const effective = this.effectiveSubagentExecution;
 		let saved: SubagentExecutionSnapshot;
@@ -3479,11 +3506,13 @@ export class AgentSession {
 			const gate = this.beginOwnerTransition();
 			try {
 				saved = await this.settingsManager.saveSubagentExecution(
-					typeof change === "boolean"
-						? { subagentTasks: { sidetask: change } }
-						: typeof change === "number"
-							? { subagentTasks: { maxConcurrentTasks: change } }
-							: { subagentExecutionMode: change },
+					typeof change === "object"
+						? { subagentTasks: { backgroundExecution: change.backgroundExecution } }
+						: typeof change === "boolean"
+							? { subagentTasks: { sidetask: change } }
+							: typeof change === "number"
+								? { subagentTasks: { maxConcurrentTasks: change } }
+								: { subagentExecutionMode: change },
 				);
 			} finally {
 				gate?.release();
@@ -3492,7 +3521,7 @@ export class AgentSession {
 		const describe = (snapshot: SubagentExecutionSnapshot) =>
 			snapshot.mode === "legacy"
 				? "legacy"
-				: `managed (limit ${snapshot.tasks.maxConcurrentTasks}, sidetask ${snapshot.tasks.sidetask ? "on" : "off"})`;
+				: `managed (limit ${snapshot.tasks.maxConcurrentTasks}, sidetask ${snapshot.tasks.sidetask ? "on" : "off"}, background ${snapshot.tasks.backgroundExecution ? "on" : "off"})`;
 		const reload =
 			describe(effective) === describe(saved) ? "No /reload required." : "Run /reload or restart to apply.";
 		const collision = this._extensionRunner.getCommand("subagents")
@@ -3501,6 +3530,7 @@ export class AgentSession {
 		return {
 			mode: saved.mode,
 			sidetask: effective.mode === "managed" ? saved.tasks.sidetask : undefined,
+			backgroundExecution: effective.mode === "managed" ? saved.tasks.backgroundExecution : undefined,
 			maxConcurrentTasks: effective.mode === "managed" ? saved.tasks.maxConcurrentTasks : undefined,
 			message: `Subagent execution: effective ${describe(effective)}, saved ${describe(saved)}. ${reload}${collision}`,
 		};
@@ -5136,11 +5166,6 @@ export class AgentSession {
 		return this._isDeclarable(name) && this._toolDefinitions.get(name)?.definition.defaultActive !== false;
 	}
 
-	// Activation is deferred until long-lived hosts implement commit, settlement and shutdown.
-	private _backgroundToolsEnabled(): boolean {
-		return false;
-	}
-
 	private _createTaskTools(): TaskTools | undefined {
 		const dispatch = this._foreground;
 		const manager = this._taskManager;
@@ -5209,13 +5234,14 @@ export class AgentSession {
 	): ToolDefinition[] {
 		// Branch movement rebinds already activated controls without re-evaluating feature activation.
 		this._taskTools =
-			candidate.tasks.backgroundExecution && this._backgroundToolsEnabled() ? this._createTaskTools() : undefined;
+			candidate.mode === "managed" && candidate.tasks.backgroundExecution ? this._createTaskTools() : undefined;
 		this._taskBatches = this._taskTools ? new WeakMap() : undefined;
 		const controls: ToolDefinition[] =
 			this._taskTools?.definitions.map(
 				({ name: toolName, ...tool }): ToolDefinition => ({
 					...tool,
 					name: toolName,
+					promptGuidelines: toolName === "task_start" ? [this._taskTools!.guidance] : undefined,
 					prepareLoadout: tool.prepareLoadout
 						? (loadout) =>
 								this._taskTools?.definitions.find(({ name }) => name === toolName)?.prepareLoadout?.(loadout)
@@ -5233,7 +5259,7 @@ export class AgentSession {
 			...controls,
 			this._foreground.sidetask(
 				environment,
-				() => {
+				(manual) => {
 					const nativeCallable = new Set(
 						this._getCallableTools()
 							.filter(
@@ -5242,7 +5268,7 @@ export class AgentSession {
 							.map(({ name }) => name),
 					);
 					// Manual commands have no issuing provider request. Never borrow a previous turn's route.
-					const route = this.isManualSidetaskRunning ? undefined : this.routedModel;
+					const route = manual || this.isManualSidetaskRunning ? undefined : this.routedModel;
 					return {
 						enabled: registration === this._baseToolDefinitions && nativeCallable.has("sidetask"),
 						nativeCallable,

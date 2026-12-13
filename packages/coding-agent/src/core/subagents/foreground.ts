@@ -126,6 +126,12 @@ export class ForegroundDispatch {
 		return reserveTarget(target, args, assistant, this.turn(assistant), callId, hooks, required, signal);
 	}
 
+	reserveManualSidetask(task: string, id: string, hooks: DetachedHooks, signal: AbortSignal) {
+		const target = this.targets.get("sidetask");
+		if (!target) throw new Error("Missing native sidetask");
+		return reserveTarget(target, { task, contextMode: "explicit" }, undefined, id, id, hooks, false, signal);
+	}
+
 	private register(tool: ToolDef, prepare: NativeTarget["prepare"]): ToolDef {
 		this.targets.set(tool.name, { tool, prepare });
 		return {
@@ -155,7 +161,7 @@ export class ForegroundDispatch {
 
 	sidetask(
 		environment: () => ChildEnvironment,
-		authority: Parameters<ForegroundServices["admitSidetask"]>[1],
+		getAuthority: (manual: boolean) => ReturnType<Parameters<ForegroundServices["admitSidetask"]>[1]>,
 		issuer: (assistant: BeforeToolCallContext["assistantMessage"]) => IssuedContext | undefined,
 		current: () => { manager?: SubagentTaskManager; leafId: string | null },
 	): ToolDef {
@@ -163,15 +169,17 @@ export class ForegroundDispatch {
 			throw new Error("Sidetask requires admission");
 		});
 		return this.register(defineTool(definition), (callId, input, turnId, assistant, detached) => {
-			if (!assistant) throw new Error("Missing sidetask call authorization");
 			validateSidetask(input);
+			const manual = !assistant && detached === true && input.contextMode === "explicit";
+			if (!assistant && !manual) throw new Error("Missing sidetask call authorization");
+			const authority = () => getAuthority(manual);
 			const { manager, leafId } = current();
 			if (!manager) throw new Error("Sidetask requires managed execution");
 			const env = environment();
 			const bind = this.services.admitSidetask(
 				env,
 				authority,
-				input.contextMode === "selected" ? issuer(assistant) : undefined,
+				assistant && input.contextMode === "selected" ? issuer(assistant) : undefined,
 			);
 			const check = () => {
 				if (current().manager !== manager || !authority().enabled || environment().cwd !== env.cwd)
@@ -183,8 +191,8 @@ export class ForegroundDispatch {
 				manager,
 				request: {
 					owner: manager.owner,
-					runId: this.runId,
-					goalId: this.goalId,
+					runId: manual ? callId : this.runId,
+					goalId: manual ? undefined : this.goalId,
 					leafId: leafId ?? undefined,
 					turnId,
 					callId,

@@ -460,6 +460,18 @@ describe("implementationsubagent MCP adapter", () => {
 		expect(text(scoutCall)).toContain("disabled");
 	});
 
+	test("even fully opted-in MCP advertises no background guidance or task controls", async () => {
+		const { client } = await launch(enabledImplementation);
+		const tools = await client.listTools();
+		expect(tools.map(({ name }) => name)).toEqual(["readsubagent", "implementationsubagent"]);
+		expect(JSON.stringify(tools)).not.toMatch(/task_(start|wait|status|result|cancel)|deliveryToken/);
+		const denied = await client.callTool("task_start", {
+			role: "readsubagent",
+			request: { question: "unavailable" },
+		});
+		expect(denied.isError).toBe(true);
+	});
+
 	test("validates the exact native implementation schema before invoking the worker", async () => {
 		let executions = 0;
 		const { client } = await launch({

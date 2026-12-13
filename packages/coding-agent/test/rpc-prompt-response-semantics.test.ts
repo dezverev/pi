@@ -22,13 +22,14 @@ import { createTestExtensionsResult, createTestResourceLoader } from "./utilitie
 
 const rpcIo = vi.hoisted(() => ({
 	outputLines: [] as string[],
+	flush: undefined as Promise<void> | undefined,
 	lineHandler: undefined as ((line: string) => void) | undefined,
 }));
 
 vi.mock("../src/core/output-guard.js", () => ({
 	flushRawStdout: vi.fn(async () => {}),
 	takeOverStdout: vi.fn(),
-	waitForRawStdoutBackpressure: vi.fn(async () => {}),
+	waitForRawStdoutBackpressure: vi.fn(async () => rpcIo.flush),
 	writeRawStdout: (line: string) => {
 		rpcIo.outputLines.push(line);
 	},
@@ -86,6 +87,7 @@ function sleep(ms: number): Promise<void> {
 async function createRuntimeHost(options: {
 	withAuth: boolean;
 	sidetask?: boolean;
+	background?: boolean;
 	responseDelayMs: number;
 	model?: Model<any>;
 	extensionsResult?: LoadExtensionsResult;
@@ -122,7 +124,10 @@ async function createRuntimeHost(options: {
 
 	const sessionManager = SessionManager.inMemory();
 	const settingsManager = options.sidetask
-		? SettingsManager.inMemory({ subagentExecutionMode: "managed", subagentTasks: { sidetask: true } })
+		? SettingsManager.inMemory({
+				subagentExecutionMode: "managed",
+				subagentTasks: { sidetask: true, backgroundExecution: options.background ?? false },
+			})
 		: SettingsManager.create(tempDir, tempDir);
 	const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
 	const modelRegistry = await createInMemoryModelRegistry(authStorage);
@@ -133,7 +138,11 @@ async function createRuntimeHost(options: {
 	const session = new AgentSession({
 		subagentHost: "rpc",
 		subagentAgentDir: tempDir,
-		initialActiveToolNames: options.sidetask ? ["sidetask"] : undefined,
+		initialActiveToolNames: options.background
+			? ["sidetask", "task_start", "task_result", "task_status", "task_wait", "task_cancel"]
+			: options.sidetask
+				? ["sidetask"]
+				: undefined,
 		agent,
 		sessionManager,
 		settingsManager,
@@ -215,6 +224,46 @@ describe("RPC prompt response semantics", () => {
 	afterEach(() => {
 		rpcIo.outputLines = [];
 		rpcIo.lineHandler = undefined;
+	});
+
+	it.each([true, false])("waits for the RPC task ID response before dispatch (flush success: %s)", async (success) => {
+		const { lineHandler, runtimeHost, cleanup } = await startRpcMode({
+			withAuth: false,
+			responseDelayMs: 0,
+			sidetask: true,
+			background: true,
+		});
+		const { session } = runtimeHost;
+		const manager = session.subagentTaskManager!;
+		const flush = Promise.withResolvers<void>();
+		try {
+			const hook = vi.spyOn(session.extensionRunner, "emitToolCall").mockResolvedValue({ block: true });
+			rpcIo.flush = flush.promise;
+			lineHandler(JSON.stringify({ id: "manual", type: "prompt", message: "/sidetask run compare" }));
+			await vi.waitFor(() => expect(getPromptResponses(rpcIo.outputLines, "manual")).toHaveLength(1));
+			const [{ id }] = manager.list();
+			expect(getPromptResponses(rpcIo.outputLines, "manual")).toMatchObject([
+				{ success: true, data: { disposition: "handled", taskId: id } },
+			]);
+			expect(manager.status(id)?.state).toBe("reserved");
+			expect(hook).not.toHaveBeenCalled();
+			if (success) flush.resolve();
+			else flush.reject(new Error("write failed"));
+			await session.waitForIdle();
+			if (success) {
+				await manager.wait([id]);
+				expect(manager.result(id).reason).toBe("target_denied");
+				expect(hook).toHaveBeenCalledTimes(1);
+			} else {
+				expect(manager.list()).toEqual([]);
+				expect(hook).not.toHaveBeenCalled();
+			}
+			expect(getPromptResponses(rpcIo.outputLines, "manual")).toHaveLength(1);
+		} finally {
+			rpcIo.flush = undefined;
+			flush.resolve();
+			await cleanup();
+		}
 	});
 
 	it.each(["success", "failure", "cancel"])("acknowledges a long manual sidetask once before %s", async (result) => {

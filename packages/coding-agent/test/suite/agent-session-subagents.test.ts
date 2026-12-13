@@ -118,7 +118,7 @@ describe("built-in subagents", () => {
 
 	async function start(options?: {
 		mode?: "legacy" | "managed";
-		subagentHost?: "interactive" | "worker" | "print" | "json";
+		subagentHost?: AgentSession["subagentHost"];
 		cwd?: string;
 		persist?: boolean;
 		sessionManager?: SessionManager;
@@ -568,7 +568,9 @@ describe("built-in subagents", () => {
 		expect((await session.subagentExecutionStatus()).mode).toBe("legacy");
 		await session.prompt("/subagents mode managed");
 		expect(notify).toHaveBeenLastCalledWith(
-			expect.stringContaining("effective legacy, saved managed (limit 3, sidetask off). Run /reload"),
+			expect.stringContaining(
+				"effective legacy, saved managed (limit 3, sidetask off, background off). Run /reload",
+			),
 			"info",
 		);
 		expect(session.subagentTaskManager).toBeUndefined();
@@ -578,7 +580,7 @@ describe("built-in subagents", () => {
 		expect(await session.subagentExecutionStatus(16)).toMatchObject({
 			maxConcurrentTasks: 16,
 			message: expect.stringContaining(
-				"effective managed (limit 3, sidetask off), saved managed (limit 16, sidetask off). Run /reload",
+				"effective managed (limit 3, sidetask off, background off), saved managed (limit 16, sidetask off, background off). Run /reload",
 			),
 		});
 		expect(session.effectiveSubagentExecution.tasks.maxConcurrentTasks).toBe(3);
@@ -586,7 +588,7 @@ describe("built-in subagents", () => {
 		expect(await session.subagentExecutionStatus(true)).toMatchObject({
 			sidetask: true,
 			message: expect.stringContaining(
-				"effective managed (limit 16, sidetask off), saved managed (limit 16, sidetask on). Run /reload",
+				"effective managed (limit 16, sidetask off, background off), saved managed (limit 16, sidetask on, background off). Run /reload",
 			),
 		});
 		expect(session.classifySubagentCommand("/sidetask")).toBeUndefined();
@@ -594,9 +596,17 @@ describe("built-in subagents", () => {
 		expect(session.classifySubagentCommand("/sidetask")).toBe("sidetask");
 		expect((await session.subagentExecutionStatus()).message).toContain("No /reload required");
 		expect(session.effectiveSubagentExecution.tasks.maxConcurrentTasks).toBe(16);
+		expect(await session.subagentExecutionStatus({ backgroundExecution: true })).toMatchObject({
+			backgroundExecution: true,
+			message: expect.stringContaining("background on). Run /reload"),
+		});
+		expect(session.getToolDefinition("task_start")).toBeUndefined();
+		await session.reload();
+		expect(session.getCallableToolNames()).toContain("task_start");
 		await session.prompt("/subagents mode legacy");
 		expect(session.subagentTaskManager).toBeDefined();
 		await session.reload();
+		expect(session.getToolDefinition("task_start")).toBeUndefined();
 		expect(session.subagentTaskManager).toBeUndefined();
 		expect(session.effectiveSubagentExecution.tasks.maxConcurrentTasks).toBe(16);
 		expect(session.messages).toEqual([]);
@@ -694,7 +704,7 @@ describe("built-in subagents", () => {
 			await expect(session.reload()).rejects.toThrow("busy");
 			await session.prompt("/subagents mode status");
 			expect(notify).toHaveBeenLastCalledWith(
-				expect.stringContaining("saved managed (limit 1, sidetask off)"),
+				expect.stringContaining("saved managed (limit 1, sidetask off, background off)"),
 				"info",
 			);
 		} finally {
@@ -1458,9 +1468,6 @@ describe("built-in subagents", () => {
 		persist = false,
 		sessionManager?: SessionManager,
 	) {
-		const factory = vi
-			.spyOn(AgentSession.prototype as unknown as { _backgroundToolsEnabled(): boolean }, "_backgroundToolsEnabled")
-			.mockReturnValue(true);
 		return start({
 			subagentHost: "interactive",
 			tools,
@@ -1472,7 +1479,7 @@ describe("built-in subagents", () => {
 				subagentTasks: { backgroundExecution: true },
 				retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 },
 			}),
-		}).finally(() => factory.mockRestore());
+		});
 	}
 
 	function taskTools(session: AgentSession) {
@@ -2423,15 +2430,173 @@ describe("built-in subagents", () => {
 		}
 	});
 
-	test("background settings alone never publish controls", async () => {
-		const { session } = await start({
-			subagentHost: "interactive",
-			settingsManager: SettingsManager.inMemory({
-				subagentExecutionMode: "managed",
-				subagentTasks: { backgroundExecution: true },
-			}),
+	const backgroundSettings = () =>
+		SettingsManager.inMemory({ subagentExecutionMode: "managed", subagentTasks: { backgroundExecution: true } });
+	test.each(["interactive", "rpc", "sdk-long-lived", "sdk", "worker", "print", "json"] as const)(
+		"first request gates background routing for %s",
+		async (subagentHost) => {
+			const run = await start({ subagentHost, settingsManager: backgroundSettings(), noContextFiles: true });
+			const requests = parentRequests(run.session);
+			run.setResponses([fauxAssistantMessage("done")]);
+			await run.session.prompt("inspect");
+			const messages = requests.mock.calls[0]![1].messages;
+			const prompt = getCurrentSystemPrompt(messages);
+			const tools = getCurrentTools(messages) ?? [];
+			const enabled = ["interactive", "rpc", "sdk-long-lived"].includes(subagentHost);
+			for (const name of taskNames) expect(tools.some((tool) => tool.name === name)).toBe(enabled);
+			if (!enabled) {
+				expect(prompt).not.toMatch(/task_start|task_result|task_cancel/);
+				return;
+			}
+			expect(prompt).toContain("Use readsubagent first");
+			for (const phrase of [
+				"independent work",
+				"task_result",
+				"task_cancel",
+				"conflicting writes",
+				"Review the handoff",
+				"Do not poll",
+				"Specialist routing",
+			])
+				expect(prompt).toContain(phrase);
+			const schema = JSON.stringify(tools.find((tool) => tool.name === "task_start")?.parameters);
+			expect(schema).toContain("readsubagent");
+			expect(schema).not.toContain("sidetask");
+		},
+	);
+
+	test("long-lived SDK overlaps two scouts and parent work, cancels one and consumes the other twice", async () => {
+		profile("readsubagent", "scout");
+		const run = await start({
+			subagentHost: "sdk-long-lived",
+			settingsManager: backgroundSettings(),
+			tools: [...taskNames, "readsubagent", "ls"],
 		});
-		for (const name of taskNames) expect(session.getToolDefinition(name)).toBeUndefined();
+		const { session } = run;
+		const manager = session.subagentTaskManager!;
+		const events = settlements(session);
+		const both = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		// The parent parks after cancellation; worker completion must wake it independently.
+		manager.subscribe((status) => {
+			if (!status.required && status.state === "draining") release.resolve();
+		});
+		const workers: TranscriptContext[] = [];
+		const parents: TranscriptContext[] = [];
+		const calls = (...items: ReturnType<typeof fauxToolCall>[]) =>
+			fauxAssistantMessage(items, { stopReason: "toolUse" });
+		let overlap: string[] = [];
+		let receipts = 0;
+		const usage = () => session.sessionManager.getEntries().filter((e) => e.type === "usage");
+		const respond = async (context: TranscriptContext) => {
+			if (!tools(context).includes("task_start")) {
+				workers.push(context);
+				if (workers.length === 2) both.resolve();
+				await release.promise;
+				return fauxAssistantMessage(
+					JSON.stringify(context.messages).includes("alternative") ? "late" : "scout finding",
+				);
+			}
+			parents.push(context);
+			switch (parents.length) {
+				case 1:
+					return calls(
+						fauxToolCall("task_start", launch),
+						fauxToolCall("task_start", { ...optionalLaunch, request: { question: "alternative" } }),
+					);
+				case 2:
+					await both.promise;
+					return calls(fauxToolCall("ls", { path: "." }));
+				case 3:
+					overlap = manager.list().map((t) => t.state);
+					return calls(fauxToolCall("task_cancel", { id: manager.list().find((t) => !t.required)!.id }));
+				case 4: {
+					await manager.drain();
+					receipts = usage().length;
+					const id = manager.list().find((t) => t.required)!.id;
+					return calls(fauxToolCall("task_result", { id }), fauxToolCall("task_result", { id }));
+				}
+				default:
+					return fauxAssistantMessage("integrated");
+			}
+		};
+		run.setResponses(Array.from({ length: 7 }, () => respond));
+		try {
+			await session.prompt("Compare independent evidence");
+		} finally {
+			release.resolve();
+		}
+		expect(workers).toHaveLength(2);
+		for (const worker of workers) expect(JSON.stringify(worker.messages)).not.toContain("task_start");
+		expect(overlap).toEqual(["running", "running"]);
+		expect(getToolResult(run, "ls").isError).toBe(false);
+		expect(parents).toHaveLength(5);
+		expect(JSON.stringify(parents[4].messages).match(/scout finding/g)).toHaveLength(2);
+		const completed = manager.list().find((t) => t.required)!;
+		expect(completed).toMatchObject({ state: "completed", acknowledged: true });
+		expect(manager.list().find((t) => !t.required)?.state).toBe("cancelled");
+		// Both requests reached the provider. Faux charges one output token per four characters.
+		expect(receipts).toBe(2);
+		expect(
+			usage()
+				.map((entry) => entry.usage.output)
+				.sort(),
+		).toEqual([1, 4]);
+		expect(events).toEqual([expect.objectContaining({ outcome: "verified", ids: [completed.id] }), "settled"]);
+		await session.shutdown();
+	});
+
+	test("refreshes launcher schema and guidance when eligible specialists change", async () => {
+		const run = await start({
+			subagentHost: "sdk-long-lived",
+			settingsManager: backgroundSettings(),
+			noContextFiles: true,
+		});
+		const requests = parentRequests(run.session);
+		run.setResponses([fauxAssistantMessage("scout"), fauxAssistantMessage("debugger"), fauxAssistantMessage("none")]);
+		for (const roles of [["readsubagent"], ["debuggersubagent"], []]) {
+			run.session.setActiveToolsByName([...taskNames, ...roles]);
+			await run.session.prompt("inspect");
+			const messages = requests.mock.calls.at(-1)![1].messages;
+			const launcher = getCurrentTools(messages)?.find((tool) => tool.name === "task_start");
+			expect(getCurrentSystemPrompt(messages).includes("Use task_start")).toBe(roles.length > 0);
+			if (!roles.length) expect(launcher).toBeUndefined();
+			else {
+				expect(launcher?.description).toContain(`Eligible roles: ${roles[0]}.`);
+				expect(launcher?.parameters).toMatchObject({ properties: { role: { anyOf: [{ const: roles[0] }] } } });
+			}
+		}
+	});
+
+	test.each([0, 100000])("codemode-only first request respects inline budget %i", async (inlineBudget) => {
+		const run = await taskSession(
+			[createCodemodeExtension({ mode: "only", inlineBudget })],
+			[...taskNames, "readsubagent", "codemode"],
+		);
+		const requests = parentRequests(run.session);
+		run.setResponses([fauxAssistantMessage("done")]);
+		await run.session.prompt("inspect");
+		const messages = requests.mock.calls[0]![1].messages;
+		const tools = getCurrentTools(messages) ?? [];
+		expect(tools.map((tool) => tool.name)).toEqual(["codemode"]);
+		expect(getCurrentSystemPrompt(messages)).not.toContain("task_start");
+		for (const phrase of ["Eligible roles: readsubagent.", "deliveryToken", "Review the handoff"])
+			expect(tools[0]!.description.includes(phrase)).toBe(inlineBudget > 0);
+	});
+
+	test.each(["task_wait", "readsubagent"])("CLI exclusion %s suppresses launcher on first send", async (excluded) => {
+		const run = await start({
+			subagentHost: "rpc",
+			settingsManager: backgroundSettings(),
+			tools: [...taskNames, "readsubagent"],
+			excludeTools: [excluded],
+		});
+		const requests = parentRequests(run.session);
+		run.setResponses([fauxAssistantMessage("done")]);
+		await run.session.prompt("inspect");
+		const messages = requests.mock.calls[0]![1].messages;
+		expect(JSON.stringify(getCurrentTools(messages))).not.toContain("task_start");
+		expect(getCurrentSystemPrompt(messages)).not.toContain("task_start");
 	});
 
 	test.each(["filtered", "denied", "changed", "unloaded", "filter error", "intact"])(
@@ -2944,6 +3109,7 @@ describe("built-in subagents", () => {
 		const { session } = await taskSession();
 		const retained = session.agent.state.tools.find((tool) => tool.name === "task_start")!;
 		expect(retained).toBeDefined();
+		await session.subagentExecutionStatus({ backgroundExecution: false });
 		await session.reload();
 		expect(session.getToolDefinition("task_start")).toBeUndefined();
 		await expect(retained.execute("stale", launch)).rejects.toThrow();

@@ -1089,3 +1089,35 @@ Complementary existing tests in the changed suite: live scout model/progress and
 2026-12-13 09:30 UTC — Excluded internal loss flag from canonical result; added actual filtered implementation proof. Root npm run check passed (formatted four); isolated Vitest trio passed 294, one optional skip including original scout shape.
 <!-- implementationsubagent-confidence:131a277d-099f-41af-8f95-38e87d85922d:final:93% -->
 2026-12-13 09:30 UTC — Completed. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; packages/coding-agent Vitest subagent-task-manager, subagent-task-tools and suite/agent-session-subagents 294 passed, one skipped. Real manager and faux sessions verify active user run only, idle confirmation, sticky failure, unchanged retention and acknowledgment. Three core files, two tests above and ledger only. No deviations/blockers; TUI/RPC callers separate.
+
+## 3d — Background model activation
+<!-- implementationsubagent-confidence:610789fd-0c54-4556-a5b6-1202c09330f8:initial:88% -->
+2026-12-13 09:31 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing generation gate, declarations and faux host fixture support one activation path and focused validation. Isolated TMPDIR confirmed.
+<!-- implementationsubagent-confidence:610789fd-0c54-4556-a5b6-1202c09330f8:milestone-1:87% -->
+2026-12-13 09:33 UTC — `packages/coding-agent/src/{core/{agent-session,subagents/task-tools},modes/interactive/components/settings-selector}.ts` wired real gate, candidate roles, prompt/catalog and saved toggle. Next replace test activation and capture actual requests.
+<!-- implementationsubagent-confidence:610789fd-0c54-4556-a5b6-1202c09330f8:milestone-2:87% -->
+2026-12-13 09:34 UTC — Removed bypasses in `test/{suite/agent-session-subagents,default-tools-setting}.test.ts`, extended host, routing, budget, exclusion and `test/settings-selector.test.ts` checks. Isolated trio 331 passed, one skip, stale-control fixture expected disabled reload after mock removal. Explicitly disable before reload; add public trace.
+<!-- implementationsubagent-confidence:610789fd-0c54-4556-a5b6-1202c09330f8:milestone-3:84% -->
+2026-12-13 09:36 UTC — Explicit reload disable passed; new two-scout SDK trace timed out at 30s. Investigate callback ordering and park with debugger then repeat.
+<!-- implementationsubagent-confidence:610789fd-0c54-4556-a5b6-1202c09330f8:milestone-4:87% -->
+2026-12-13 09:38 UTC — Confirmed debugger finding at task-tools.ts:325 and agent-session.ts:1495: cancellation parks before fourth request. Release workers on draining instead. Trace now reaches retrieval, two receipts not one (both scouts sent). Verify each independently and no retrieval charges.
+<!-- implementationsubagent-confidence:610789fd-0c54-4556-a5b6-1202c09330f8:milestone-5:91% -->
+2026-12-13 09:39 UTC — Trace and reload now pass 2/2; per-worker output charges 1 and 4 confirmed before/after retrieval. Root npm run check passed (formatted five). Add MCP absence and dynamic role schema probes before final validation.
+<!-- implementationsubagent-confidence:610789fd-0c54-4556-a5b6-1202c09330f8:milestone-6:90% -->
+2026-12-13 09:41 UTC — New `test/readsubagent-mcp.test.ts` listing/denial passed in isolation (avoid project-model tests). Dynamic role probe expected const but TypeBox emitted singleton anyOf. Match actual schema and repeat.
+<!-- implementationsubagent-confidence:610789fd-0c54-4556-a5b6-1202c09330f8:final:93% -->
+2026-12-13 09:42 UTC — Completed background model activation. Matched singleton anyOf and shared final role descriptions with catalog. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two); packages/coding-agent requested Vitest trio passed 334, one optional skip; changed MCP case passed separately via `-t "fully opted-in MCP"` to avoid project-model cases. Real faux SDK, codemode and MCP evidence, not live provider choice. Three sources, four tests above and ledger only. No blockers or product deviations; /tasks, manual detachment and RPC handlers separate.
+
+## 3d — Manual background transfer
+<!-- implementationsubagent-confidence:2e795d2b-2fca-4205-af5f-faa4f2dcb05b:initial:89% -->
+2026-12-13 09:45 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing reserveTarget, linked hooks, RPC write barrier and loopback fixtures support one receipt-gated transfer and focused checks. Corrected shell quoting during orientation. No blockers.
+<!-- implementationsubagent-confidence:2e795d2b-2fca-4205-af5f-faa4f2dcb05b:milestone-1:87% -->
+2026-12-13 09:47 UTC — `packages/coding-agent/src/{core/{agent-session,subagents/{foreground,detached,task-tools}},modes/rpc/{rpc-mode,rpc-types}}.ts` bind manual UUID, explicit authority, linked reservation and awaited UI/RPC receipt. Next exercise delayed delivery, cancellation, controls and actual worker requests.
+<!-- implementationsubagent-confidence:2e795d2b-2fca-4205-af5f-faa4f2dcb05b:milestone-2:87% -->
+2026-12-13 09:48 UTC — Added `packages/coding-agent/test/{sidetask-selected,rpc-prompt-response-semantics}.test.ts` loopback and controlled RPC flush cases. Ready for isolated checks.
+<!-- implementationsubagent-confidence:2e795d2b-2fca-4205-af5f-faa4f2dcb05b:milestone-3:92% -->
+2026-12-13 09:49 UTC — Supplied isolated Vitest trio 352 passed, one optional skip. Root npm run check passed (formatted four files). Strengthen provider task_result, expiry and task-local cancellation evidence before final repeat.
+<!-- implementationsubagent-confidence:2e795d2b-2fca-4205-af5f-faa4f2dcb05b:milestone-4:93% -->
+2026-12-13 09:50 UTC — New manual UI subset 8/8 passed including follow-up task_result on loopback, injected expiry and post-transfer cancellation. Final root and focused validation next.
+<!-- implementationsubagent-confidence:2e795d2b-2fca-4205-af5f-faa4f2dcb05b:final:94% -->
+2026-12-13 09:51 UTC — Completed manual transfer. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted one test); packages/coding-agent Vitest sidetask-selected, rpc-prompt-response-semantics and suite/agent-session-subagents passed 354, one optional skip. Real manager and loopback with UI callback plus in-process RPC with controlled stdout flush, not standalone hosts. Six sources, two tests above and ledger only. No deviations or blockers; fork and user inspection surfaces remain separate.

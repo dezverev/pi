@@ -28,6 +28,7 @@ const report = JSON.stringify({
 
 interface Dispatch {
 	manual?: boolean;
+	background?: boolean;
 	persist?: boolean;
 	legacy?: boolean;
 	host?: "print" | "json" | "rpc" | "interactive";
@@ -57,6 +58,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	let child = false;
 	let redact = false;
 	let afterSend = () => {};
+	let retrieve: string | undefined;
 	const server = createServer(async (req, res) => {
 		let body = "";
 		for await (const data of req) body += data;
@@ -65,7 +67,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		const launch = dispatch && !dispatch.manual && captures.length === (dispatch.historyRead ? 3 : 1);
 		const research = dispatch && body.includes("You are sidetask,");
 		const assignment = { task: "Compare alternatives", ...(dispatch?.selected ? { contextMode: "selected" } : {}) };
-		const use = historyRead || launch || (child && captures.length === 1);
+		const use = retrieve || historyRead || launch || (child && captures.length === 1);
 		if (use || !child) afterSend();
 		const delta = use
 			? {
@@ -75,16 +77,18 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 							index: 0,
 							id: historyRead ? "prior_read" : "call_123",
 							type: "function",
-							function: launch
-								? dispatch.codemode
-									? {
-											name: "codemode",
-											arguments: JSON.stringify({
-												code: `return await tools.sidetask(${JSON.stringify(assignment)})`,
-											}),
-										}
-									: { name: "sidetask", arguments: JSON.stringify(assignment) }
-								: { name: "read", arguments: JSON.stringify({ path: "example" }) },
+							function: retrieve
+								? { name: "task_result", arguments: JSON.stringify({ id: retrieve }) }
+								: launch
+									? dispatch.codemode
+										? {
+												name: "codemode",
+												arguments: JSON.stringify({
+													code: `return await tools.sidetask(${JSON.stringify(assignment)})`,
+												}),
+											}
+										: { name: "sidetask", arguments: JSON.stringify(assignment) }
+									: { name: "read", arguments: JSON.stringify({ path: "example" }) },
 						},
 					],
 				}
@@ -97,6 +101,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 								? report
 								: "parent-answer",
 				};
+		retrieve = undefined;
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		res.end(
 			`data: ${JSON.stringify({ id: "loop", object: "chat.completion.chunk", model: "local", ...(research ? { usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 } } : {}), choices: [{ index: 0, delta, finish_reason: use ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`,
@@ -130,7 +135,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	const model = runtime.getPhysicalModel("localtest", "local")!;
 	const settingsManager = SettingsManager.inMemory({
 		subagentExecutionMode: dispatch?.legacy ? "legacy" : "managed",
-		subagentTasks: { sidetask: true },
+		subagentTasks: { sidetask: true, backgroundExecution: dispatch?.background ?? false },
 		cacheWarming: "off",
 		...(dispatch?.codemode ? { codemode: { mode: "only" as const } } : {}),
 		compaction: { enabled: false },
@@ -181,7 +186,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 							ids.push(event.toolCallId);
 							hooks.push(event.structuredContent);
 							await dispatch.after?.();
-							if (dispatch.manual && !event.isError)
+							if (dispatch.manual && !dispatch.background && !event.isError)
 								return { content: [{ type: "text", text: "filtered report" }] };
 						}
 					});
@@ -275,6 +280,9 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		hooks,
 		ids,
 		input,
+		retrieveNext: (id: string) => {
+			retrieve = id;
+		},
 		onFirstSend: (callback: () => void) => {
 			afterSend = callback;
 		},
@@ -456,6 +464,136 @@ it("refuses SDK spend without a UI and never inherits a physical reply after swi
 		expect(s.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(0);
 		expect(s.isIdle).toBe(true);
 	} finally {
+		await f.close();
+	}
+});
+
+it("hands off only after the UI receipt, then permits parent work and delivers an optional notice", async () => {
+	const receipt = Promise.withResolvers<void>();
+	const worker = Promise.withResolvers<void>();
+	const f = await fixture(undefined, undefined, {
+		manual: true,
+		background: true,
+		host: "interactive",
+		persist: true,
+		before: () => worker.promise,
+	});
+	const s = f.session;
+	const manager = s.subagentTaskManager!;
+	try {
+		const notify = vi.fn(() => receipt.promise);
+		await s.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+		await expect(s.prompt("/sidetask run too soon")).rejects.toThrow("--no-session");
+		await s.prompt("private parent turn");
+		const run = s.prompt("/sidetask run compare @example");
+		const [{ id, callId }] = manager.list();
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining(id), "info");
+		expect(manager.status(id)).toMatchObject({ state: "reserved", required: false, runId: callId });
+		await expect(s.prompt("early")).rejects.toThrow("busy");
+		expect(f.hooks).toEqual([]);
+		receipt.resolve();
+		await run;
+		expect(s.isIdle).toBe(true);
+		await s.prompt("independent work");
+		expect(manager.status(id)?.state).toBe("running");
+		expect(f.captures).toHaveLength(2);
+		expect(f.captures[1]).not.toContain("compare @example");
+		worker.resolve();
+		await manager.wait([id]);
+		expect(manager.result(id)).toMatchObject({
+			state: "completed",
+			value: { structuredContent: JSON.parse(report) },
+		});
+		expect(f.ids).toEqual([`${callId}/target`, `${callId}/target`]);
+		expect(f.captures[2]).toContain("compare @example");
+		expect(f.captures[2]).not.toMatch(/private parent turn|independent work|hidden-sentinel/);
+		expect(s.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(1);
+		expect(JSON.stringify(s.sessionManager.getEntries())).not.toContain("compare @example");
+		expect(f.captures).toHaveLength(3);
+		f.retrieveNext(id);
+		await s.prompt("next turn");
+		expect(f.captures[3]).toContain(id);
+		expect(f.captures[3]).toContain("task_result");
+		expect(f.captures[4]).toContain("Done");
+		expect(f.captures[4]).toContain("structuredContent");
+		expect(s.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(1);
+	} finally {
+		receipt.resolve();
+		worker.resolve();
+		await f.close();
+	}
+});
+
+it.each(["reject", "abort", "expired", "deny", "mutate", "excluded"] as const)(
+	"does not spend after manual %s",
+	async (mode) => {
+		const f = await fixture(undefined, undefined, {
+			manual: true,
+			background: true,
+			host: "interactive",
+			hook: mode === "deny" || mode === "mutate" ? mode : undefined,
+			excludeTools: mode === "excluded" ? ["task_result"] : [],
+		});
+		const s = f.session;
+		const manager = s.subagentTaskManager!;
+		const receipt = Promise.withResolvers<void>();
+		try {
+			await s.bindExtensions({ uiContext: createTestUiContext({ notify: () => receipt.promise }) });
+			const run = s.prompt("/sidetask run research");
+			const abort = mode === "abort" ? s.abort() : undefined;
+			if (mode === "expired") vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+			if (mode === "reject") receipt.reject(new Error("delivery failed"));
+			else receipt.resolve();
+			if (mode === "deny" || mode === "mutate") {
+				await run;
+				const [{ id }] = manager.list();
+				await manager.wait([id]);
+				expect(manager.result(id)).toMatchObject({
+					state: "failed",
+					reason: mode === "deny" ? "target_denied" : "target_changed",
+				});
+				expect(f.hooks).toEqual(["call"]);
+			} else {
+				await expect(run).rejects.toThrow(/abort|delivery failed|permission denied|expired/i);
+				await abort;
+				expect(f.hooks).toEqual([]);
+				expect(manager.list()).toEqual([]);
+			}
+			expect(manager.busy).toBe(false);
+			expect(f.captures).toEqual([]);
+		} finally {
+			if (mode === "expired") vi.mocked(Date.now).mockRestore();
+			receipt.resolve();
+			await f.close();
+		}
+	},
+);
+
+it("transfers signal ownership to the manual task until explicit cancellation", async () => {
+	const hold = Promise.withResolvers<void>();
+	const f = await fixture(undefined, undefined, {
+		manual: true,
+		background: true,
+		host: "interactive",
+		before: () => hold.promise,
+	});
+	const s = f.session;
+	const manager = s.subagentTaskManager!;
+	try {
+		await s.bindExtensions({ uiContext: createTestUiContext({ notify: vi.fn() }) });
+		const controller = new AbortController();
+		await s.prompt("/sidetask run research", { preflightSignal: controller.signal });
+		controller.abort();
+		await vi.waitFor(() => expect(f.hooks).toEqual(["call"]));
+		const [{ id, state }] = manager.list();
+		expect(state).toBe("running");
+		manager.cancel(id);
+		hold.resolve();
+		await manager.wait([id]);
+		expect(manager.result(id).state).toBe("cancelled");
+		expect(f.captures).toEqual([]);
+	} finally {
+		hold.resolve();
 		await f.close();
 	}
 });
