@@ -6,6 +6,7 @@ type RebindContext = {
 	unsubscribe?: () => void;
 	applyRuntimeSettings: () => void;
 	programStatus: { reset(): void };
+	taskActivity: { reset(): void };
 	renderCurrentSessionState: () => void;
 	bindCurrentSessionExtensions: () => Promise<void>;
 	subscribeToAgent: () => void;
@@ -42,6 +43,7 @@ describe("overlapping startup and replacement session rebinds", () => {
 			session: startupSession,
 			applyRuntimeSettings: () => {},
 			programStatus: { reset: () => {} },
+			taskActivity: { reset: vi.fn() },
 			renderCurrentSessionState: () => {},
 			bindCurrentSessionExtensions: () => {
 				bindCount += 1;
@@ -55,6 +57,8 @@ describe("overlapping startup and replacement session rebinds", () => {
 
 		const startupRebind = interactiveModePrototype.rebindCurrentSession.call(context);
 		expect(bindCount).toBe(1);
+		expect(context.taskActivity.reset).toHaveBeenCalledTimes(1);
+		expect(subscribeToAgent).not.toHaveBeenCalled();
 
 		context.session = replacementSession;
 		const replacementRebind = interactiveModePrototype.rebindCurrentSession.call(context, {
@@ -62,6 +66,7 @@ describe("overlapping startup and replacement session rebinds", () => {
 		});
 
 		expect(bindCount).toBe(2);
+		expect(context.taskActivity.reset).toHaveBeenCalledTimes(2);
 		expect(subscribeToAgent).toHaveBeenCalledTimes(1);
 
 		resolveStartupBind();
@@ -75,5 +80,6 @@ describe("overlapping startup and replacement session rebinds", () => {
 
 		expect(subscribeToAgent).toHaveBeenCalledTimes(1);
 		expect(updateTerminalTitle).toHaveBeenCalledTimes(1);
+		expect(context.taskActivity.reset).toHaveBeenCalledTimes(2);
 	});
 });

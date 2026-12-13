@@ -1456,3 +1456,11 @@ All four stages implemented. The approved design is unchanged from e5ec2ea34. Le
 ### Limitations
 
 Autonomous specialist selection by a live model was not tested or authorized. The automated evidence establishes actual provider-visible instructions, schemas and execution paths, not autonomous model judgment. Not every role, provider, race or OS was exercised with a standalone binary; the full role matrix uses controlled tests. Inheritance requires a verified plain configured OpenAI completions destination, not arbitrary built-in or extension transports. Release verification remains qualified by these limits; no publishing, release or push.
+
+## Release gate — interactive generation fixtures
+<!-- implementationsubagent-confidence:d021ad4a-74a6-40da-aae2-97c882b0fc57:initial:93% -->
+2026-12-13 20:53 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress: confirmed prototype reset and reload hooks; two regression suites and root check cover this test-only fix.
+<!-- implementationsubagent-confidence:d021ad4a-74a6-40da-aae2-97c882b0fc57:milestone-1:93% -->
+2026-12-13 20:54 UTC — Updated `packages/coding-agent/test/suite/regressions/{5943-session-start-notify,startup-session-rebind-duplicate-subscription}.test.ts`: assert reset order/counts, real blocker identity, successful reload and pre-teardown veto. Ready for focused checks.
+<!-- implementationsubagent-confidence:d021ad4a-74a6-40da-aae2-97c882b0fc57:final:97% -->
+2026-12-13 20:55 UTC — Completed. HF_TOKEN unset: root `npm run check` passed (Biome formatted one file), then both named Vitest suites passed 9/9. Real prototype tests verify ordering, single subscription, blocker focus/restoration and veto without UI reset. Two tests and ledger only; no deviations, blockers or remaining work.

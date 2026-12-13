@@ -42,6 +42,7 @@ type RebindContext = {
 	unsubscribe?: () => void;
 	applyRuntimeSettings: () => void;
 	programStatus: { reset(): void };
+	taskActivity: { reset(): void };
 	renderCurrentSessionState: () => void;
 	bindCurrentSessionExtensions: () => Promise<void>;
 	subscribeToAgent: () => void;
@@ -50,15 +51,28 @@ type RebindContext = {
 	updateTerminalTitle: () => void;
 };
 
+type ReloadHooks = {
+	beforeTeardown: () => Promise<void>;
+	beforeSessionStart: () => void | Promise<void>;
+};
+
+async function runReloadHooks(options: ReloadHooks): Promise<void> {
+	await options.beforeTeardown();
+	await options.beforeSessionStart();
+}
+
 type ReloadCommandContext = {
+	taskActivity: { reset(): void };
+	showReloadBox: () => void;
+	applyRuntimeSettings: () => void;
 	hideThinkingBlock: boolean;
 	session: {
 		isStreaming: boolean;
 		isCompacting: boolean;
-		reload: (options?: { beforeSessionStart?: () => void | Promise<void> }) => Promise<void>;
+		reload: (options: ReloadHooks) => Promise<void>;
 		resourceLoader: { getThemes: () => { themes: [] } };
 		extensionRunner: unknown;
-		modelRegistry: { getError: () => string | undefined };
+		modelRuntime: { getError: () => string | undefined };
 	};
 	settingsManager: {
 		getHttpIdleTimeoutMs: () => number;
@@ -99,6 +113,7 @@ type InteractiveModePrototype = {
 		options?: { extensions?: Array<{ path: string }>; force?: boolean; showDiagnosticsWhenQuiet?: boolean },
 	): void;
 	rebindCurrentSession(this: RebindContext, options?: { renderBeforeBind?: boolean }): Promise<void>;
+	showReloadBox(this: ReloadCommandContext): void;
 	handleReloadCommand(this: ReloadCommandContext): Promise<void>;
 };
 
@@ -120,16 +135,17 @@ type ReloadCommandContextOverrides = Omit<
 function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {}): ReloadCommandContext {
 	const editor = overrides.editor ?? {};
 	return {
+		taskActivity: overrides.taskActivity ?? { reset: () => {} },
+		showReloadBox: interactiveModePrototype.showReloadBox,
+		applyRuntimeSettings: overrides.applyRuntimeSettings ?? (() => {}),
 		hideThinkingBlock: overrides.hideThinkingBlock ?? false,
 		session: {
 			isStreaming: false,
 			isCompacting: false,
-			reload: async (options) => {
-				await options?.beforeSessionStart?.();
-			},
+			reload: runReloadHooks,
 			resourceLoader: { getThemes: () => ({ themes: [] }) },
 			extensionRunner: {},
-			modelRegistry: { getError: () => undefined },
+			modelRuntime: { getError: () => undefined },
 			...overrides.session,
 		},
 		settingsManager: {
@@ -164,7 +180,11 @@ function createReloadCommandContext(overrides: ReloadCommandContextOverrides = {
 		maybeSaveImplicitProjectTrustAfterReload: overrides.maybeSaveImplicitProjectTrustAfterReload ?? (() => false),
 		showStatus: overrides.showStatus ?? (() => {}),
 		showWarning: overrides.showWarning ?? (() => {}),
-		showError: overrides.showError ?? (() => {}),
+		showError:
+			overrides.showError ??
+			((message) => {
+				throw new Error(message);
+			}),
 	};
 }
 
@@ -252,6 +272,7 @@ describe("regression #5943: session_start transient UI", () => {
 
 		try {
 			const context: RebindContext = {
+				taskActivity: { reset: () => events.push("reset") },
 				applyRuntimeSettings: () => events.push("apply"),
 				programStatus: { reset: () => {} },
 				renderCurrentSessionState: () => events.push("render"),
@@ -270,7 +291,7 @@ describe("regression #5943: session_start transient UI", () => {
 
 			await interactiveModePrototype.rebindCurrentSession.call(context, { renderBeforeBind: true });
 
-			expect(events).toEqual(["apply", "render", "subscribe", "bind", "notify:Hello Error"]);
+			expect(events).toEqual(["reset", "apply", "render", "subscribe", "bind", "notify:Hello Error"]);
 		} finally {
 			harness.cleanup();
 		}
@@ -294,6 +315,7 @@ describe("regression #5943: session_start transient UI", () => {
 
 		try {
 			const context: RebindContext = {
+				taskActivity: { reset: () => events.push("reset") },
 				applyRuntimeSettings: () => {},
 				programStatus: { reset: () => {} },
 				renderCurrentSessionState: () => events.push("render"),
@@ -321,6 +343,7 @@ describe("regression #5943: session_start transient UI", () => {
 			await interactiveModePrototype.rebindCurrentSession.call(context, { renderBeforeBind: true });
 
 			expect(events).toEqual([
+				"reset",
 				"render",
 				"subscribe",
 				"bind",
@@ -347,6 +370,7 @@ describe("regression #5943: session_start transient UI", () => {
 
 		try {
 			const context: RebindContext = {
+				taskActivity: { reset: () => events.push("reset") },
 				applyRuntimeSettings: () => {},
 				programStatus: { reset: () => {} },
 				renderCurrentSessionState: () => events.push("render"),
@@ -374,7 +398,7 @@ describe("regression #5943: session_start transient UI", () => {
 			await interactiveModePrototype.rebindCurrentSession.call(context, { renderBeforeBind: true });
 			await harness.session.agent.waitForIdle();
 
-			expect(events.slice(0, 3)).toEqual(["render", "subscribe", "bind"]);
+			expect(events.slice(0, 4)).toEqual(["reset", "render", "subscribe", "bind"]);
 			expect(events).toContain("message_start:user:user from start");
 			expect(events).toContain("message_end:user:user from start");
 			expect(events).toContain("message_end:assistant:assistant from start");
@@ -422,10 +446,14 @@ describe("regression #5943: session_start transient UI", () => {
 		let context: ReloadCommandContext;
 		context = createReloadCommandContext({
 			settingsManager: { getHideThinkingBlock: () => true },
+			taskActivity: { reset: () => events.push("reset") },
+			resetExtensionUI: () => events.push("resetUI"),
+			applyRuntimeSettings: () => events.push("apply"),
+			showStatus: () => events.push("success"),
 			session: {
 				reload: async (options) => {
 					events.push("reload");
-					await options?.beforeSessionStart?.();
+					await runReloadHooks(options);
 					events.push(`start:${context.hideThinkingBlock}`);
 				},
 			},
@@ -437,13 +465,39 @@ describe("regression #5943: session_start transient UI", () => {
 		await interactiveModePrototype.handleReloadCommand.call(context);
 
 		expect(context.hideThinkingBlock).toBe(true);
-		expect(events).toEqual(["reload", "rebuild:true", "start:true"]);
+		expect(events).toEqual(["reload", "reset", "resetUI", "rebuild:true", "start:true", "apply", "success"]);
+	});
+
+	it("leaves the UI untouched when reload is vetoed before teardown", async () => {
+		const change = vi.fn();
+		const showError = vi.fn();
+		const context = createReloadCommandContext({
+			session: {
+				reload: async () => {
+					throw new Error("tasks running");
+				},
+			},
+			taskActivity: { reset: change },
+			resetExtensionUI: change,
+			editorContainer: { clear: change, addChild: change },
+			ui: { setFocus: change, requestRender: change },
+			rebuildChatFromMessages: change,
+			applyRuntimeSettings: change,
+			showStatus: change,
+			showError,
+		});
+
+		await interactiveModePrototype.handleReloadCommand.call(context);
+
+		expect(showError.mock.calls).toEqual([["Reload failed: tasks running"]]);
+		expect(change).not.toHaveBeenCalled();
 	});
 
 	it("keeps the reload blocker focused until async reload completes", async () => {
 		initTheme("dark", false);
 		const editor = {};
-		let focused: unknown;
+		let focused: unknown = editor;
+		const addChild = vi.fn();
 		let chatRestored = false;
 		let markReloadWaiting!: () => void;
 		let finishReload!: () => void;
@@ -456,9 +510,10 @@ describe("regression #5943: session_start transient UI", () => {
 
 		const context = createReloadCommandContext({
 			editor,
+			editorContainer: { addChild },
 			session: {
 				reload: async (options) => {
-					await options?.beforeSessionStart?.();
+					await runReloadHooks(options);
 					markReloadWaiting();
 					await reloadFinished;
 				},
@@ -474,14 +529,17 @@ describe("regression #5943: session_start transient UI", () => {
 		});
 
 		const reloadPromise = interactiveModePrototype.handleReloadCommand.call(context);
-		await reloadWaiting;
+		await Promise.race([reloadWaiting, reloadPromise]);
 
 		expect(chatRestored).toBe(true);
+		expect(focused).toBeInstanceOf(Container);
+		expect(focused).toBe(addChild.mock.calls[0][0]);
 		expect(focused).not.toBe(editor);
 
 		finishReload();
 		await reloadPromise;
 
 		expect(focused).toBe(editor);
+		expect(addChild).toHaveBeenLastCalledWith(editor);
 	});
 });
