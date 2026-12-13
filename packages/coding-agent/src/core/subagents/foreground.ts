@@ -1,0 +1,172 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
+import type { ImplementationGuidance } from "../settings-schema.ts";
+import type { ToolDef } from "../tools/index.ts";
+import type { ChildEnvironment } from "./child.ts";
+import { type SubagentName, subagentName } from "./names.ts";
+import { createSubagentSettings, profileFile } from "./profile.ts";
+import { readProjectSubagentModel } from "./project-model.ts";
+import type { SubagentTaskManager } from "./task-manager.ts";
+import { createSubagentTools } from "./tools.ts";
+
+// Bind selection inputs synchronously: admission (including the implementation lock) must
+// precede async profile loading. Don't create another runtime or retain credentials.
+function selection(role: SubagentName, cwd: string, env: ChildEnvironment) {
+	const settings = createSubagentSettings({ name: role, cwd, parentAgentDir: env.agentDir });
+	let project: ReturnType<typeof readProjectSubagentModel>;
+	try {
+		project = readProjectSubagentModel(env.cwd, role);
+	} catch (error) {
+		// Let the role produce its normal structured resolution failure.
+		return { model: "invalid-project-model", thinking: "unknown", key: String(error) };
+	}
+	const provider = project?.provider ?? settings.getDefaultProvider();
+	const id = project?.model ?? settings.getDefaultModel();
+	const model = provider || id ? `${provider ?? "*"}/${id ?? "*"}` : "automatic";
+	const thinking =
+		(provider && id && settings.getModelThinkingLevel(provider, id)) ||
+		settings.getDefaultThinkingLevel() ||
+		DEFAULT_THINKING_LEVEL;
+	const dir = join(env.agentDir, "subagents", role);
+	const models = profileFile(dir, env.agentDir, "models.json");
+	const files = [models, join(dirname(models), "models-store.json"), profileFile(dir, env.agentDir, "auth.json")].map(
+		(path) => {
+			const stat = statSync(path, { throwIfNoEntry: false });
+			// FileAuthStorageBackend creates both absent stores as {} on first use.
+			if (!stat || (path !== models && stat.size === 2 && readFileSync(path, "utf8") === "{}")) return [path];
+			return [path, stat.ino, stat.ctimeMs, stat.size];
+		},
+	);
+	const key = createHash("sha256")
+		.update(
+			JSON.stringify([
+				model,
+				thinking,
+				settings.getAllModelThinkingLevels(),
+				settings.getSettings().defaultTools,
+				settings.getBlockImages(),
+				files,
+				env.model?.provider,
+				env.model?.id,
+				env.allowImplementationDebugging,
+				env.allowReadSubagent,
+				env.blockImages,
+				env.blockToolImages,
+				env.excludedTools,
+			]),
+		)
+		.digest("hex");
+	return { model, thinking, key };
+}
+
+/** One per managed root runtime. Use the validated argument object's identity to carry
+ * the actual issuing message across async hooks, including nested and goal calls. */
+export class ForegroundDispatch {
+	private readonly turns = new WeakMap<object, string>();
+	private readonly calls = new WeakMap<object, { turnId: string; digest: string }>();
+	private runId: string = randomUUID();
+	private goalId?: string;
+
+	startRun(goal: boolean): void {
+		this.runId = randomUUID();
+		this.goalId = goal ? this.runId : undefined;
+	}
+
+	issue({ assistantMessage, toolCall, args }: BeforeToolCallContext): void {
+		if (!subagentName(toolCall.name) || !args || typeof args !== "object") return;
+		const turnId = this.turns.get(assistantMessage) ?? randomUUID();
+		this.turns.set(assistantMessage, turnId);
+		this.calls.set(args, { turnId, digest: createHash("sha256").update(JSON.stringify(args)).digest("hex") });
+	}
+
+	wrap(
+		tool: ToolDef,
+		environment: () => ChildEnvironment,
+		guidance: ImplementationGuidance | undefined,
+		current: () => { manager: SubagentTaskManager | undefined; leafId: string | null; callable: boolean },
+	): ToolDef {
+		const role = subagentName(tool.name)!;
+		return {
+			...tool,
+			execute: async (callId, args, signal, onUpdate, ctx) => {
+				const { manager, leafId, callable } = current();
+				if (!manager || !callable) throw new Error(`${role} is no longer callable`);
+				if (!args || typeof args !== "object") throw new Error(`Invalid ${role} input`);
+				const issue = this.calls.get(args);
+				const input = structuredClone(args);
+				if (issue && issue.digest !== createHash("sha256").update(JSON.stringify(input)).digest("hex"))
+					throw new Error(`Changed ${role} input after validation`);
+				const env = environment();
+				const cwd = resolve(env.cwd, "cwd" in input && typeof input.cwd === "string" ? input.cwd : ".");
+				const { model, thinking, key } = selection(role, cwd, env);
+				const recheck = () => {
+					const now = current();
+					if (manager !== now.manager || !now.callable) throw new Error(`${role} is no longer callable`);
+					if (selection(role, cwd, environment()).key !== key)
+						throw new Error(`${role} profile changed after admission`);
+				};
+				const { completion } = manager.foreground({
+					owner: manager.owner,
+					runId: this.runId,
+					goalId: this.goalId,
+					leafId: leafId ?? undefined,
+					turnId: issue?.turnId ?? this.runId,
+					callId,
+					role,
+					title: tool.label,
+					model,
+					thinking,
+					cwd,
+					signal,
+					recheck,
+					execute: async (taskContext, token) => {
+						let resolved: string | undefined;
+						const invocation: ChildEnvironment = {
+							...env,
+							taskContext,
+							checkProfile(actual, level) {
+								recheck();
+								if (model !== "automatic" && !model.includes("*") && actual !== model)
+									throw new Error(`${role} resolved a different model after admission`);
+								const reference = `${actual}:${level}`;
+								if (resolved && resolved !== reference)
+									throw new Error(`${role} profile changed between lenses`);
+								resolved = reference;
+								taskContext.selectProfile?.(actual, level);
+							},
+						};
+						if (role === "implementationsubagent" && !token)
+							throw new Error("Missing implementation reservation");
+						const native = createSubagentTools(() => invocation, guidance, token ? { token } : undefined).find(
+							(candidate) => candidate.name === role,
+						)!;
+						const value = await native.execute(
+							callId,
+							input,
+							taskContext.signal,
+							(update) => {
+								try {
+									onUpdate?.(update);
+								} catch {
+									/* Progress observers cannot interrupt a lens. */
+								}
+							},
+							ctx,
+						);
+						if (value.isError) return { state: "failed", reason: value.details?.status ?? "incomplete", value };
+						if (role === "implementationsubagent" && value.details?.handoffAccepted !== true)
+							return { state: "blocked", reason: "handoff_rejected", value };
+						return { state: "completed", value };
+					},
+				});
+				const result = await completion;
+				if (result.reason === "accounting_incomplete" && !result.value.isError)
+					throw new Error("accounting incomplete");
+				return result.value;
+			},
+		};
+	}
+}

@@ -118,6 +118,7 @@ export function createReadSubagentTool(environment: () => ChildEnvironment) {
 export function createSubagentTools(
 	environment: () => ChildEnvironment,
 	implementationGuidance?: ImplementationGuidance,
+	managed?: { token: symbol },
 ): ToolDef[] {
 	return [
 		defineTool(createReadSubagentTool(environment)),
@@ -193,7 +194,7 @@ export function createSubagentTools(
 			renderResult: (result, options, theme, context) =>
 				renderSubagentResult("vettingagents", result, options, theme, context),
 		}),
-		createImplementationTool(environment, implementationGuidance),
+		createImplementationTool(environment, implementationGuidance, managed),
 		defineTool({
 			name: "debuggersubagent",
 			label: "Debugger Subagent",

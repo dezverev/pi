@@ -82,6 +82,7 @@ export interface TaskContext {
 	readonly id: string;
 	readonly signal: AbortSignal;
 	readonly deadline: number;
+	selectProfile?(model: string, thinking: string): void;
 	update(progress: TaskProgress): void;
 	drainChildren(): Promise<void>;
 	finishChild(failed: boolean, receipts: { totals?: UsageTotals; incomplete: boolean }): void;
@@ -97,6 +98,7 @@ export interface TaskResult<T> {
 }
 
 export interface ImplementationLease {
+	transfer(context: TaskContext): symbol;
 	release(): void;
 }
 
@@ -104,7 +106,7 @@ export interface TaskRequest<T> extends TaskIdentity {
 	signal?: AbortSignal;
 	/** Compare the frozen binding with current permissions/profile; throw on drift. */
 	recheck(binding: Readonly<TaskIdentity>, context: TaskContext): void | Promise<void>;
-	execute(context: TaskContext, lease?: ImplementationLease): Promise<TaskResult<T>>;
+	execute(context: TaskContext, implementationToken?: symbol): Promise<TaskResult<T>>;
 }
 
 interface Live {
@@ -385,7 +387,7 @@ export class SubagentTaskManager {
 					await recheck(binding, context);
 					if (Date.now() >= job.expires) this.stop(job, "timeout");
 					context.signal.throwIfAborted();
-					return execute(context, job.lease);
+					return execute(context, job.lease?.transfer(context));
 				}),
 		};
 		if (role === implementation) {
@@ -501,6 +503,12 @@ export class SubagentTaskManager {
 				if (totals) child.progress = progress({ ...child.progress, ...totals });
 				if (failed || incomplete) child.failed = true;
 				if (incomplete) status.accountingIncomplete = true;
+			},
+			selectProfile: (model, thinking) => {
+				if (!open || signal.aborted || child) return;
+				status.model = model.slice(0, 256);
+				status.thinking = thinking.slice(0, 32);
+				this.publish(status);
 			},
 			update: (input) => {
 				if (!open || signal.aborted) return;

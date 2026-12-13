@@ -24,6 +24,7 @@ import type { TaskContext } from "./task-manager.ts";
 
 export interface ChildEnvironment {
 	taskContext?: TaskContext;
+	checkProfile?: (model: string, thinking: string) => void;
 	allowImplementationDebugging?: boolean;
 	allowReadSubagent: boolean;
 	excludedTools?: readonly string[];
@@ -313,6 +314,7 @@ async function executeChild(
 				session.getCallableToolNames().length === 0 &&
 				loader.getAgentsFiles().agentsFiles.length === 0 &&
 				loader.getExtensions().extensions.every((extension) => extension.path.startsWith("builtin:"));
+			environment.checkProfile?.(`${model.provider}/${model.id}`, session.thinkingLevel);
 			await session.prompt(task.prompt, {
 				expandPromptTemplates: false,
 				images: task.images,

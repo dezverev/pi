@@ -146,7 +146,10 @@ import {
 } from "./settings-manager.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
+import type { ChildEnvironment } from "./subagents/child.ts";
+import { ForegroundDispatch } from "./subagents/foreground.ts";
 import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goal.ts";
+import { reserveImplementation } from "./subagents/implementation.ts";
 import { parseSubagentCommand, subagentArgumentHint, subagentName } from "./subagents/names.ts";
 import { configureSubagentModel, configureSubagentThinking, describeSubagentProfile } from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
@@ -439,6 +442,7 @@ export class AgentSession {
 	private readonly workerTaskContext?: TaskContext;
 	private _effectiveSubagentExecution: SubagentExecutionSnapshot;
 	private _taskManager?: SubagentTaskManager;
+	private _foreground?: ForegroundDispatch;
 	private _movementLease?: SessionMovementLease;
 	private _ownerEpoch = 0;
 	private _transitioning = false;
@@ -634,7 +638,12 @@ export class AgentSession {
 	}
 
 	private _newTaskManager(snapshot: SubagentExecutionSnapshot): SubagentTaskManager {
-		return new SubagentTaskManager(this.sessionId, ++this._ownerEpoch, snapshot.tasks.maxConcurrentTasks);
+		return new SubagentTaskManager(
+			this.sessionId,
+			++this._ownerEpoch,
+			snapshot.tasks.maxConcurrentTasks,
+			reserveImplementation,
+		);
 	}
 
 	private _initializeRuntime(): void {
@@ -819,9 +828,11 @@ export class AgentSession {
 
 	/** `tool_call` handlers. `parentToolCallId` is set for calls another tool made. */
 	private async _beforeToolCall(
-		{ toolCall, args }: BeforeToolCallContext,
+		context: BeforeToolCallContext,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
+		this._foreground?.issue(context);
+		const { toolCall, args } = context;
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
 			return undefined;
@@ -2119,6 +2130,7 @@ export class AgentSession {
 	 */
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void, goal?: GoalRun): Promise<void> {
 		this._assertRuntimeReady();
+		this._foreground?.startRun(!!goal);
 		const priorLeaf = goal ? this.sessionManager.getLeafId() : null;
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
@@ -4167,24 +4179,37 @@ export class AgentSession {
 		if (!this._baseToolsOverride) {
 			const allowImplementationDebugging =
 				this._isAllowedTool("implementationsubagent") && this.settingsManager.getAllowImplementationDebugging();
-			for (const tool of createSubagentTools(
-				() => ({
-					agentDir: this._subagentAgentDir,
-					allowImplementationDebugging,
-					allowReadSubagent: !this._unloadedSubagents.has("readsubagent"),
-					excludedTools: this._excludedToolNames,
-					rustSymbols: this.rustSymbols,
-					taskContext: this.workerTaskContext,
-					cwd: this._cwd,
-					model: this.model,
-					persist: this.sessionFile !== undefined,
-					blockImages: this.settingsManager.getBlockImages(),
-					...(this._blockSubagentToolImages ? { blockToolImages: true } : {}),
-					appendUsage: (record) => this._appendUsage(record),
-				}),
-				this.settingsManager.getImplementationGuidance(),
-			)) {
-				if (!this._unloadedSubagents.has(tool.name)) this._baseToolDefinitions.set(tool.name, tool);
+			this._foreground = this._taskManager ? new ForegroundDispatch() : undefined;
+			const environment = (): ChildEnvironment => ({
+				agentDir: this._subagentAgentDir,
+				allowImplementationDebugging:
+					allowImplementationDebugging &&
+					(!this._foreground || this.settingsManager.getAllowImplementationDebugging()),
+				allowReadSubagent:
+					!this._unloadedSubagents.has("readsubagent") &&
+					(!this._foreground || this.settingsManager.getUseReadSubagent()),
+				excludedTools: this._excludedToolNames,
+				rustSymbols: this.rustSymbols,
+				taskContext: this.workerTaskContext,
+				cwd: this._cwd,
+				model: this.model,
+				persist: this.sessionFile !== undefined,
+				blockImages: this.settingsManager.getBlockImages(),
+				...(this._blockSubagentToolImages ? { blockToolImages: true } : {}),
+				appendUsage: (record) => this._appendUsage(record),
+			});
+			const guidance = this.settingsManager.getImplementationGuidance();
+			for (const tool of createSubagentTools(environment, guidance)) {
+				if (this._unloadedSubagents.has(tool.name)) continue;
+				const definition: ToolDefinition =
+					this._foreground?.wrap(tool, environment, guidance, () => ({
+						manager: this._taskManager,
+						leafId: this.sessionManager.getLeafId(),
+						callable:
+							this._toolDefinitions.get(tool.name)?.definition === definition &&
+							this.getCallableToolNames().includes(tool.name),
+					})) ?? tool;
+				this._baseToolDefinitions.set(tool.name, definition);
 			}
 		}
 

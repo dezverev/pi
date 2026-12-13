@@ -21,9 +21,65 @@ import {
 } from "./implementation-piece.ts";
 import { getImplementationGuidelines } from "./implementation-prompt.ts";
 import { limitReport } from "./report.ts";
+import type { ImplementationLease, TaskContext } from "./task-manager.ts";
 
 const NAME = "implementationsubagent";
-let active = false;
+interface Reservation {
+	token?: symbol;
+	context?: TaskContext;
+	running: boolean;
+	managerHeld: boolean;
+}
+
+let active: Reservation | undefined;
+
+function busy(): ImplementationPreflightError {
+	return new ImplementationPreflightError(
+		"busy",
+		`${NAME} already has an active piece; review its handoff before starting another.`,
+	);
+}
+
+/** Only the manager retains release authority. Dispatch gets a single-use token. */
+export function reserveImplementation(): ImplementationLease | undefined {
+	if (active) return undefined;
+	const reservation: Reservation = { running: false, managerHeld: true };
+	active = reservation;
+	return {
+		transfer(context) {
+			if (active !== reservation || !reservation.managerHeld || reservation.context) throw busy();
+			reservation.context = context;
+			reservation.token = Symbol(NAME);
+			return reservation.token;
+		},
+		release() {
+			if (active !== reservation || !reservation.managerHeld) return;
+			reservation.managerHeld = false;
+			if (!reservation.running) active = undefined;
+		},
+	};
+}
+
+function startImplementation(managed?: { token: symbol }): Reservation {
+	if (!managed) {
+		if (active) throw busy();
+		active = { running: true, managerHeld: false };
+		return active;
+	}
+	const { token } = managed;
+	if (
+		!active?.context ||
+		!active.token ||
+		token !== active.token ||
+		!active.managerHeld ||
+		active.context.signal.aborted ||
+		Date.now() >= active.context.deadline
+	)
+		throw busy();
+	active.token = undefined;
+	active.running = true;
+	return active;
+}
 
 const handoffSchema = Type.Object({
 	executionStatus: Type.Union([
@@ -98,6 +154,7 @@ const implementationParams = Type.Object(
 export function createImplementationTool(
 	environment: () => ChildEnvironment,
 	guidance: ImplementationGuidance = SETTINGS_DEFAULTS.implementationGuidance,
+	managed?: { token: symbol },
 ) {
 	return defineTool<typeof implementationParams, ImplementationToolDetails>({
 		name: NAME,
@@ -110,20 +167,14 @@ export function createImplementationTool(
 		outputSchema: handoffSchema,
 		parameters: implementationParams,
 		async execute(_id, params, signal, onUpdate) {
-			if (active) {
-				throw new ImplementationPreflightError(
-					"busy",
-					`${NAME} already has an active piece; review its handoff before starting another.`,
-				);
-			}
-			let piece: ReturnType<typeof normalizeImplementationPiece>;
+			const reservation = startImplementation(managed);
 			try {
-				piece = normalizeImplementationPiece(params.task, params.acceptanceCriteria, params.focusedValidation);
-			} catch (error) {
-				throw asImplementationPreflightError("invalid", error);
-			}
-			active = true;
-			try {
+				let piece: ReturnType<typeof normalizeImplementationPiece>;
+				try {
+					piece = normalizeImplementationPiece(params.task, params.acceptanceCriteria, params.focusedValidation);
+				} catch (error) {
+					throw asImplementationPreflightError("invalid", error);
+				}
 				signal?.throwIfAborted();
 				const env = environment();
 				let artifacts: Awaited<ReturnType<typeof resolveImplementationArtifacts>>;
@@ -216,7 +267,8 @@ export function createImplementationTool(
 					},
 				};
 			} finally {
-				active = false;
+				reservation.running = false;
+				if (!reservation.managerHeld) active = undefined;
 			}
 		},
 		renderCall: (args, theme) =>

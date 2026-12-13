@@ -13,6 +13,7 @@ import {
 	createImplementationTool,
 	type ImplementationHandoff,
 	ImplementationPreflightError,
+	reserveImplementation,
 } from "../src/core/subagents/implementation.ts";
 import { IMPLEMENTATION_DOC_ROOT } from "../src/core/subagents/implementation-docs.ts";
 import { writeProjectSubagentModel } from "../src/core/subagents/project-model.ts";
@@ -26,7 +27,9 @@ import {
 } from "../src/core/subagents/readsubagent-mcp.ts";
 import { runSubagentsMcpCommand } from "../src/core/subagents/readsubagent-mcp-command.ts";
 import { RustSymbols } from "../src/core/subagents/rust-symbols.ts";
+import { SubagentTaskManager, type TaskContext } from "../src/core/subagents/task-manager.ts";
 import { createReadSubagentTool } from "../src/core/subagents/tools.ts";
+import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 
 const environment: Omit<ChildEnvironment, "appendUsage"> = {
 	allowReadSubagent: true,
@@ -633,6 +636,35 @@ describe("implementationsubagent MCP adapter", () => {
 		expect(receipt(call).usage).toHaveLength(1);
 	});
 
+	test.each(["expired", "cancelled", "released"])("rejects an unused %s implementation token", async (state) => {
+		const controller = new AbortController();
+		const context: TaskContext = {
+			id: "piece",
+			signal: controller.signal,
+			deadline: state === "expired" ? Date.now() : Date.now() + 60_000,
+			update() {},
+			async drainChildren() {},
+			finishChild() {},
+			async child() {
+				throw new Error("Unexpected child");
+			},
+		};
+		const lease = reserveImplementation();
+		if (!lease) throw new Error("Expected available guard");
+		try {
+			const token = lease.transfer(context);
+			expect(() => lease.transfer(context)).toThrow(/active piece/);
+			if (state === "cancelled") controller.abort();
+			if (state === "released") lease.release();
+			const tool = wrapToolDefinition(
+				createImplementationTool(() => ({ ...environment, appendUsage() {} }), undefined, { token }),
+			);
+			await expect(tool.execute("call", implementationArgs)).rejects.toMatchObject({ reason: "busy" });
+		} finally {
+			lease.release();
+		}
+	});
+
 	test("exercises the real implementation concurrency guard through MCP", async () => {
 		const cwd = mkdtempSync(join(tmpdir(), "pi-subagents-mcp-"));
 		temporaryDirectories.push(cwd);
@@ -681,12 +713,37 @@ describe("implementationsubagent MCP adapter", () => {
 					blockToolImages: true,
 				},
 			});
+			const manager = new SubagentTaskManager("owner", 1, 1, reserveImplementation);
+			const binding = {
+				owner: manager.owner,
+				role: "implementationsubagent",
+				turnId: "turn",
+				callId: "call",
+				runId: "run",
+				title: "piece",
+				model: model.id,
+				thinking: "low",
+				cwd,
+				recheck() {},
+			} as const;
+			const invoke = (token?: symbol, taskContext?: TaskContext) =>
+				wrapToolDefinition(
+					createImplementationTool(
+						() => ({ ...environment, cwd, agentDir, taskContext, appendUsage() {} }),
+						undefined,
+						token === undefined ? undefined : { token },
+					),
+				).execute("call", implementationArgs, taskContext?.signal);
 			const first = client.callTool("implementationsubagent", implementationArgs);
 			const firstOutcome = await Promise.race([
 				started.promise.then(() => "started" as const),
 				first.then((value) => ({ value })),
 			]);
 			expect(firstOutcome).toBe("started");
+			expect(() =>
+				manager.foreground({ ...binding, execute: async () => ({ state: "completed", value: 1 }) }),
+			).toThrow(/busy/);
+			await expect(invoke()).rejects.toMatchObject({ reason: "busy" });
 			const second = await client.callTool("implementationsubagent", implementationArgs);
 			expect(second.isError).toBe(true);
 			expect(receipt(second)).toMatchObject({ status: "busy", usage: [] });
@@ -707,6 +764,34 @@ describe("implementationsubagent MCP adapter", () => {
 				model: `${model.provider}/${model.id}`,
 				handoff: { executionStatus: "completed", handoffAccepted: false },
 			});
+
+			faux.setResponses([fauxAssistantMessage("malformed managed report")]);
+			let stale: symbol | undefined;
+			const managed = manager.foreground({
+				...binding,
+				async execute(context, token) {
+					if (!token) throw new Error("Missing implementation token");
+					stale = token;
+					await expect(invoke(Symbol(), context)).rejects.toMatchObject({ reason: "busy" });
+					const running = invoke(token, context);
+					await expect(invoke(token, context)).rejects.toMatchObject({ reason: "busy" });
+					expect(receipt(await client.callTool("implementationsubagent", implementationArgs))).toMatchObject({
+						status: "busy",
+					});
+					const result = await running;
+					expect(result.structuredContent).toMatchObject({ executionStatus: "completed", handoffAccepted: false });
+					await expect(invoke(token, context)).rejects.toMatchObject({ reason: "busy" });
+					await expect(invoke()).rejects.toMatchObject({ reason: "busy" });
+					return { state: "blocked", value: result };
+				},
+			});
+			expect(reserveImplementation()).toBeUndefined();
+			expect((await managed.completion).state).toBe("blocked");
+			await expect(invoke(stale)).rejects.toMatchObject({ reason: "busy" });
+			faux.setResponses([fauxAssistantMessage("malformed direct report")]);
+			const direct = invoke();
+			expect(reserveImplementation()).toBeUndefined();
+			expect((await direct).structuredContent).toMatchObject({ executionStatus: "completed" });
 		} finally {
 			release.resolve();
 			faux.unregister();

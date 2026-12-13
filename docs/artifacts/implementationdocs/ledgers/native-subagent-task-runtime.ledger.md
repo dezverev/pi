@@ -195,3 +195,58 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:afd04a53-049a-4f15-950e-099c7b145b68:final:93% -->
 2026-12-13 04:03 UTC — Completed managed child cleanup and accounting. Split initialization; root `env -u HF_TOKEN npm run check` passed without fixes. From packages/coding-agent `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-subagents.test.ts` passed 77, skipped 1. Faux execution confirms nested failure propagation, cancellation, setup and shutdown accounting, observer isolation, progress, stats/footer and legacy fixture. Only seven core files, suite and ledger above changed. No blockers/deviations; root dispatch and live workflows remain separate.
+
+## 1d — Shared implementation reservation
+
+<!-- implementationsubagent-confidence:1e00e0ae-4569-43b5-876b-376f547e15dc:initial:91% -->
+04:04 UTC 2026-12-13 — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress: single guard, existing manager injection and MCP contention fixture give a bounded path to transfer and focused tests. No blockers.
+
+<!-- implementationsubagent-confidence:1e00e0ae-4569-43b5-876b-376f547e15dc:milestone-1:89% -->
+2026-12-13 04:06 UTC — `packages/coding-agent/src/core/subagents/task-manager.ts` now transfers a symbol, never release authority. Role edit rejected on duplicate anchor; retry with unique finally block. Next wire factory and test real guard.
+
+<!-- implementationsubagent-confidence:1e00e0ae-4569-43b5-876b-376f547e15dc:milestone-2:90% -->
+2026-12-13 04:07 UTC — `packages/coding-agent/src/core/{agent-session,subagents/implementation}.ts` wired shared reservation, token consumption, deadline and abort checks. Updated `test/subagent-task-manager.test.ts` for expiry, cancellation and stale release. Next exercise mixed callers.
+
+<!-- implementationsubagent-confidence:1e00e0ae-4569-43b5-876b-376f547e15dc:milestone-3:89% -->
+2026-12-13 04:08 UTC — Added mixed real-guard MCP, direct and managed faux execution, rejected handoff, stale/forged/replayed token checks in `packages/coding-agent/test/readsubagent-mcp.test.ts`. Ready for focused validation.
+
+<!-- implementationsubagent-confidence:1e00e0ae-4569-43b5-876b-376f547e15dc:milestone-4:92% -->
+2026-12-13 04:08 UTC — Focused Vitest 104/104 and root npm run check passed (Biome formatted four files). Add direct probes for unused tokens invalidated before role start and repeat checks.
+
+<!-- implementationsubagent-confidence:1e00e0ae-4569-43b5-876b-376f547e15dc:final:94% -->
+2026-12-13 04:09 UTC — Completed shared reservation seam only. HF_TOKEN unset: root `npm run check` passed (formatted one test); packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/implementation-handoff.test.ts test/readsubagent-mcp.test.ts test/subagent-task-manager.test.ts` passed 107/107 including unused expired, cancelled and released transfers. Real manager/role/MCP with faux provider; session wiring typechecked, foreground adapter deferred as requested. Only three core files, two tests above and ledger changed. No blockers/deviations.
+
+## 1d — Managed foreground dispatch
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:initial:88% -->
+2026-12-13 04:12 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. Single root registration seam, shared hook context, existing manager and faux scenarios support per-call binding and focused parity checks. In progress; no blockers.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:milestone-1:86% -->
+2026-12-13 04:14 UTC — Added root-only dispatch, assistant-message identity, role selection checks and result classification in `packages/coding-agent/src/core/{agent-session,subagents/{foreground,child,profile,task-manager,tools}}.ts`. Existing child scopes carry progress. Next exercise both modes, queued changes, generation and hook paths; verify resolved profile consistency.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:milestone-2:85% -->
+2026-12-13 04:16 UTC — Parameterized seven suite scenarios. Focused Vitest 92 passed, 1 skipped, 7 failed: new fixture saved mode after startup snapshot was frozen (`agent-session.ts:595`). Seed in-memory managed settings at creation and rerun.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:milestone-3:83% -->
+2026-12-13 04:16 UTC — Corrected fixture. Two runs: 93 passed, 1 skipped, 6 managed failures including `vettingagents profile changed after admission` during ordinary setup. Investigate profile stamp drift with debugger and repeat checks.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:milestone-4:89% -->
+2026-12-13 04:19 UTC — Confirmed debugger finding in `auth-storage.ts:77` and `models-store.ts:54`: absent stores initialize to `{}`. Normalized only empty auxiliary stores, asserted all five visual invocations. Original focused pair passed 99, 1 skip. Add queue, dedup, gate and generation evidence and run root check.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:milestone-5:88% -->
+2026-12-13 04:20 UTC — Root check formatted three files then Biome rejected implicit-any `project` in foreground.ts. Use project reader return type and repeat after additional coverage.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:milestone-6:86% -->
+2026-12-13 04:21 UTC — Fixed lint and added queue drift, handoff failures, dedup and generation tests. 110 passed, 1 skipped, 1 new reload assertion failed: no admissions after `_rebuildForReload` resets API providers. Re-register harness-only faux transport after reload and repeat.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:milestone-7:86% -->
+2026-12-13 04:22 UTC — Root Biome passed, formatted three files. tsc reported unknown args, missing optionality for pre-existing mock TaskContext, and test provider imported from main rather than compat. Narrow validated object, keep profile observer optional and use harness compat import.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:milestone-8:91% -->
+2026-12-13 04:23 UTC — Fixed type errors, reload transport confirmed. Focused pair passed 111, 1 skipped. Root check passed (formatted one file). Strengthen managed declaration parity, append failure and project selection assertions and reduce fixture formatting churn before final checks.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:milestone-9:92% -->
+2026-12-13 04:25 UTC — Managed digest, project and ambiguous append checks pass (115 passed, 1 skipped); root check passed and formatted suite. Add explicit negative visual verdict, release hook input snapshot on invocation and repeat focused validation.
+
+<!-- implementationsubagent-confidence:df73abc8-6ade-4821-991c-73d87bf6a1a7:final:93% -->
+2026-12-13 04:26 UTC — Completed 1d adapter. Retain only hook digest and turn ID; valid negative visual review confirmed completed. HF_TOKEN unset: root `npm run check` passed (formatted suite); packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/suite/agent-session-subagents.test.ts test/subagent-task-manager.test.ts` 115 passed, 1 optional skip. Real session/faux evidence covers all five, triple lenses, limit-one nesting, gate outcomes, cancellation, usage, codemode, goal, queued drift, dedup, generation changes and legacy surface. Six core files above, suite and ledger only. Automatic selection binds profile inputs then records resolved model/thinking at worker setup; no live credential/provider tests. No deviations or blockers. Controls and wider release checks remain separate.

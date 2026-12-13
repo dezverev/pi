@@ -205,7 +205,7 @@ function checkProfileErrors(settings: SettingsManager, extra: (string | undefine
 	if (errors.length) throw new Error(errors.join("\n"));
 }
 
-function profileFile(agentDir: string, parentDir: string, file: string): string {
+export function profileFile(agentDir: string, parentDir: string, file: string): string {
 	const own = join(agentDir, file);
 	return existsSync(own) ? own : join(parentDir, file);
 }

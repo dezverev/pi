@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { reserveImplementation } from "../src/core/subagents/implementation.ts";
 import {
 	SubagentTaskManager,
 	type TaskContext,
@@ -86,7 +87,7 @@ describe("generation and admission", () => {
 	it("holds the synchronous implementation lease and capacity through provisional rollback, abort or expiry", async () => {
 		const release = vi.fn();
 		const execute = vi.fn(async () => ok);
-		const lock = vi.fn(() => ({ release }));
+		const lock = vi.fn(() => ({ release, transfer: () => Symbol() }));
 		manager = new SubagentTaskManager("s", 1, 1, lock);
 		const controller = new AbortController();
 		const reserve = () => manager.reserve(request({ role: impl, execute, signal: controller.signal }));
@@ -111,9 +112,34 @@ describe("generation and admission", () => {
 		expect(manager.busy).toBe(false);
 	});
 
+	it("expires real reservations and retains the guard through cancelled setup", async () => {
+		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+		const ticket = manager.reserve(request({ role: impl }));
+		expect(reserveImplementation()).toBeUndefined();
+		await vi.advanceTimersByTimeAsync(30_000);
+		const held = gate();
+		const execute = vi.fn(async () => ok);
+		const job = manager.foreground(request({ role: impl, recheck: () => held.wait, execute }));
+		expect(() => ticket.commit()).toThrow();
+		manager.cancel(job.id);
+		expect(reserveImplementation()).toBeUndefined();
+		held.release();
+		await expect(job.completion).rejects.toThrow(/cancelled/);
+		expect(execute).not.toHaveBeenCalled();
+		const old = reserveImplementation();
+		expect(old).toBeDefined();
+		old?.release();
+		const next = reserveImplementation();
+		expect(next).toBeDefined();
+		old?.release();
+		expect(reserveImplementation()).toBeUndefined();
+		next?.release();
+	});
+
 	it("never queues implementations and requires delivery plus fresh run after rejection", async () => {
 		const release = vi.fn();
-		const lock = vi.fn(() => ({ release }));
+		const token = Symbol();
+		const lock = vi.fn(() => ({ release, transfer: () => token }));
 		manager = new SubagentTaskManager("s", 1, 1, lock);
 		const next = () => manager.foreground(request({ role: impl }));
 		launch();
@@ -124,8 +150,8 @@ describe("generation and admission", () => {
 		const held = gate();
 		const id = launch({
 			role: impl,
-			async execute(_, lease) {
-				expect(lease?.release).toBe(release);
+			async execute(_, transferred) {
+				expect(transferred).toBe(token);
 				await held.wait;
 				return { state: "blocked", value: { handoffAccepted: false } };
 			},
@@ -246,7 +272,7 @@ describe("queue and execution", () => {
 		["vettingagents", 30],
 	] as const)("times out %s setup and retains capacity until cleanup", async (role, minutes) => {
 		const release = vi.fn();
-		manager = new SubagentTaskManager("s", 1, 1, () => ({ release }));
+		manager = new SubagentTaskManager("s", 1, 1, () => ({ release, transfer: () => Symbol() }));
 		const held = gate();
 		const execute = vi.fn(async () => ok);
 		let signal!: AbortSignal;
@@ -336,7 +362,7 @@ describe("queue and execution", () => {
 	it("lets foreground abort win before terminal commit, not after; releases the guard only after descendants", async () => {
 		const held = gate();
 		const release = vi.fn();
-		manager = new SubagentTaskManager("s", 1, 2, () => ({ release }));
+		manager = new SubagentTaskManager("s", 1, 2, () => ({ release, transfer: () => Symbol() }));
 		const parent = new AbortController();
 		const first = manager.foreground(
 			request({
