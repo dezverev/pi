@@ -16,12 +16,14 @@ import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { RpcClient } from "../src/modes/rpc/rpc-client.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
 const rpcIo = vi.hoisted(() => ({
 	outputLines: [] as string[],
+	client: undefined as ((line: string) => void) | undefined,
 	flush: undefined as Promise<void> | undefined,
 	lineHandler: undefined as ((line: string) => void) | undefined,
 }));
@@ -32,6 +34,7 @@ vi.mock("../src/core/output-guard.js", () => ({
 	waitForRawStdoutBackpressure: vi.fn(async () => rpcIo.flush),
 	writeRawStdout: (line: string) => {
 		rpcIo.outputLines.push(line);
+		rpcIo.client?.(line);
 	},
 }));
 
@@ -88,6 +91,10 @@ async function createRuntimeHost(options: {
 	withAuth: boolean;
 	sidetask?: boolean;
 	background?: boolean;
+	poll?: boolean;
+	launch?: boolean;
+	parentGate?: Promise<void>;
+	host?: "rpc" | "print";
 	responseDelayMs: number;
 	model?: Model<any>;
 	extensionsResult?: LoadExtensionsResult;
@@ -103,6 +110,7 @@ async function createRuntimeHost(options: {
 		throw new Error("Test model not found");
 	}
 
+	let requests = 0;
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: {
@@ -114,8 +122,25 @@ async function createRuntimeHost(options: {
 			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() => {
 				stream.push({ type: "start", partial: createAssistantMessage("") });
-				setTimeout(() => {
-					stream.push({ type: "done", reason: "stop", message: createAssistantMessage("done") });
+				setTimeout(async () => {
+					await options.parentGate;
+					const message = createAssistantMessage("done");
+					requests++;
+					if (options.launch && requests === 1) {
+						message.content = [
+							{
+								type: "toolCall",
+								name: "task_start",
+								id: "launch",
+								arguments: { role: "sidetask", request: { task: "compare" }, required: true },
+							},
+						];
+						message.stopReason = "toolUse";
+					} else if (options.poll && requests <= 2) {
+						message.content = [{ type: "toolCall", name: "task_status", id: `poll-${requests}`, arguments: {} }];
+						message.stopReason = "toolUse";
+					}
+					stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
 				}, options.responseDelayMs);
 			});
 			return stream;
@@ -136,7 +161,7 @@ async function createRuntimeHost(options: {
 	}
 
 	const session = new AgentSession({
-		subagentHost: "rpc",
+		subagentHost: options.host ?? "rpc",
 		subagentAgentDir: tempDir,
 		initialActiveToolNames: options.background
 			? ["sidetask", "task_start", "task_result", "task_status", "task_wait", "task_cancel"]
@@ -207,13 +232,18 @@ async function startRpcMode(options: Parameters<typeof createRuntimeHost>[0]) {
 	const end = trackRpcListener(process.stdin, "end");
 	const tracked = [term, end, trackRpcListener(process, "SIGHUP")];
 	async function cleanup() {
+		rpcIo.client = undefined;
 		for (const listener of tracked) listener.remove();
 		await dispose();
 	}
 	try {
 		void runRpcMode(runtimeHost);
 		await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
-		return { lineHandler: rpcIo.lineHandler!, runtimeHost, signal: term.trigger, eof: end.trigger, cleanup };
+		const client = new RpcClient();
+		const transport = client as unknown as { process: unknown; handleLine(line: string): void };
+		transport.process = { exitCode: null, stdin: { writable: true, write: rpcIo.lineHandler } };
+		rpcIo.client = (line) => transport.handleLine(line);
+		return { client, lineHandler: rpcIo.lineHandler!, runtimeHost, signal: term.trigger, eof: end.trigger, cleanup };
 	} finally {
 		for (const listener of tracked) listener.capture();
 		if (!rpcIo.lineHandler) await cleanup();
@@ -224,6 +254,205 @@ describe("RPC prompt response semantics", () => {
 	afterEach(() => {
 		rpcIo.outputLines = [];
 		rpcIo.lineHandler = undefined;
+	});
+
+	const managed = { withAuth: true, responseDelayMs: 0, sidetask: true, background: true };
+
+	it("continues the parent, inspects and independently cancels a manual assignment", async () => {
+		const parent = Promise.withResolvers<void>();
+		const { client, runtimeHost, cleanup } = await startRpcMode({ ...managed, parentGate: parent.promise });
+		const { session } = runtimeHost;
+		const release = Promise.withResolvers<void>();
+		try {
+			const hook = vi.spyOn(session.extensionRunner, "emitToolCall").mockImplementation(async () => {
+				await release.promise;
+				return { block: true };
+			});
+			const receipt = await client.promptWithReceipt("/sidetask run compare");
+			const id = receipt.taskId!;
+			expect(receipt).toEqual({ disposition: "handled", taskId: expect.any(String) });
+			await vi.waitFor(() => expect(hook).toHaveBeenCalledOnce());
+			expect(await client.prompt("continue")).toBe("started");
+			expect(await client.listSubagentTasks()).toMatchObject([{ id, state: "running" }]);
+			expect(await client.inspectSubagentTask(id)).not.toHaveProperty("report");
+			expect(await client.cancelSubagentTask(id)).toMatchObject({ id, state: "draining" });
+			expect(session.isIdle).toBe(false);
+			release.resolve();
+			await session.subagentTaskManager!.wait([id]);
+			expect(await client.inspectSubagentTask(id)).toMatchObject({
+				state: "cancelled",
+				acknowledged: false,
+				report: { state: "cancelled" },
+			});
+			parent.resolve();
+			await session.waitForIdle();
+			const lines = parseOutputLines(rpcIo.outputLines);
+			expect(lines.filter((e) => e.type === "agent_settled")).toMatchObject([{ aborted: false }]);
+			const states = lines.filter((e) => e.type === "task_state");
+			expect(states.at(-1)).toEqual({
+				type: "task_state",
+				id,
+				owner: expect.any(String),
+				sequence: expect.any(Number),
+				state: "cancelled",
+				role: "sidetask",
+				detached: true,
+				required: false,
+			});
+			expect(lines.findIndex((e) => e.command === "prompt")).toBeLessThan(
+				lines.findIndex((e) => e.type === "task_state" && e.state === "running"),
+			);
+		} finally {
+			parent.resolve();
+			release.resolve();
+			await cleanup();
+		}
+	});
+
+	it("does not wait for a nonexistent parent settlement on handled receipts", async () => {
+		const { client, runtimeHost, cleanup } = await startRpcMode(managed);
+		try {
+			vi.spyOn(runtimeHost.session.extensionRunner, "emitToolCall").mockResolvedValue({ block: true });
+			const events = await client.promptAndWait("/sidetask run compare", undefined, 2000);
+			expect(events.some((e) => e.type === "agent_settled")).toBe(false);
+			await runtimeHost.session.waitForIdle();
+			const [task] = await client.listSubagentTasks();
+			await runtimeHost.session.subagentTaskManager!.wait([task.id]);
+			expect((await client.inspectSubagentTask(task.id)).report?.reason).toBe("target_denied");
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("returns controlled terminal evidence only in detail and requires explicit inspected recovery", async () => {
+		const { client, runtimeHost, cleanup, lineHandler } = await startRpcMode(managed);
+		const { session } = runtimeHost;
+		const manager = session.subagentTaskManager!;
+		let taskId: string;
+		const confirmation = { failureAcknowledged: true, artifactsInspected: true } as const;
+		try {
+			const ticket = manager.reserve(
+				{
+					owner: manager.owner,
+					role: "implementationsubagent",
+					runId: "run",
+					turnId: "turn",
+					callId: "call",
+					title: "piece",
+					model: "fixture",
+					thinking: "off",
+					cwd: ".",
+					recheck: () => {},
+					execute: async (context) => {
+						await context.child("readsubagent", async (child) =>
+							child.update({ calls: 1 }, [
+								{ id: "call", name: "read", args: { path: "private" }, status: "done", isError: false },
+							]),
+						);
+						return {
+							state: "failed",
+							value: { handoffAccepted: false, evidencePaths: ["ledger-marker"] },
+							reportLost: true,
+						};
+					},
+				},
+				true,
+			);
+			ticket.commit();
+			taskId = ticket.id;
+			await manager.wait([taskId]);
+			await expect(client.confirmImplementationRecovery(taskId, confirmation)).rejects.toThrow(/Inspect/);
+			expect(await client.listSubagentTasks()).toMatchObject([{ id: taskId, reportLost: true }]);
+			expect(rpcIo.outputLines.join("")).not.toContain("ledger-marker");
+			const detail = await client.inspectSubagentTask(taskId);
+			expect(detail.report?.value).toEqual({ handoffAccepted: false, evidencePaths: ["ledger-marker"] });
+			expect(detail.children).toHaveLength(1);
+			expect(rpcIo.outputLines.join("")).not.toContain("toolCalls");
+			for (const [index, command] of [
+				{ type: "confirm_implementation_recovery", taskId, failureAcknowledged: true },
+				{ type: "confirm_implementation_recovery", taskId, artifactsInspected: true, failureAcknowledged: "true" },
+				{ type: "inspect_subagent_task", taskId: {} },
+				{ type: "cancel_subagent_task", taskId: " " },
+				{ type: "list_subagent_tasks", taskId },
+				{ type: "cancel_subagent_task" },
+			].entries())
+				lineHandler(JSON.stringify({ ...command, id: `bad-${index}` }));
+			await vi.waitFor(() =>
+				expect(
+					parseOutputLines(rpcIo.outputLines).filter(
+						(e) => String(e.id).startsWith("bad-") && e.success === false,
+					),
+				).toHaveLength(6),
+			);
+			expect(manager.status(taskId)?.artifactsInspected).toBeUndefined();
+			await client.confirmImplementationRecovery(taskId, confirmation);
+			expect(await client.inspectSubagentTask(taskId)).toMatchObject({
+				state: "failed",
+				acknowledged: false,
+				artifactsInspected: true,
+				report: detail.report,
+			});
+		} finally {
+			await cleanup();
+		}
+		const fresh = await startRpcMode(managed);
+		try {
+			await expect(fresh.client.inspectSubagentTask(taskId)).rejects.toThrow(/unavailable/);
+			await expect(fresh.client.cancelSubagentTask(taskId)).rejects.toThrow(/unavailable/);
+			await expect(fresh.client.confirmImplementationRecovery(taskId, confirmation)).rejects.toThrow(/Inspect/);
+		} finally {
+			await fresh.cleanup();
+		}
+	});
+
+	it.each([{ sidetask: false }, { background: false }, { host: "print" as const }])(
+		"rejects unsupported task management %o",
+		async (options) => {
+			const { client, cleanup } = await startRpcMode({ ...managed, ...options });
+			try {
+				await expect(client.listSubagentTasks()).rejects.toThrow(/not enabled/);
+			} finally {
+				await cleanup();
+			}
+		},
+	);
+
+	it("reports a required model launch failure before settlement without a second prompt response", async () => {
+		const { client, runtimeHost, cleanup } = await startRpcMode({ ...managed, launch: true });
+		try {
+			vi.spyOn(runtimeHost.session.extensionRunner, "emitToolCall").mockImplementation(async (event) =>
+				event.toolName === "sidetask" ? { block: true } : undefined,
+			);
+			const events = await client.promptAndWait("delegate", undefined, 3000);
+			const [task] = await client.listSubagentTasks();
+			expect(task).toMatchObject({ required: true, state: "failed", acknowledged: false });
+			expect(events.slice(-2)).toMatchObject([
+				{ type: "task_run_outcome", outcome: "not_verified", ids: [task.id] },
+				{ type: "agent_settled", aborted: false },
+			]);
+			expect(events.some((e) => e.type === "task_state" && e.id === task.id && e.state === "failed")).toBe(true);
+			expect((await client.inspectSubagentTask(task.id)).report?.reason).toBe("target_denied");
+			expect(parseOutputLines(rpcIo.outputLines).filter((e) => e.command === "prompt")).toHaveLength(1);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("streams a typed non-success outcome before a single settlement", async () => {
+		const { client, cleanup } = await startRpcMode({ ...managed, poll: true });
+		try {
+			const events = await client.promptAndWait("poll twice", undefined, 3000);
+			const outcomes = events.filter((e) => e.type === "task_run_outcome");
+			expect(outcomes).toHaveLength(1);
+			expect(outcomes[0].outcome).toBe("not_verified");
+			expect(outcomes[0].reasons.length).toBeGreaterThan(0);
+			expect(events.at(-1)?.type).toBe("agent_settled");
+			expect(parseOutputLines(rpcIo.outputLines).filter((e) => e.type === "response")).toMatchObject([
+				{ success: true, data: { disposition: "started" } },
+			]);
+		} finally {
+			await cleanup();
+		}
 	});
 
 	it.each([true, false])("waits for the RPC task ID response before dispatch (flush success: %s)", async (success) => {

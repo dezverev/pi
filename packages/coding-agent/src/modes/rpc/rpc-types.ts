@@ -12,6 +12,14 @@ import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
+import type { SubagentTaskManager, TaskInspection, TaskSummary } from "../../core/subagents/task-manager.ts";
+
+export type RpcTaskDetail = Omit<TaskInspection, "children"> & {
+	children: Omit<TaskInspection["children"][number], "toolCalls">[];
+	report?: ReturnType<SubagentTaskManager["result"]>;
+};
+
+export type RpcPromptReceipt = { disposition: PromptDisposition; taskId?: string };
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -25,6 +33,18 @@ export type RpcCommand =
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "clear_queue" }
 	| { id?: string; type: "new_session"; parentSession?: string }
+
+	// User task controls
+	| { id?: string; type: "list_subagent_tasks" }
+	| { id?: string; type: "inspect_subagent_task"; taskId: string }
+	| { id?: string; type: "cancel_subagent_task"; taskId: string }
+	| {
+			id?: string;
+			type: "confirm_implementation_recovery";
+			taskId: string;
+			failureAcknowledged: true;
+			artifactsInspected: true;
+	  }
 
 	// State
 	| { id?: string; type: "get_state" }
@@ -114,13 +134,17 @@ export interface RpcSessionState {
 
 // Success responses with data
 export type RpcResponse =
+	| { id?: string; type: "response"; command: "list_subagent_tasks"; success: true; data: { tasks: TaskSummary[] } }
+	| { id?: string; type: "response"; command: "inspect_subagent_task"; success: true; data: RpcTaskDetail }
+	| { id?: string; type: "response"; command: "cancel_subagent_task"; success: true; data: TaskSummary }
+	| { id?: string; type: "response"; command: "confirm_implementation_recovery"; success: true }
 	// Prompting
 	| {
 			id?: string;
 			type: "response";
 			command: "prompt";
 			success: true;
-			data: { disposition: PromptDisposition; taskId?: string };
+			data: RpcPromptReceipt;
 	  }
 	| { id?: string; type: "response"; command: "steer"; success: true; data: { disposition: QueuedInputDisposition } }
 	| {

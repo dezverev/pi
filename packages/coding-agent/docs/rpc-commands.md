@@ -150,6 +150,37 @@ If an extension canceled:
 {"type": "response", "command": "new_session", "success": true, "data": {"cancelled": true}}
 ```
 
+## Subagent tasks
+
+These commands require a long-lived RPC root with effective `subagentExecutionMode: "managed"` and `subagentTasks.backgroundExecution: true`. They are user operations, independent of the model's enabled tools. Use `id` for request correlation and the opaque `taskId` for a task in the current generation. Invalid, expired or foreign handles return `success: false`. See [task events](rpc.md#run-lifecycle).
+
+With sidetask enabled, submit `/sidetask run` through `prompt` while idle, not `steer` or `follow_up`:
+
+```jsonl
+{"id":"p","type":"prompt","message":"/sidetask run Compare the approaches"}
+{"id":"p","type":"response","command":"prompt","success":true,"data":{"disposition":"handled","taskId":"<task-id>"}}
+```
+
+The receipt precedes dispatch of the optional worker. Continue using the parent; do not wait for `agent_settled` for this command. Watch task events for launch failure or completion. `RpcClient.promptWithReceipt()` returns the full data object; `prompt()` still returns just the disposition. `promptAndWait()` stops collecting when handled. Without background execution, a foreground assignment returns `started` and reports via UI notification before settlement.
+
+```jsonl
+{"id":"l","type":"list_subagent_tasks"}
+{"id":"i","type":"inspect_subagent_task","taskId":"<task-id>"}
+{"id":"c","type":"cancel_subagent_task","taskId":"<task-id>"}
+```
+
+- `listSubagentTasks()` returns `data.tasks`: active and recent summaries with task `id`, label, title, role, model, state, sequence, timestamps, flags and bounded progress and child metadata. No reports.
+- `inspectSubagentTask(taskId)` returns detail in `data`, including child durations and available usage, without local call history. Only terminal detached tasks include `data.report` (state, value and optional reason or evidence paths). A failed result is data, not a command error. Reading it does not bill, acknowledge model delivery or accept a handoff.
+- `cancelSubagentTask(taskId)` returns the current summary in `data`. Cancellation is cooperative, repeatable, may return `draining`, and does not abort the parent or siblings or undo edits. List, inspect and cancel also work during a parent run.
+
+For an irrecoverable failed implementation (`reportLost: true`), first inspect its terminal detail, review partial edits, ledger and validation artifacts, then obtain explicit user confirmation while the parent is idle:
+
+```json
+{"id":"r","type":"confirm_implementation_recovery","taskId":"<task-id>","failureAcknowledged":true,"artifactsInspected":true}
+```
+
+`confirmImplementationRecovery(taskId, {failureAcknowledged: true, artifactsInspected: true})` requires both literal confirmations. Success has no data and permits recovery only in a new user-directed run. It does not retry work, accept the failed handoff or change the previous run's outcome.
+
 ## State
 
 ### get_state

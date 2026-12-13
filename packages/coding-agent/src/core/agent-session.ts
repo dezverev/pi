@@ -168,7 +168,13 @@ import {
 } from "./subagents/profile.ts";
 import { RustSymbols } from "./subagents/rust-symbols.ts";
 import type { IssuedContext } from "./subagents/selected-context.ts";
-import type { SubagentTaskManager, TaskContext, TaskStatus } from "./subagents/task-manager.ts";
+import type {
+	SubagentTaskManager,
+	TaskContext,
+	TaskInspection,
+	TaskStatus,
+	TaskSummary,
+} from "./subagents/task-manager.ts";
 import type { TaskBatchSummary, TaskTools } from "./subagents/task-tools.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
@@ -520,6 +526,26 @@ export class AgentSession {
 		return this._taskManager;
 	}
 	private _reloadState: "ready" | "reloading" | "restart-required" = "ready";
+
+	/** Local snapshots only; independent of the model's current tool selection. */
+	listSubagentTasks(): TaskSummary[] {
+		this._assertRuntimeReady();
+		return this._taskManager?.listForInspection() ?? [];
+	}
+
+	inspectSubagentTask(id: string): TaskInspection | undefined {
+		this._assertRuntimeReady();
+		return this._taskManager?.inspect(id);
+	}
+
+	cancelSubagentTask(id: string): TaskSummary {
+		this._assertRuntimeReady();
+		const manager = this._taskManager;
+		const current = manager?.listForInspection().find((task) => task.id === id);
+		if (!manager || !current) throw new Error("Task unavailable");
+		manager.cancel(id);
+		return manager.listForInspection().find((task) => task.id === id) ?? { ...current, state: "cancelled" as const };
+	}
 
 	/** Trusted user controls only. Never expose as a model tool or treat as delivery. */
 	confirmImplementationRecovery(

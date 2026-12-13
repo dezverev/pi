@@ -78,6 +78,7 @@ class ChildModelResolutionError extends Error {
 }
 
 type ChildTask = {
+	lens?: Parameters<TaskContext["child"]>[2];
 	prompt: string;
 	cwd?: string;
 	images?: ImageContent[];
@@ -235,60 +236,71 @@ async function runWorker(
 		if (task.name === "sidetask") throw new Error("Sidetask requires managed execution");
 		return executeChild(task, environment, parentSignal, onProgress);
 	}
-	return environment.taskContext.child(task.name, async (context) => {
-		const signal = parentSignal ? AbortSignal.any([parentSignal, context.signal]) : context.signal;
-		const cleanup: WorkerCleanup = {};
-		const receipts = { incomplete: false };
-		let cleanupFailed = false;
-		let result: ChildResult | undefined;
-		const attempt = async (step?: () => unknown, accounting = false) => {
+	return environment.taskContext.child(
+		task.name,
+		async (context) => {
+			const signal = parentSignal ? AbortSignal.any([parentSignal, context.signal]) : context.signal;
+			const cleanup: WorkerCleanup = {};
+			const receipts = { incomplete: false };
+			let cleanupFailed = false;
+			let result: ChildResult | undefined;
+			const attempt = async (step?: () => unknown, accounting = false) => {
+				try {
+					await step?.();
+				} catch {
+					cleanupFailed = true;
+					if (accounting) receipts.incomplete = true;
+				}
+			};
 			try {
-				await step?.();
-			} catch {
-				cleanupFailed = true;
-				if (accounting) receipts.incomplete = true;
+				result = await executeChild(
+					task,
+					{ ...environment, taskContext: context },
+					signal,
+					(snapshot) => {
+						const { model, usage, latestOutputChars, toolCalls } = snapshot;
+						context.update(
+							{
+								...usage,
+								model,
+								latestOutputChars,
+								calls: toolCalls.length,
+								errors: toolCalls.filter((call) => call.isError).length,
+							},
+							toolCalls,
+						);
+						try {
+							onProgress?.(snapshot);
+						} catch {
+							// A foreground observer cannot invalidate the worker.
+						}
+					},
+					cleanup,
+				);
+			} finally {
+				await attempt(() => context.drainChildren());
+				await attempt(cleanup.unsubscribe);
+				await attempt(cleanup.unlink);
+				await attempt(cleanup.shutdown);
+				await attempt(cleanup.drain, true);
+				await attempt(() => {
+					if (cleanup.manager)
+						recordChildUsage(cleanup.manager.getEntries(), task.name, environment.appendUsage, receipts);
+				}, true);
+				await attempt(cleanup.flush);
+				await attempt(cleanup.dispose);
+				context.finishChild(
+					cleanupFailed || result?.status !== "completed",
+					receipts,
+					cleanupFailed ? "failed" : result?.status,
+				);
 			}
-		};
-		try {
-			result = await executeChild(
-				task,
-				{ ...environment, taskContext: context },
-				signal,
-				(snapshot) => {
-					const { model, usage, latestOutputChars, toolCalls } = snapshot;
-					context.update({
-						...usage,
-						model,
-						latestOutputChars,
-						calls: toolCalls.length,
-						errors: toolCalls.filter((call) => call.isError).length,
-					});
-					try {
-						onProgress?.(snapshot);
-					} catch {
-						// A foreground observer cannot invalidate the worker.
-					}
-				},
-				cleanup,
-			);
-		} finally {
-			await attempt(() => context.drainChildren());
-			await attempt(cleanup.unsubscribe);
-			await attempt(cleanup.unlink);
-			await attempt(cleanup.shutdown);
-			await attempt(cleanup.drain, true);
-			await attempt(() => {
-				if (cleanup.manager)
-					recordChildUsage(cleanup.manager.getEntries(), task.name, environment.appendUsage, receipts);
-			}, true);
-			await attempt(cleanup.flush);
-			await attempt(cleanup.dispose);
-			context.finishChild(cleanupFailed || result?.status !== "completed", receipts);
-		}
-		if (!cleanupFailed && !receipts.incomplete) return result;
-		const reason = receipts.incomplete ? "accounting incomplete" : "child cleanup failed";
-		return { ...result, status: "failed" as const, text: `${reason}: ${result.text}` };
-	});
+			if (!cleanupFailed && !receipts.incomplete) return result;
+			const reason = receipts.incomplete ? "accounting incomplete" : "child cleanup failed";
+			return { ...result, status: "failed" as const, text: `${reason}: ${result.text}` };
+		},
+		"lens" in task ? task.lens : undefined,
+	);
 }
 
 interface WorkerCleanup {

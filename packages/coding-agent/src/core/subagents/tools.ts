@@ -47,7 +47,7 @@ const VETTING_LENSES = [
 		label: "Consistency / severity",
 		focus: "Compare goals, requirements, design, implementation, tests and acceptance criteria. Identify contradictions, missing behavior and invariants that do not hold. Calibrate severity and separate blockers, major findings, minor issues and open questions.",
 	},
-];
+] as const;
 
 const SCOPE = {
 	path: Type.Optional(Type.String({ description: "Single repository-relative path to inspect." })),
@@ -156,6 +156,7 @@ export function createSubagentTools(
 						const run = await runChildAgent(
 							{
 								name: "vettingagents",
+								lens: label,
 								cwd,
 								instructions: VET_PROMPT,
 								prompt: `Assigned lens: ${label}\n${focus}\n\nVetting task:\n${task}\n\nScope and criteria: ${JSON.stringify(scope)}\n\n${lensInstructions}`,

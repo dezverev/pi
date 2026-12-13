@@ -43,7 +43,7 @@ Every command accepts an optional string `id`. A matching response repeats it:
 
 Use unique IDs whenever more than one command can be outstanding. Command handling is asynchronous, so clients should correlate by ID rather than response order.
 
-Session events generally have no command ID because they describe session activity. `bash_execution_update` is the exception: when the originating [`bash`](rpc-commands.md#bash) command has an ID, its output events repeat that ID.
+Session events generally have no command ID because they describe session activity. On `task_state`, `id` identifies the **task**, not an RPC command. `bash_execution_update` is the exception: when the originating [`bash`](rpc-commands.md#bash) command has an ID, its output events repeat that ID.
 
 An `extension_ui_response` uses the ID supplied by its `extension_ui_request`. It does not produce a normal command response.
 
@@ -67,6 +67,12 @@ A successful `prompt` response means the prompt was accepted, queued, or handled
 `data.disposition` reports what happened to the prompt. If it is `"handled"`, no run started for this prompt, so don't wait for `agent_settled`. See [RPC Commands](rpc-commands.md#prompt) for all values.
 
 Continue consuming [events](json.md) after that response. `agent_end` marks the end of one low-level agent run, but retries, overflow recovery, compaction, steering, or follow-up work can still follow. Wait for `agent_settled` when the client needs to know Pi will not continue automatically.
+
+For [managed background tasks](rpc-commands.md#subagent-tasks), parent settlement does not imply all children finished. `RpcClient.onEvent()` receives these typed events on the same channel:
+
+- `task_state`: `owner` (runtime namespace), `id`, per-task `sequence`, `role`, `detached`, `required`, and `state` (`reserved`, `queued`, `running`, `draining`, `completed`, `blocked`, `failed`, `cancelled`, or `launch_failed`). Progress can repeat a state. No reports or local tool history. A reservation may precede the prompt response; it is not a launch guarantee.
+- `task_run_outcome`: `runId`, `outcome` (`verified`, `not_verified`, or `aborted`), required task `ids` and `reasons`, before `agent_settled` on task-enabled parent runs. Check this even if `agent_settled.aborted` is false. Verification covers task obligations, not project approval.
+- `task_reports_discarding`: `owner`, `ids` and a warning `message` before uncollected reports are discarded. Handles do not survive owner changes or process exit.
 
 Subscribe before sending a prompt to avoid missing a fast completion. `RpcClient.promptAndWait()` does this internally. If using separate `RpcClient` calls, install the event listener before `prompt()` and call `waitForIdle()` only while a run is active.
 

@@ -1121,3 +1121,35 @@ Complementary existing tests in the changed suite: live scout model/progress and
 2026-12-13 09:50 UTC — New manual UI subset 8/8 passed including follow-up task_result on loopback, injected expiry and post-transfer cancellation. Final root and focused validation next.
 <!-- implementationsubagent-confidence:2e795d2b-2fca-4205-af5f-faa4f2dcb05b:final:94% -->
 2026-12-13 09:51 UTC — Completed manual transfer. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted one test); packages/coding-agent Vitest sidetask-selected, rpc-prompt-response-semantics and suite/agent-session-subagents passed 354, one optional skip. Real manager and loopback with UI callback plus in-process RPC with controlled stdout flush, not standalone hosts. Six sources, two tests above and ledger only. No deviations or blockers; fork and user inspection surfaces remain separate.
+
+## 3d — Local task inspection
+<!-- implementationsubagent-confidence:e069ff63-bf63-4391-9500-fe357d0e23d2:initial:89% -->
+2026-12-13 09:52 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Child snapshots, manager publication and session generation allow separate safe history with focused manager and faux checks. Corrected malformed directory probe; isolated TMPDIR present.
+<!-- implementationsubagent-confidence:e069ff63-bf63-4391-9500-fe357d0e23d2:milestone-1:87% -->
+2026-12-13 09:55 UTC — `packages/coding-agent/src/core/{agent-session,subagents/{child,tools,task-manager}}.ts` now project bounded private call labels and host snapshots. Next verify real lenses, omissions, cancellation and stale IDs; update budget stress to use valid model identifiers.
+<!-- implementationsubagent-confidence:e069ff63-bf63-4391-9500-fe357d0e23d2:milestone-2:88% -->
+2026-12-13 09:56 UTC — `packages/coding-agent/test/{subagent-task-manager,suite/agent-session-subagents}.test.ts` exercise expanded and evicted activity, receipt replacement, real lenses, disabled controls and reload. Running supplied checks.
+<!-- implementationsubagent-confidence:e069ff63-bf63-4391-9500-fe357d0e23d2:milestone-3:87% -->
+2026-12-13 09:56 UTC — Isolated Vitest trio 307 passed, one skip. Root check formatted five files then TS4053: public session return types reference private Child. Name public snapshot types, refine renderer projection and recheck.
+<!-- implementationsubagent-confidence:e069ff63-bf63-4391-9500-fe357d0e23d2:milestone-4:89% -->
+2026-12-13 09:57 UTC — Named TaskSummary/TaskInspection and exposed ChildUsage, duration and native worker outcome directly in inspection. Rechecking both commands.
+<!-- implementationsubagent-confidence:e069ff63-bf63-4391-9500-fe357d0e23d2:milestone-5:92% -->
+2026-12-13 09:58 UTC — Root check passed (formatted four); isolated trio 307 passed, one skip. Add explicit nested budget, malformed model and cross-worker eviction evidence before final checks.
+<!-- implementationsubagent-confidence:e069ff63-bf63-4391-9500-fe357d0e23d2:final:93% -->
+2026-12-13 09:59 UTC — Completed local inspection. Bounded scratch previews, protected model labels and verified nested oldest-first eviction. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted two); packages/coding-agent Vitest subagent-task-manager, subagent-task-tools and suite/agent-session-subagents passed 308, one optional skip. Manager and faux session checks verified private history isolation, active/terminal usage, stale owners and cancellation without model tools. Four core files, two tests above and ledger only. No deviations/blockers; UI/RPC callers remain separate.
+
+## 3d — Typed RPC task management
+<!-- implementationsubagent-confidence:5682d3b3-8621-4c31-bff1-b30c7286cccc:initial:90% -->
+2026-12-13 10:00 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Session APIs, JSONL dispatch and controlled RPC host support focused workflow and root checks. Corrected shell quoting on orientation probe; isolated TMPDIR present.
+<!-- implementationsubagent-confidence:5682d3b3-8621-4c31-bff1-b30c7286cccc:milestone-1:89% -->
+2026-12-13 10:03 UTC — `packages/coding-agent/src/modes/rpc/{rpc-client,rpc-mode,rpc-types}.ts` wired gated commands, history-free detail, recovery and promptWithReceipt. Existing JsonAgentSessionEvent includes task events. Next verify client and actual wire records with controlled tasks.
+<!-- implementationsubagent-confidence:5682d3b3-8621-4c31-bff1-b30c7286cccc:milestone-2:92% -->
+2026-12-13 10:04 UTC — Added JSONL client bridge and workflow, unsupported, malformed, stale, recovery and poll probes in `packages/coding-agent/test/rpc-prompt-response-semantics.test.ts`. Isolated supplied suite passed 29/29. Root check and docs next.
+<!-- implementationsubagent-confidence:5682d3b3-8621-4c31-bff1-b30c7286cccc:milestone-3:89% -->
+2026-12-13 10:04 UTC — Root check formatted four files, TS2322 fixture: broad StopReason invalid for done event. Use literal stop/toolUse and recheck; improve controlled parent timing.
+<!-- implementationsubagent-confidence:5682d3b3-8621-4c31-bff1-b30c7286cccc:milestone-4:92% -->
+2026-12-13 10:06 UTC — Narrowed done reason, gated parent, covered handled promptAndWait and updated `packages/coding-agent/docs/{rpc,rpc-commands}.md`. Isolated root check passed (formatted two), focused suite 30/30. Correct run-lifecycle link and strengthen delivery boundary before final verification.
+<!-- implementationsubagent-confidence:5682d3b3-8621-4c31-bff1-b30c7286cccc:milestone-5:93% -->
+2026-12-13 10:06 UTC — Corrected docs anchor. Required model launch probe passed: real task_start, target veto, matching ID, unacknowledged failed detail, not_verified before settlement and one prompt response. Final checks next.
+<!-- implementationsubagent-confidence:5682d3b3-8621-4c31-bff1-b30c7286cccc:final:94% -->
+2026-12-13 10:07 UTC — Completed typed RPC management. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted one test); from packages/coding-agent `node ../../node_modules/vitest/dist/cli.js --run test/rpc-prompt-response-semantics.test.ts` 31/31. Real in-process client/host with controlled JSONL, scripted parent and injected failed handoff, not standalone or paid providers. Three RPC sources, test, two docs and ledger above only. No deviations, blockers or remaining work for this piece.

@@ -397,11 +397,56 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	await rebindSession();
 	registerSignalHandlers();
 
+	// Recovery is only available after this RPC host has shown the lost handoff.
+	let inspectedFailure: string | undefined;
+
 	// Handle a single command
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
 		const id = command.id;
 
 		switch (command.type) {
+			case "list_subagent_tasks":
+			case "inspect_subagent_task":
+			case "cancel_subagent_task":
+			case "confirm_implementation_recovery": {
+				const effective = session.effectiveSubagentExecution;
+				const manager = session.subagentTaskManager;
+				if (
+					session.subagentHost !== "rpc" ||
+					effective.mode !== "managed" ||
+					!effective.tasks.backgroundExecution ||
+					!manager
+				)
+					throw new Error("Background tasks are not enabled for this RPC session");
+				const fields = ["id", "type"];
+				if (command.type !== "list_subagent_tasks") fields.push("taskId");
+				if (command.type === "confirm_implementation_recovery")
+					fields.push("failureAcknowledged", "artifactsInspected");
+				if (
+					(id !== undefined && typeof id !== "string") ||
+					Object.keys(command).some((key) => !fields.includes(key))
+				)
+					throw new Error("Invalid task command");
+				if (command.type === "list_subagent_tasks")
+					return success(id, command.type, { tasks: session.listSubagentTasks() });
+				const { taskId } = command;
+				if (typeof taskId !== "string" || !taskId.trim() || taskId.length > 128) throw new Error("Invalid taskId");
+				if (command.type === "cancel_subagent_task")
+					return success(id, command.type, session.cancelSubagentTask(taskId));
+				if (command.type === "confirm_implementation_recovery") {
+					if (taskId !== inspectedFailure) throw new Error("Inspect the failed implementation first");
+					session.confirmImplementationRecovery(taskId, command);
+					return success(id, command.type);
+				}
+				const task = session.inspectSubagentTask(taskId);
+				if (!task) throw new Error("Task unavailable");
+				const report = task.detached && task.endedAt !== undefined ? manager.result(taskId) : undefined;
+				return success(id, command.type, {
+					...task,
+					children: task.children.map(({ toolCalls: _localHistory, ...child }) => child),
+					report,
+				});
+			}
 			// =================================================================
 			// Prompting
 			// =================================================================
@@ -816,6 +861,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 			if (response) {
 				output(response);
+				if (
+					response.success &&
+					response.command === "inspect_subagent_task" &&
+					response.data.reportLost &&
+					response.data.state === "failed"
+				)
+					inspectedFailure = response.data.id;
 				await waitForRawStdoutBackpressure();
 			}
 			checkShutdownRequested();

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { UsageTotals } from "../usage-totals.ts";
+import type { ChildToolCall, ChildUsage } from "./activity.ts";
 import type { SubagentName } from "./names.ts";
 
 type Role = SubagentName | "sidetask";
@@ -35,6 +36,7 @@ export interface TaskProgress {
 	calls?: number;
 	turns?: number;
 	latestOutputChars?: number;
+	lastContextTokens?: number;
 	estimatedInput?: number;
 	estimatedOutput?: number;
 	input?: number;
@@ -45,7 +47,11 @@ export interface TaskProgress {
 	errors?: number;
 }
 
+type Lens = "Research / grounding" | "Feasibility against the live tree" | "Consistency / severity";
+
 interface Child {
+	label?: Lens;
+	status?: "completed" | "failed" | "aborted" | "timeout" | "loop_detected";
 	id: string;
 	parentId: string;
 	role: Role;
@@ -81,15 +87,137 @@ export interface TaskStatus extends Omit<TaskIdentity, "cwd"> {
 	omitted?: boolean;
 }
 
+type Preview = { childId: string; index: number; call: ChildToolCall };
+const safeTools = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "readsubagent", "debuggersubagent"]);
+
+function displayModel(model: string): string {
+	return /^[\w./:+-]{1,256}$/.test(model) && !model.includes("://") ? model : "unknown";
+}
+
+/** No invocation identifiers, owner, goal, input or canonical report in host views. */
+function summary(s: TaskStatus) {
+	const {
+		id,
+		label,
+		role,
+		state,
+		sequence,
+		detached,
+		required,
+		acknowledged,
+		reportLost,
+		artifactsInspected,
+		createdAt,
+		queuedAt,
+		startedAt,
+		endedAt,
+		reason,
+		possiblePartialEdits,
+		accountingIncomplete,
+		progress,
+		childCount,
+		activeChildren,
+		omitted,
+		children,
+	} = s;
+	return {
+		id,
+		label,
+		role,
+		state,
+		sequence,
+		detached,
+		required,
+		acknowledged,
+		reportLost,
+		artifactsInspected,
+		createdAt,
+		queuedAt,
+		startedAt,
+		endedAt,
+		reason,
+		possiblePartialEdits,
+		accountingIncomplete,
+		progress,
+		childCount,
+		activeChildren,
+		omitted,
+		children,
+		model: displayModel(s.model),
+		title: s.title.replace(/[\p{Cc}\p{Cf}]/gu, " "),
+	};
+}
+
+export type TaskSummary = ReturnType<typeof summary>;
+
+function inspectChild(child: Child, history: Preview[]) {
+	const { progress, ...worker } = child;
+	const toolCalls = history.filter((p) => p.childId === child.id).map((p) => p.call);
+	const {
+		model,
+		latestOutputChars,
+		calls,
+		errors,
+		input,
+		output,
+		cacheRead,
+		cacheWrite,
+		cost,
+		turns,
+		lastContextTokens,
+		estimatedInput,
+		estimatedOutput,
+	} = progress ?? {};
+	// Inclusive usage: sum only workers whose parentId is the root, not their descendants.
+	const usage: ChildUsage | undefined =
+		cost === undefined
+			? undefined
+			: {
+					input: input ?? 0,
+					output: output ?? 0,
+					cacheRead: cacheRead ?? 0,
+					cacheWrite: cacheWrite ?? 0,
+					cost,
+					turns: turns ?? 0,
+					lastContextTokens: lastContextTokens ?? 0,
+					estimatedInput: estimatedInput ?? 0,
+					estimatedOutput: estimatedOutput ?? 0,
+				};
+	return {
+		...worker,
+		model,
+		latestOutputChars,
+		calls,
+		errors,
+		toolCalls,
+		usage,
+		status:
+			worker.status ??
+			(worker.endedAt === undefined
+				? ("running" as const)
+				: worker.failed
+					? ("failed" as const)
+					: ("completed" as const)),
+		durationMs: (worker.endedAt ?? Date.now()) - worker.startedAt,
+		omittedCalls: Math.max(0, (calls ?? 0) - toolCalls.length),
+	};
+}
+
+export type TaskInspection = Omit<TaskSummary, "children"> & { children: ReturnType<typeof inspectChild>[] };
+
 export interface TaskContext {
 	readonly id: string;
 	readonly signal: AbortSignal;
 	readonly deadline: number;
 	selectProfile?(model: string, thinking: string): void;
-	update(progress: TaskProgress): void;
+	update(progress: TaskProgress, calls?: readonly ChildToolCall[]): void;
 	drainChildren(): Promise<void>;
-	finishChild(failed: boolean, receipts: { totals?: UsageTotals; incomplete: boolean }): void;
-	child<T>(role: Role, work: (context: TaskContext) => Promise<T>): Promise<T>;
+	finishChild(
+		failed: boolean,
+		receipts: { totals?: UsageTotals; incomplete: boolean },
+		status?: Child["status"],
+	): void;
+	child<T>(role: Role, work: (context: TaskContext) => Promise<T>, label?: Lens): Promise<T>;
 }
 
 /** Adapter supplies the final native verdict after hooks, validation and cleanup. */
@@ -146,11 +274,12 @@ function bytes(value: unknown): number {
 
 function progress(input: TaskProgress): TaskProgress {
 	const value: TaskProgress = {};
-	if (input.model !== undefined) value.model = input.model.slice(0, 256);
+	if (input.model !== undefined) value.model = displayModel(input.model);
 	for (const key of [
 		"calls",
 		"turns",
 		"latestOutputChars",
+		"lastContextTokens",
 		"estimatedInput",
 		"estimatedOutput",
 		"input",
@@ -238,10 +367,24 @@ export class SubagentTaskManager {
 		return () => this.observers.delete(observer);
 	}
 
+	// Separate from status so subscribers, waits and model controls never receive call history.
+	private readonly previews = new WeakMap<TaskStatus, Preview[]>();
+
 	private publish(status: TaskStatus): void {
 		status.sequence = ++this.sequence;
-		while (bytes(status) > 64 * 1024 && status.children.length) {
-			status.children.shift();
+		const history = this.previews.get(status) ?? [];
+		// Reserve expansion fields for every descendant and late acknowledgment/recovery flags.
+		const base = () => bytes(status) + 256 + 320 * status.children.length;
+		let size = base() + bytes(history);
+		while (size > 64 * 1024 && history.length) {
+			size -= bytes(history.shift());
+			status.omitted = true;
+		}
+		while (size > 64 * 1024 && status.children.length) {
+			const finished = status.children.findIndex((c) => c.endedAt !== undefined && c.parentId !== status.id);
+			const oldest = finished < 0 ? status.children.findIndex((c) => c.endedAt !== undefined) : finished;
+			status.children.splice(Math.max(0, oldest), 1);
+			size = base() + 2;
 			status.omitted = true;
 		}
 		if (!this.observers.size) return;
@@ -276,6 +419,20 @@ export class SubagentTaskManager {
 					[...this.recent.values()],
 				),
 		);
+	}
+
+	listForInspection(): TaskSummary[] {
+		return this.closed ? [] : this.list().map(summary);
+	}
+
+	inspect(id: string): TaskInspection | undefined {
+		const status = this.lookup(id);
+		if (this.closed || !status) return undefined;
+		const history = this.previews.get(status) ?? [];
+		return structuredClone({
+			...summary(status),
+			children: status.children.map((child) => inspectChild(child, history)),
+		});
 	}
 
 	result(id: string): Omit<TaskResult<unknown>, "state"> & { state: Terminal } {
@@ -328,7 +485,7 @@ export class SubagentTaskManager {
 			job.binding = (async () => {
 				const { model, thinking } = await bind(job.controller.signal);
 				if (job.stop) return;
-				job.status.model = model.slice(0, 256);
+				job.status.model = displayModel(model);
 				job.status.thinking = thinking.slice(0, 32);
 				this.publish(job.status);
 			})();
@@ -399,7 +556,7 @@ export class SubagentTaskManager {
 			goalId,
 			leafId,
 			role,
-			model,
+			model: displayModel(model),
 			thinking,
 			title: request.title.slice(0, 120),
 			id,
@@ -557,8 +714,9 @@ export class SubagentTaskManager {
 			async drainChildren() {
 				while (children.size) await Promise.all(children);
 			},
-			finishChild: (failed, { totals, incomplete }) => {
+			finishChild: (failed, { totals, incomplete }, outcome) => {
 				if (!open || !child) return;
+				child.status = incomplete ? "failed" : outcome;
 				child.hasReceipt = totals !== undefined;
 				// Replace (never add to) live estimates with inclusive receipts, including shutdown.
 				if (totals) child.progress = progress({ ...child.progress, ...totals });
@@ -567,18 +725,48 @@ export class SubagentTaskManager {
 			},
 			selectProfile: (model, thinking) => {
 				if (!open || signal.aborted || child) return;
-				status.model = model.slice(0, 256);
+				status.model = displayModel(model);
 				status.thinking = thinking.slice(0, 32);
 				this.publish(status);
 			},
-			update: (input) => {
+			update: (input, calls) => {
 				if (!open || signal.aborted) return;
+				if (child && calls && status.children.includes(child)) {
+					const history = this.previews.get(status) ?? [];
+					this.previews.set(status, history);
+					// Activity snapshots are cumulative in insertion order. Never resurrect evicted calls.
+					for (const item of history) {
+						if (item.childId !== child.id) continue;
+						const call = calls[item.index];
+						if (!call) continue;
+						item.call.status = call.status === "running" ? "running" : "done";
+						item.call.isError = call.isError === true;
+					}
+					// Even the shortest serialized preview exceeds 64 bytes. Bound scratch space too.
+					const first = child.progress?.calls ?? 0;
+					if (calls.length - first > 1024) status.omitted = true;
+					for (let index = Math.max(first, calls.length - 1024); index < calls.length; index++) {
+						const { name, status, isError } = calls[index];
+						history.push({
+							childId: child.id,
+							index,
+							call: {
+								id: String(index + 1),
+								name: safeTools.has(name) ? name : "tool",
+								args: undefined,
+								status: status === "running" ? "running" : "done",
+								isError: isError === true,
+							},
+						});
+					}
+					input = { ...input, calls: calls.length };
+				}
 				(child ?? status).progress = progress(input);
 				this.publish(status);
 			},
-			child: (role, worker) => {
+			child: (role, worker, label) => {
 				if (!open || signal.aborted) throw new Error("Task scope closed");
-				const node: Child = { id: randomUUID(), parentId: id, role, startedAt: Date.now() };
+				const node: Child = { id: randomUUID(), parentId: id, role, label, startedAt: Date.now() };
 				status.children.push(node);
 				status.childCount++;
 				status.activeChildren++;

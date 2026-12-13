@@ -554,6 +554,112 @@ describe("retention", () => {
 		expect(manager.list()).toHaveLength(32);
 	});
 
+	it("inspects cumulative calls without retaining private fields, reviving evicted previews or acknowledging", async () => {
+		const entered = gate();
+		const hold = gate();
+		const events: TaskStatus[] = [];
+		manager.subscribe((s) => {
+			events.push(s);
+		});
+		const id = launch({
+			async execute(root) {
+				await root.child("readsubagent", async (child) => {
+					const calls = Array.from({ length: 1200 }, (_, i) => ({
+						id: `private-${i}`,
+						name: i === 1199 ? "private-extension" : "read",
+						args: { image: "private-data" },
+						status: "running" as const,
+						isError: false,
+					}));
+					child.update({ model: "provider/worker", turns: 1, cost: 3 }, calls);
+					entered.release();
+					await hold.wait;
+					child.update(
+						{ model: "provider/worker", turns: 2, cost: 4 },
+						calls.map((c) => ({ ...c, status: "done", isError: true })),
+					);
+					child.finishChild(false, {
+						incomplete: false,
+						totals: { input: 10, output: 4, cost: 5, cacheRead: 0, cacheWrite: 0 },
+					});
+				});
+				return { ...ok, value: "private-report" };
+			},
+		});
+		await entered.wait;
+		const active = manager.inspect(id)!;
+		expect(active).toMatchObject({
+			state: "running",
+			omitted: true,
+			children: [{ status: "running", calls: 1200, usage: { cost: 3 } }],
+		});
+		const worker = active.children[0];
+		expect(worker.omittedCalls).toBeGreaterThan(0);
+		expect(worker.toolCalls[0]).toMatchObject({
+			id: String(worker.omittedCalls + 1),
+			name: "read",
+			status: "running",
+		});
+		expect(worker.toolCalls.at(-1)).toMatchObject({ id: "1200", name: "tool" });
+		expect(Buffer.byteLength(JSON.stringify(active))).toBeLessThanOrEqual(65536);
+		worker.toolCalls.length = 0;
+		expect(manager.inspect(id)!.children[0].toolCalls.length).toBe(1200 - worker.omittedCalls);
+		hold.release();
+		await manager.drain();
+		await vi.runAllTicks();
+		const final = manager.inspect(id)!;
+		expect(final.children[0]).toMatchObject({
+			hasReceipt: true,
+			status: "completed",
+			usage: { cost: 5, turns: 2, input: 10 },
+		});
+		expect(final.children[0].omittedCalls).toBeGreaterThanOrEqual(worker.omittedCalls);
+		expect(final.children[0].toolCalls.at(-1)).toMatchObject({ status: "done", isError: true });
+		expect(Buffer.byteLength(JSON.stringify(final))).toBeLessThanOrEqual(65536);
+		expect(JSON.stringify(final)).not.toContain("private");
+		expect(events.length).toBeGreaterThan(0);
+		expect(JSON.stringify([events, manager.listForInspection(), manager.status(id)])).not.toMatch(
+			/private|toolCalls/,
+		);
+		expect(manager.result(id).value).toBe("private-report");
+		expect(manager.status(id)?.acknowledged).toBe(false);
+		await manager.shutdown();
+		expect(manager.inspect(id)).toBeUndefined();
+	});
+
+	it("evicts previews across descendants before losing worker summaries", async () => {
+		const id = launch({
+			model: "https://user:private@host/model",
+			async execute(root) {
+				await root.child("debuggersubagent", async (worker) => {
+					const call = {
+						id: "private-id",
+						name: "read",
+						status: "done" as const,
+						isError: false,
+						args: "private-args",
+					};
+					worker.update({ model: "provider/model" }, [call]);
+					await worker.child("readsubagent", async (nested) => {
+						nested.update({ model: "provider/model?token=private" }, Array(700).fill(call));
+					});
+					worker.update({ model: "provider/model" }, [call, { ...call, name: "grep" }]);
+				});
+				return ok;
+			},
+		});
+		await manager.drain();
+		const detail = manager.inspect(id)!;
+		expect(detail.children).toHaveLength(2);
+		const [parent, nested] = detail.children;
+		expect(parent).toMatchObject({ model: "provider/model", omittedCalls: 1, toolCalls: [{ name: "grep" }] });
+		expect(nested.parentId).toBe(parent.id);
+		expect(nested.omittedCalls).toBeGreaterThan(0);
+		expect(nested.toolCalls.length + nested.omittedCalls).toBe(700);
+		expect(JSON.stringify([detail, manager.status(id)])).not.toContain("private");
+		expect(Buffer.byteLength(JSON.stringify(detail))).toBeLessThanOrEqual(65536);
+	});
+
 	it("bounds UTF-8 evidence separately from sanitized metadata; never truncates into success", async () => {
 		const data = {
 			state: "completed",
@@ -563,8 +669,8 @@ describe("retention", () => {
 		const execute = async (context: TaskContext) => {
 			const extra = { calls: 1, prompt: "private" };
 			context.update(extra);
-			for (let i = 0; i < 50; i++) {
-				await context.child("readsubagent", async (child) => child.update({ model: "\u0001".repeat(256) }));
+			for (let i = 0; i < 200; i++) {
+				await context.child("readsubagent", async (child) => child.update({ model: "m".repeat(256) }));
 			}
 			return { ...data, evidencePaths: [...data.evidencePaths] };
 		};

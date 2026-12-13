@@ -3424,16 +3424,23 @@ describe("built-in subagents", () => {
 			session.setActiveToolsByName(taskNames);
 			expect(session.getCallableToolNames()).not.toContain("task_start");
 			session.setActiveToolsByName([]);
-			const [task] = manager.list();
+			const [task] = session.listSubagentTasks();
 			expect(task.state).toBe("running");
-			manager.cancel(task.id);
-			expect(manager.status(task.id)?.state).toBe("draining");
+			expect(session.inspectSubagentTask(task.id)?.children).toHaveLength(1);
+			expect(session.cancelSubagentTask(task.id).state).toBe("draining");
+			expect(session.cancelSubagentTask(task.id).state).toBe("draining");
 		} finally {
 			release.resolve();
 			await manager.drain();
 		}
-		expect(manager.list()[0].state).toBe("cancelled");
+		const { id } = manager.list()[0];
+		expect(session.inspectSubagentTask(id)).toMatchObject({ state: "cancelled", acknowledged: false });
+		expect(session.cancelSubagentTask(id).state).toBe("cancelled");
 		expect(session.sessionManager.getEntries().filter((e) => e.type === "usage")).toHaveLength(1);
+		await session.reload();
+		expect(session.listSubagentTasks()).toEqual([]);
+		expect(session.inspectSubagentTask(id)).toBeUndefined();
+		expect(() => session.cancelSubagentTask(id)).toThrow(/unavailable/);
 	});
 
 	test.each([false, true])(
@@ -5646,10 +5653,19 @@ describe("built-in subagents", () => {
 		expect(result.isError, report.slice(0, 200)).toBe(false);
 		expect(report.length).toBeLessThanOrEqual(100_000);
 		expect(report.match(/Specific blocker/g)).toHaveLength(3);
-		if (mode === "managed")
-			expect(run.session.subagentTaskManager?.list()).toMatchObject([
-				{ role: "vettingagents", childCount: 4, state: "completed", activeChildren: 0 },
+		if (mode === "managed") {
+			const [task] = run.session.listSubagentTasks();
+			expect(task).toMatchObject({ role: "vettingagents", childCount: 4, state: "completed", activeChildren: 0 });
+			const detail = run.session.inspectSubagentTask(task.id)!;
+			expect(detail.children.filter((c) => c.parentId === task.id).map((c) => c.label)).toEqual([
+				"Research / grounding",
+				"Feasibility against the live tree",
+				"Consistency / severity",
 			]);
+			expect(detail.children.flatMap((c) => c.toolCalls)).toMatchObject([{ name: "readsubagent", status: "done" }]);
+			expect(JSON.stringify(detail)).not.toMatch(/Specific blocker|Locate the configuration|Verify the plan/);
+			expect(JSON.stringify(task)).not.toContain("toolCalls");
+		}
 		expect(report).toContain("report truncated");
 		expect(requests).toHaveLength(5);
 		const initialLenses = requests.filter(

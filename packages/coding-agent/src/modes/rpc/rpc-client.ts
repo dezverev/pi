@@ -11,9 +11,17 @@ import type { PromptDisposition, QueuedInputDisposition, SessionStats } from "..
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
+import type { TaskSummary } from "../../core/subagents/task-manager.ts";
 import type { JsonAgentSessionEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
-import type { RpcCommand, RpcResponse, RpcSessionState, RpcSlashCommand } from "./rpc-types.ts";
+import type {
+	RpcCommand,
+	RpcPromptReceipt,
+	RpcResponse,
+	RpcSessionState,
+	RpcSlashCommand,
+	RpcTaskDetail,
+} from "./rpc-types.ts";
 
 // ============================================================================
 // Types
@@ -200,8 +208,38 @@ export class RpcClient {
 		images?: ImageContent[],
 		streamingBehavior?: "steer" | "followUp",
 	): Promise<PromptDisposition> {
-		const response = await this.send({ type: "prompt", message, images, streamingBehavior });
-		return this.getData<{ disposition: PromptDisposition }>(response).disposition;
+		return (await this.promptWithReceipt(message, images, streamingBehavior)).disposition;
+	}
+
+	/** Preserve the task ID returned by a manual background assignment. */
+	async promptWithReceipt(
+		message: string,
+		images?: ImageContent[],
+		streamingBehavior?: "steer" | "followUp",
+	): Promise<RpcPromptReceipt> {
+		return this.getData(await this.send({ type: "prompt", message, images, streamingBehavior }));
+	}
+
+	async listSubagentTasks(): Promise<TaskSummary[]> {
+		return this.getData<{ tasks: TaskSummary[] }>(await this.send({ type: "list_subagent_tasks" })).tasks;
+	}
+
+	async inspectSubagentTask(taskId: string): Promise<RpcTaskDetail> {
+		return this.getData(await this.send({ type: "inspect_subagent_task", taskId }));
+	}
+
+	async cancelSubagentTask(taskId: string): Promise<TaskSummary> {
+		return this.getData(await this.send({ type: "cancel_subagent_task", taskId }));
+	}
+
+	async confirmImplementationRecovery(
+		taskId: string,
+		confirmation: { failureAcknowledged: true; artifactsInspected: true },
+	): Promise<void> {
+		const { failureAcknowledged, artifactsInspected } = confirmation;
+		this.getData(
+			await this.send({ type: "confirm_implementation_recovery", taskId, failureAcknowledged, artifactsInspected }),
+		);
 	}
 
 	/**
@@ -489,31 +527,45 @@ export class RpcClient {
 	 * Collect events until agent becomes idle.
 	 */
 	collectEvents(timeout = 60000): Promise<JsonAgentSessionEvent[]> {
-		return new Promise((resolve, reject) => {
-			const events: JsonAgentSessionEvent[] = [];
-			const timer = setTimeout(() => {
-				unsubscribe();
-				reject(new Error(`Timeout collecting events. Stderr: ${this.stderr}`));
-			}, timeout);
+		return this.startCollection(timeout).result;
+	}
 
-			const unsubscribe = this.onEvent((event) => {
-				events.push(event);
-				if (event.type === "agent_settled") {
-					clearTimeout(timer);
-					unsubscribe();
-					resolve(events);
-				}
-			});
+	private startCollection(timeout: number) {
+		const events: JsonAgentSessionEvent[] = [];
+		const { promise: result, resolve, reject } = Promise.withResolvers<JsonAgentSessionEvent[]>();
+		const timer = setTimeout(() => {
+			unsubscribe();
+			reject(new Error(`Timeout collecting events. Stderr: ${this.stderr}`));
+		}, timeout);
+		const finish = () => {
+			clearTimeout(timer);
+			unsubscribe();
+			resolve(events);
+		};
+		const unsubscribe = this.onEvent((event) => {
+			events.push(event);
+			if (event.type === "agent_settled") finish();
 		});
+		return { result, finish };
 	}
 
 	/**
 	 * Send prompt and wait for completion, returning all events.
 	 */
 	async promptAndWait(message: string, images?: ImageContent[], timeout = 60000): Promise<JsonAgentSessionEvent[]> {
-		const eventsPromise = this.collectEvents(timeout);
-		await this.prompt(message, images);
-		return eventsPromise;
+		const collection = this.startCollection(timeout);
+		try {
+			const [events] = await Promise.all([
+				collection.result,
+				this.prompt(message, images).then((disposition) => {
+					// Manual background receipts are handled without a parent run.
+					if (disposition === "handled") collection.finish();
+				}),
+			]);
+			return events;
+		} finally {
+			collection.finish();
+		}
 	}
 
 	// =========================================================================
