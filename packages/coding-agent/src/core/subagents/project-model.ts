@@ -14,7 +14,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import type { SubagentName } from "./names.ts";
+import type { SubagentProfileName } from "./names.ts";
 
 const MAX_PROJECT_SUBAGENT_MODEL_BYTES = 16 * 1024;
 
@@ -24,7 +24,7 @@ export type ProjectSubagentModel = {
 };
 
 /** Read one project-local role model. Missing data is undefined; malformed or redirected data is an error. */
-export function readProjectSubagentModel(cwd: string, name: SubagentName): ProjectSubagentModel | undefined {
+export function readProjectSubagentModel(cwd: string, name: SubagentProfileName): ProjectSubagentModel | undefined {
 	const { configDirectory, rolesDirectory, modelFile } = projectSubagentPaths(cwd, name);
 	if (!validateDirectory(configDirectory, modelFile)) return undefined;
 	if (!validateDirectory(rolesDirectory, modelFile)) return undefined;
@@ -49,7 +49,11 @@ export function readProjectSubagentModel(cwd: string, name: SubagentName): Proje
 }
 
 /** Atomically save one project-local role model, or remove only that role when selection is omitted. */
-export function writeProjectSubagentModel(cwd: string, name: SubagentName, selection?: ProjectSubagentModel): void {
+export function writeProjectSubagentModel(
+	cwd: string,
+	name: SubagentProfileName,
+	selection?: ProjectSubagentModel,
+): void {
 	const { configDirectory, rolesDirectory, modelFile } = projectSubagentPaths(cwd, name);
 	if (selection === undefined) {
 		removeProjectSubagentModel(configDirectory, rolesDirectory, modelFile);
@@ -126,7 +130,7 @@ function readBoundedModelFile(modelFile: string): Buffer {
 
 function projectSubagentPaths(
 	cwd: string,
-	name: SubagentName,
+	name: SubagentProfileName,
 ): {
 	configDirectory: string;
 	rolesDirectory: string;

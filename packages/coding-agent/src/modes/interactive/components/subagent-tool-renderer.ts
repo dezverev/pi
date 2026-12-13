@@ -19,7 +19,12 @@ export interface SubagentDisplayDetails extends ChildDisplayDetails {
 }
 
 /** Compact call preview, following the original zz-lib layout. */
-export function renderSubagentCall(name: SubagentName, scope: string, task: string | undefined, theme: Theme): Text {
+export function renderSubagentCall(
+	name: SubagentName | "sidetask",
+	scope: string,
+	task: string | undefined,
+	theme: Theme,
+): Text {
 	const question = task?.replace(/[\s\p{Cc}]+/gu, " ").trim();
 	const preview = question && question.length > 120 ? `${question.slice(0, 119)}…` : question;
 	return new Text(
@@ -40,7 +45,7 @@ export function formatChildProgress(activity: ChildActivity): string {
 
 /** Render an activity card from either a live update or saved transcript details. */
 export function renderSubagentResult(
-	name: SubagentName,
+	name: SubagentName | "sidetask",
 	result: AgentToolResult<SubagentDisplayDetails>,
 	options: ToolRenderResultOptions,
 	theme: Theme,

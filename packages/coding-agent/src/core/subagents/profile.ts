@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { clampThinkingLevel } from "@earendil-works/pi-ai/compat";
 import { createCodemodeExtension } from "../../extensions/codemode/index.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { loadMcpConfig } from "../../extensions/mcp/config.ts";
@@ -9,15 +11,18 @@ import { McpOAuthCredentialStore } from "../../extensions/mcp/oauth.ts";
 import { createAgentSessionServices } from "../agent-session-services.ts";
 import { FileAuthStorageBackend } from "../auth-storage.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../defaults.ts";
+import { createExtensionRuntime } from "../extensions/loader.ts";
 import { createToolNameMatcher } from "../mcp-servers.ts";
 import { findExactModelReferenceMatch } from "../model-resolver.ts";
 import { ModelRuntime } from "../model-runtime.ts";
+import type { ResourceLoader } from "../resource-loader.ts";
 import { SettingsManager } from "../settings-manager.ts";
-import type { SubagentName } from "./names.ts";
+import { isVirtualModel } from "../virtual-models.ts";
+import type { SubagentName, SubagentProfileName } from "./names.ts";
 import { readProjectSubagentModel, writeProjectSubagentModel } from "./project-model.ts";
 
-interface SubagentProfileOptions {
-	name: SubagentName;
+interface ProfileOptions {
+	name: SubagentProfileName;
 	cwd: string;
 	parentAgentDir: string;
 	instructions?: string;
@@ -25,6 +30,10 @@ interface SubagentProfileOptions {
 	onRuntimeCreated?: (runtime: ModelRuntime) => void;
 	queuedRuntime?: ModelRuntime;
 }
+
+type SubagentProfileOptions = ProfileOptions & { name: SubagentName };
+type SidetaskProfileOptions = ProfileOptions & { name: "sidetask" };
+type RoleOptions = SubagentProfileOptions | SidetaskProfileOptions;
 
 export interface SubagentModelChoice {
 	reference: string;
@@ -46,7 +55,7 @@ export function describeSubagentProfile({ name, cwd, parentAgentDir }: SubagentP
 
 /** Pick and save a child model in project or global scope without changing the parent session. */
 export async function configureSubagentModel(
-	options: SubagentProfileOptions,
+	options: RoleOptions,
 	reference: string,
 	scope: SubagentModelScope = "project",
 	pick?: (title: string, choices: SubagentModelChoice[]) => Promise<string | undefined>,
@@ -59,8 +68,12 @@ export async function configureSubagentModel(
 	checkProfileErrors(settings);
 	if (reference === "default") return persistModel(name, cwd, settings, scope);
 
-	const { modelRuntime } = await loadSubagentProfile(options, settings);
-	const models = getSubagentModels(name, modelRuntime);
+	const models =
+		options.name === "sidetask"
+			? (await loadSidetaskServices(options, settings)).modelRuntime
+					.getAvailableSnapshot()
+					.filter((model) => !isVirtualModel(model))
+			: getSubagentModels(options.name, (await loadSubagentProfile(options, settings)).modelRuntime);
 	if (reference) {
 		const model = findExactModelReferenceMatch(reference, models);
 		if (!model) throw new Error(`${name}: model "${reference}" is not available in the child profile.`);
@@ -75,7 +88,12 @@ export async function configureSubagentModel(
 	const labels = [...choices.keys()].sort((a, b) => a.localeCompare(b));
 	if (choices.has(current)) labels.unshift(...labels.splice(labels.indexOf(current), 1));
 	if (labels.length === 0) throw new Error(`${name}: no available models in the child profile.`);
-	const reset = scope === "project" ? "Use global default" : "Use automatic model selection";
+	const reset =
+		scope === "project"
+			? "Use global default"
+			: name === "sidetask"
+				? "Use parent model"
+				: "Use automatic model selection";
 	const selected = await pick?.(`Select ${scope} model for ${name}`, [
 		...labels.map((reference) => ({ reference, model: choices.get(reference) })),
 		{ reference: reset },
@@ -87,7 +105,7 @@ export async function configureSubagentModel(
 
 /** Set the role default, independent of model availability and of the parent session's thinking level. */
 export async function configureSubagentThinking(
-	{ name, cwd, parentAgentDir }: SubagentProfileOptions,
+	{ name, cwd, parentAgentDir }: RoleOptions,
 	argument: string,
 	pick?: (title: string, choices: string[]) => Promise<string | undefined>,
 ): Promise<string | undefined> {
@@ -95,7 +113,8 @@ export async function configureSubagentThinking(
 	checkProfileErrors(settings);
 	const current = settings.getDefaultThinkingLevel() ?? "default";
 	const choices = [current, ...["default", ...THINKING_LEVEL_OPTIONS].filter((level) => level !== current)];
-	const title = `${name} thinking (role default: ${current === "default" ? `default, ${DEFAULT_THINKING_LEVEL}` : current})`;
+	const fallback = name === "sidetask" ? "parent thinking" : DEFAULT_THINKING_LEVEL;
+	const title = `${name} thinking (role default: ${current === "default" ? `default, ${fallback}` : current})`;
 	if (!argument && !pick) return title;
 	const selected = argument.toLowerCase() || (await pick?.(title, choices));
 	if (selected === undefined) return undefined;
@@ -105,39 +124,40 @@ export async function configureSubagentThinking(
 	settings.setDefaultThinkingLevel(level);
 	await settings.flush();
 	checkProfileErrors(settings);
-	return `${name} thinking: ${level ?? `default (${DEFAULT_THINKING_LEVEL})`} (role default saved for future runs)`;
+	return `${name} thinking: ${level ?? `default (${fallback})`} (role default saved for future runs)`;
 }
 
 async function persistModel(
-	name: SubagentName,
+	name: SubagentProfileName,
 	cwd: string,
 	settings: SettingsManager,
 	scope: SubagentModelScope,
 	model?: Model<Api>,
 ): Promise<string> {
+	const fallback = name === "sidetask" ? "parent model" : "automatic selection";
 	if (scope === "project") {
 		writeProjectSubagentModel(cwd, name, model ? { provider: model.provider, model: model.id } : undefined);
 		return model
 			? `${name} project model: ${model.provider}/${model.id} (saved for this project)`
-			: `${name} project model: default (override removed; uses global or automatic selection)`;
+			: `${name} project model: default (override removed; uses global or ${fallback})`;
 	}
 	settings.setDefaultModelAndProvider(model?.provider, model?.id);
 	await settings.flush();
 	checkProfileErrors(settings);
 	return model
 		? `${name} global model: ${model.provider}/${model.id} (saved in the role profile)`
-		: `${name} global model: default (automatic selection saved in the role profile)`;
+		: `${name} global model: default (${fallback} saved in the role profile)`;
 }
 
-function profileDir({ name, parentAgentDir }: SubagentProfileOptions): string {
+function profileDir({ name, parentAgentDir }: ProfileOptions): string {
 	return join(parentAgentDir, "subagents", name);
 }
 
-export function createSubagentSettings(options: SubagentProfileOptions): SettingsManager {
+export function createSubagentSettings(options: ProfileOptions): SettingsManager {
 	return SettingsManager.create(options.cwd, profileDir(options), { projectTrusted: false });
 }
 
-export function createRoleRuntime(options: SubagentProfileOptions) {
+export function createRoleRuntime(options: ProfileOptions) {
 	const agentDir = profileDir(options);
 	return ModelRuntime.create({
 		onRuntimeCreated: options.onRuntimeCreated,
@@ -208,6 +228,101 @@ export async function loadSubagentProfile(
 		modelRuntime.getError(),
 	]);
 	return { ...services, scoutBatching };
+}
+
+// Deliberately not DefaultResourceLoader: even a disabled extension list can involve package discovery.
+function sidetaskResources(agentDir: string, instructions?: string): ResourceLoader {
+	const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
+	const system = join(agentDir, "SYSTEM.md");
+	const append = join(agentDir, "APPEND_SYSTEM.md");
+	const prompt = existsSync(system) ? readFileSync(system, "utf8") : undefined;
+	const extra = existsSync(append) ? [readFileSync(append, "utf8")] : [];
+	const agentsFiles = loadProfileContext(agentDir);
+	return {
+		getExtensions: () => extensions,
+		getSkills: () => ({ skills: [], diagnostics: [] }),
+		getPrompts: () => ({ prompts: [], diagnostics: [] }),
+		getThemes: () => ({ themes: [], diagnostics: [] }),
+		getAgentsFiles: () => ({ agentsFiles }),
+		getSystemPrompt: () => prompt,
+		getSystemPromptSource: () => (prompt === undefined ? undefined : { path: system }),
+		getAppendSystemPrompt: () => (instructions ? [...extra, instructions] : [...extra]),
+		getAppendSystemPromptSources: () => extra.map(() => ({ path: append })),
+		extendResources: () => {},
+		reload: async () => {},
+	};
+}
+
+async function loadSidetaskServices(options: SidetaskProfileOptions, settingsManager: SettingsManager) {
+	options.signal?.throwIfAborted();
+	checkProfileErrors(settingsManager);
+	const agentDir = profileDir(options);
+	const resourceLoader = sidetaskResources(agentDir, options.instructions);
+	const modelRuntime = await createRoleRuntime(options);
+	options.signal?.throwIfAborted();
+	checkProfileErrors(settingsManager, [modelRuntime.getError()]);
+	const ceiling = ["read", "grep", "find", "ls"];
+	const selected = createToolNameMatcher(settingsManager.getDefaultTools(ceiling) ?? ceiling);
+	// Pass a non-persistent allowlist, not the role's package, shell or discovery settings.
+	const restricted = SettingsManager.inMemory(
+		{
+			images: { blockImages: true },
+			defaultTools: ceiling.filter(selected),
+			defaultThinkingLevel: settingsManager.getDefaultThinkingLevel(),
+			modelThinkingLevels: settingsManager.getAllModelThinkingLevels(),
+		},
+		{ projectTrusted: false },
+	);
+	return { cwd: options.cwd, agentDir, resourceLoader, modelRuntime, settingsManager: restricted, diagnostics: [] };
+}
+
+type SidetaskSelectionOptions = SidetaskProfileOptions & {
+	/** Physical model after parent routing; only the identity is used. */
+	parentModel: Pick<Model<Api>, "provider" | "id" | "api"> | undefined;
+	parentThinking: ThinkingLevel;
+};
+
+/** The role tool ceiling still needs intersection with the parent's native callable set at dispatch. */
+export async function loadSidetaskProfile(options: SidetaskSelectionOptions) {
+	const settings = createSubagentSettings(options);
+	const project = readProjectSubagentModel(options.cwd, options.name);
+	const services = await loadSidetaskServices(options, settings);
+	const provider = settings.getDefaultProvider();
+	const id = settings.getDefaultModel();
+	const source = project ? "project" : provider !== undefined || id !== undefined ? "global" : "parent";
+	if (source === "parent" && (!options.parentModel || isVirtualModel(options.parentModel))) {
+		throw new Error(
+			"sidetask: no resolved physical parent model. Resolve the parent route or configure /sidetask globalmodel.",
+		);
+	}
+	const reference =
+		project ??
+		(source === "global"
+			? { provider, model: id }
+			: { provider: options.parentModel?.provider, model: options.parentModel?.id });
+	const model = services.modelRuntime
+		.getAvailableSnapshot()
+		.find((candidate) => candidate.provider === reference.provider && candidate.id === reference.model);
+	if (!model || isVirtualModel(model)) {
+		const remedy =
+			source === "parent"
+				? "Check role credentials or configure /sidetask globalmodel."
+				: `Update or reset /sidetask ${source === "project" ? "model" : "globalmodel"} default.`;
+		throw new Error(
+			`sidetask: unavailable or unresolved ${source} model ${reference.provider ?? "(missing provider)"}/${reference.model ?? "(missing model)"}. ${remedy}`,
+		);
+	}
+	const effort =
+		settings.getModelThinkingLevel(model.provider, model.id) ??
+		settings.getDefaultThinkingLevel() ??
+		options.parentThinking;
+	if (!THINKING_LEVEL_OPTIONS.includes(effort)) throw new Error(`sidetask: invalid thinking level "${effort}".`);
+	return { ...services, source, model, thinkingLevel: clampThinkingLevel(model, effort) };
+}
+
+export async function describeSidetaskProfile(options: SidetaskSelectionOptions): Promise<string> {
+	const { agentDir, model, source, thinkingLevel } = await loadSidetaskProfile(options);
+	return `sidetask config: ${join(agentDir, "settings.json")} · model: ${model.provider}/${model.id} · scope: ${source} · thinking: ${thinkingLevel}`;
 }
 
 function checkProfileErrors(settings: SettingsManager, extra: (string | undefined)[] = []): void {

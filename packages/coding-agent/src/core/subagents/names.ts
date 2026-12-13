@@ -6,6 +6,7 @@ export const SUBAGENT_NAMES = [
 	"visual-critic",
 ] as const;
 export type SubagentName = (typeof SUBAGENT_NAMES)[number];
+export type SubagentProfileName = SubagentName | "sidetask";
 
 export function subagentArgumentHint(name: SubagentName): string {
 	return `[on|off|toggle|status|model [<provider/model>|default]|globalmodel [<provider/model>|default]|thinking [<level>|default]${name === "readsubagent" ? "|rust [on|off|status]" : name === "implementationsubagent" ? "|config" : ""}]`;

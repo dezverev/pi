@@ -413,4 +413,61 @@ Complementary existing tests in the changed suite: live scout model/progress and
 2026-12-13 05:11 UTC — Inferred service type. Root `npm run check` passed (Biome formatted three files), `npm run build:offline` passed. Node 22.22.3 SDK probes on both dist/index.js and dist/bundle/index.js passed managed → legacy → managed. Bundle emits guarded init_foreground(); compiled Bun input retains literal require. Repeat suites after formatting and smoke CLI.
 
 <!-- implementationsubagent-confidence:613967fc-85d1-493e-9961-b0a5b2ae0b16:final:92% -->
-2026-12-13 05:11 UTC — Completed independent cold fallback. Final HF_TOKEN-unset Vitest run from `packages/coding-agent` (agent-session-subagents, agent-session-runtime, managed-cold-start) passed 164, skipped 1. Both Node CLIs reported 1.9.1. Managed implementation transfers use the same host reservation and factory. Three source files, one test and ledger above only; no entrypoint, dependency or build changes. No deviations or blockers. Bun path checked statically, not executed; standalone release smoke remains separate.
+2026-12-13 05:11 UTC — Completed independent cold fallback. Final HF_TOKEN-unset Vitest run from `packages/coding-agent` (agent-session-subagents, agent-session-runtime, managed-cold-start) passed 164, skipped 1. Both Node CLIs reported 1.9.1. Managed implementation transfers use the same host reservation and factory. Three source files, one test and ledger above only; no entrypoint, dependency or build changes. No deviations or blockers. Bun path checked statically by worker; parent smoke follows.
+
+### Stage 1 parent verification — 066ee3aaf
+
+- Three-lens review found eager managed imports, retained direct tools, shutdown/warming races, lost cancellation evidence, replacement signals, observer errors and model/permission drift. Repairs: 030578973, 6f654bb2f, 066ee3aaf. Cold SDK test blocks both managed modules before opt-in.
+- `npm ci --ignore-scripts`, `npm run build` succeeded but live upstream model IDs diverged from the checkout's tests. Used `node scripts/hydrate-pinned-model-catalog.mjs` and `npm run build:offline`, no tracked catalog changes. `npm run check` passed. With HF_TOKEN unset (otherwise extra picker choices), 16 focused files from §9 including manager, movement, cache and cold-start: 480 passed, one optional Rust skip.
+- Darwin 25.5 arm64, Node 22.22.3, Bun 1.3.14, tmux 3.8a (temporary tools). Ran the compile and copy-binary-assets steps from build:binary after offline build. Fresh standalone zzpi 1.9.1 and ./pi-test.sh each ran under isolated tmux with --offline --no-session --no-approve --no-context-files --no-skills --no-prompt-templates --no-themes --model fixture/local. Loopback OpenAI SSE: /subagents mode status, legacy scout, save managed and /reload, managed scout, save legacy and /reload, follow-up. Each: 7 requests, 9 parent tools with routing instructions, 5 scout tools, both reports reached parent and ordinary follow-up succeeded. Scripted selection is not autonomous live-model behavior. Further end-to-end gates remain for later stages.
+
+## 2a — Explicit sidetask role contract
+
+<!-- implementationsubagent-confidence:697d33bf-b216-4575-bec8-402844ecd341:initial:91% -->
+2026-12-13 05:16 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. TypeBox, injected ChildResult and renderer label widening support isolated contract tests and root check. No registration or worker changes; no blockers.
+
+<!-- implementationsubagent-confidence:697d33bf-b216-4575-bec8-402844ecd341:milestone-1:90% -->
+2026-12-13 05:17 UTC — Added `packages/coding-agent/src/core/subagents/sidetask.ts` and widened display labels only in `src/modes/interactive/components/subagent-tool-renderer.ts`. Next verify validation boundaries, transport rejection and activity details with injected results.
+
+<!-- implementationsubagent-confidence:697d33bf-b216-4575-bec8-402844ecd341:milestone-2:90% -->
+2026-12-13 05:18 UTC — Added `packages/coding-agent/test/sidetask.test.ts` including exact UTF-8 ceiling, blocked truncation and cancellation. Ready for supplied checks.
+
+<!-- implementationsubagent-confidence:697d33bf-b216-4575-bec8-402844ecd341:milestone-3:88% -->
+2026-12-13 05:19 UTC — Vitest 4 passed; byte fixture exceeded budget by 61 before padding. Root check formatted three files; tsc flagged renderer variance and schema property typing in test. Use native defineTool adapter, schema matcher and smaller fixture, then rerun.
+
+<!-- implementationsubagent-confidence:697d33bf-b216-4575-bec8-402844ecd341:milestone-4:93% -->
+2026-12-13 05:19 UTC — Corrected tests. From `packages/coding-agent`, `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/sidetask.test.ts` passed 5/5. Root `env -u HF_TOKEN npm run check` passed without fixes. Native defineTool compatibility typechecked.
+
+<!-- implementationsubagent-confidence:697d33bf-b216-4575-bec8-402844ecd341:final:93% -->
+2026-12-13 05:19 UTC — Completed explicit role contract. Injected runner verifies literal assignment, byte and field limits, blocked status, activity, truncation, invalid reports and error propagation. Shared card compatibility typechecked, not live terminal tested. Only source, renderer, test above and ledger changed. No deviations or blockers. Registration, worker and inherited context remain separate.
+
+## 2a — Restricted sidetask profile service
+
+<!-- implementationsubagent-confidence:87f6d5df-20f6-4506-808f-acd19696d945:initial:90% -->
+2026-12-13 05:20 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Profile controls and validated storage support a separate restricted loader with file-backed role tests and root check. No registration, dispatch or blockers.
+
+<!-- implementationsubagent-confidence:87f6d5df-20f6-4506-808f-acd19696d945:milestone-1:89% -->
+2026-12-13 05:23 UTC — `packages/coding-agent/src/core/subagents/{names,profile,project-model}.ts` now separate role typing, load only trusted prompt files and role runtime, and provide selector/config and parent fallback. Next exercise real profile files, tool ceiling, clamping and failures.
+
+<!-- implementationsubagent-confidence:87f6d5df-20f6-4506-808f-acd19696d945:milestone-2:89% -->
+2026-12-13 05:24 UTC — Restricted worker settings use an in-memory allowlist (empty overrides otherwise merge). Added `packages/coding-agent/test/sidetask-profile.test.ts` for selection, controls, discovery and negative cases. Ready for checks.
+
+<!-- implementationsubagent-confidence:87f6d5df-20f6-4506-808f-acd19696d945:milestone-3:82% -->
+2026-12-13 05:24 UTC — New tests passed; project suite 3 failed because TMPDIR=$PWD put no-checkout fixtures inside the checkout, resolving to repository .zzpi instead of fixture paths. Inspect test side effect before recheck.
+
+<!-- implementationsubagent-confidence:87f6d5df-20f6-4506-808f-acd19696d945:final:79% -->
+2026-12-13 05:24 UTC — Blocked. Confirmed `.zzpi/subagents/readsubagent.json` now contains fixture global-looking/parent; prior contents unknown, outside approved edits, not removed. Parent must restore from trusted source and authorize isolated no-checkout test temp storage. Preserved partial changes above. Focused pair 9 passed, 3 failed; root check not run under stop rule.
+
+## 2a — Restricted sidetask profile validation recovery
+
+<!-- implementationsubagent-confidence:757c14f6-a0b7-46e0-9b1d-a0dc468b7bc2:initial:92% -->
+2026-12-13 05:26 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and cumulative ledger. Parent reports restoration of readsubagent.json and isolated pair passing 12/12. In progress: use OS temp for sidetask fixtures instead of process.cwd(), run only restricted profile suite and root check. Existing fixture covers precedence, reset and discovery denial. No dispatch or checkout settings changes planned.
+
+<!-- implementationsubagent-confidence:757c14f6-a0b7-46e0-9b1d-a0dc468b7bc2:milestone-1:94% -->
+2026-12-13 05:27 UTC — `packages/coding-agent/test/sidetask-profile.test.ts` uses mkdtempSync under os.tmpdir() with its own checkout sentinel. From `packages/coding-agent`, `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/sidetask-profile.test.ts` passed 3/3 including unavailable and virtual routes. Root check next.
+
+<!-- implementationsubagent-confidence:757c14f6-a0b7-46e0-9b1d-a0dc468b7bc2:milestone-2:95% -->
+2026-12-13 05:27 UTC — Root `npm run check` passed, Biome formatted `packages/coding-agent/src/core/subagents/{profile,project-model}.ts` and the profile test. Recheck both supplied commands for clean post-format evidence.
+
+<!-- implementationsubagent-confidence:757c14f6-a0b7-46e0-9b1d-a0dc468b7bc2:final:97% -->
+2026-12-13 05:27:33 UTC — Completed restricted profile recovery. Post-format `env -u HF_TOKEN node ../../node_modules/vitest/dist/cli.js --run test/sidetask-profile.test.ts` from `packages/coding-agent` passed 3/3 (inheritance, overrides/reset, clamping, restricted resources, discovery denial and invalid routes). Root `npm run check` passed with no fixes across 1,472 files, both typechecks and browser smoke. Only test isolation, formatting above and ledger changed; no dispatch or repository `.zzpi` changes, no project suite rerun. No deviations, remaining work or blockers for this piece.
