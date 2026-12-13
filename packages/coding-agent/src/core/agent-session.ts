@@ -58,6 +58,7 @@ import {
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
+import { isCodemodeExecutor } from "../extensions/codemode/identity.ts";
 import { showSubagentModelPicker } from "../modes/interactive/components/subagent-model-selector.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
@@ -168,6 +169,7 @@ import {
 import { RustSymbols } from "./subagents/rust-symbols.ts";
 import type { IssuedContext } from "./subagents/selected-context.ts";
 import type { SubagentTaskManager, TaskContext } from "./subagents/task-manager.ts";
+import type { TaskBatchSummary, TaskTools } from "./subagents/task-tools.ts";
 import { createSubagentTools } from "./subagents/tools.ts";
 import {
 	buildSystemPrompt,
@@ -482,6 +484,10 @@ export class AgentSession {
 	}
 
 	private _foreground?: ForegroundDispatch;
+	private _taskTools?: TaskTools;
+	private _taskTargetCollisions?: Set<string>;
+	private _taskBatches?: WeakMap<object, Map<string, { nested: boolean; closed: boolean }>>;
+	private _pendingTaskTurn?: AssistantMessage;
 	private _movementLease?: SessionMovementLease;
 	private _ownerEpoch = 0;
 	private _transitioning = false;
@@ -877,12 +883,44 @@ export class AgentSession {
 		this.agent.afterToolCall = (context) => this._afterToolCall(context);
 	}
 
+	private _issueTaskCall(context: BeforeToolCallContext, parentId?: string): boolean {
+		const tools = this._taskTools;
+		const batches = this._taskBatches;
+		if (!tools || !batches) return false;
+		const { assistantMessage, toolCall } = context;
+		const control = tools.definitions.some(({ name }) => name === toolCall.name);
+		const executor = toolCall.name === "codemode" && this.getToolDefinition(toolCall.name)?.execute;
+		const nested = parentId === undefined && !!executor && isCodemodeExecutor(executor);
+		if (!control && !nested) return false;
+		const batch = batches.get(assistantMessage) ?? new Map<string, { nested: boolean; closed: boolean }>();
+		batches.set(assistantMessage, batch);
+		this._pendingTaskTurn = assistantMessage;
+		if (parentId !== undefined) {
+			const key = batch.get(parentId);
+			if (!key?.nested || key.closed) throw new Error("Unsupported nested task call");
+			tools.issue(key, context);
+		} else {
+			if (
+				batch.has(toolCall.id) ||
+				assistantMessage.content.filter((block) => block.type === "toolCall" && block.id === toolCall.id).length !==
+					1
+			)
+				throw new Error("Duplicate task boundary");
+			const key = { nested, closed: false };
+			tools.open(key, assistantMessage, toolCall.id, nested);
+			batch.set(toolCall.id, key);
+			if (control) tools.issue(key, context);
+		}
+		return control;
+	}
+
 	/** `tool_call` handlers. `parentToolCallId` is set for calls another tool made. */
 	private async _beforeToolCall(
 		context: BeforeToolCallContext,
 		parentToolCallId?: string,
 	): Promise<BeforeToolCallResult | undefined> {
 		this._foreground?.issue(context);
+		const control = this._issueTaskCall(context, parentToolCallId);
 		const { toolCall, args } = context;
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
@@ -890,13 +928,16 @@ export class AgentSession {
 		}
 
 		try {
-			return await runner.emitToolCall({
-				type: "tool_call",
-				toolName: toolCall.name,
-				toolCallId: toolCall.id,
-				...(parentToolCallId ? { parentToolCallId } : {}),
-				input: args as Record<string, unknown>,
-			});
+			return await runner.emitToolCall(
+				{
+					type: "tool_call",
+					toolName: toolCall.name,
+					toolCallId: toolCall.id,
+					...(parentToolCallId ? { parentToolCallId } : {}),
+					input: args as Record<string, unknown>,
+				},
+				control,
+			);
 		} catch (err) {
 			if (err instanceof Error) {
 				throw err;
@@ -910,21 +951,49 @@ export class AgentSession {
 		context: AfterToolCallContext,
 		parentToolCallId?: string,
 	): Promise<AfterToolCallResult | undefined> {
+		const { toolCall, assistantMessage } = context;
+		const tools = this._taskTools;
+		const key = this._taskBatches?.get(assistantMessage)?.get(parentToolCallId ?? toolCall.id);
+		if (key && parentToolCallId === undefined) key.closed = true;
+		try {
+			const filtered = await this._filterToolResult(context, parentToolCallId, !!key);
+			if (key && (!key.nested || parentToolCallId !== undefined))
+				tools?.after(key, toolCall.id, {
+					content: filtered?.content ?? context.result.content,
+					isError: context.isError || filtered?.isError,
+				});
+			return filtered;
+		} catch (error) {
+			if (key) tools?.rollback(key);
+			throw error;
+		}
+	}
+
+	private async _filterToolResult(
+		context: AfterToolCallContext | Pick<AfterToolCallContext, "toolCall" | "args" | "result" | "isError">,
+		parentToolCallId?: string,
+		strict = false,
+		taskSignal?: AbortSignal,
+	): Promise<AfterToolCallResult | undefined> {
 		const runner = this._extensionRunner;
 		const { toolCall, args, result, isError } = context;
 		const hookResult = runner.hasHandlers("tool_result")
-			? await runner.emitToolResult({
-					type: "tool_result",
-					toolName: toolCall.name,
-					toolCallId: toolCall.id,
-					...(parentToolCallId ? { parentToolCallId } : {}),
-					input: args as Record<string, unknown>,
-					content: result.content,
-					details: result.details,
-					...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
-					isError,
-					usage: result.usage,
-				})
+			? await runner.emitToolResult(
+					{
+						type: "tool_result",
+						toolName: toolCall.name,
+						toolCallId: toolCall.id,
+						...(parentToolCallId ? { parentToolCallId } : {}),
+						input: args as Record<string, unknown>,
+						content: result.content,
+						details: result.details,
+						...(result.structuredContent === undefined ? {} : { structuredContent: result.structuredContent }),
+						isError,
+						usage: result.usage,
+					},
+					strict,
+					taskSignal,
+				)
 			: undefined;
 
 		const content = hookResult?.content ?? result.content ?? [];
@@ -936,10 +1005,13 @@ export class AgentSession {
 		});
 
 		const assistantId =
-			this._nativeResults && !parentToolCallId && !isError && !hookResult?.isError
+			"assistantMessage" in context && this._nativeResults && !parentToolCallId && !isError && !hookResult?.isError
 				? this._entryIdsByMessage.get(context.assistantMessage)
 				: undefined;
-		const bound = assistantId ? this._nativeResults?.bind(context, assistantId, normalizedContent) : undefined;
+		const bound =
+			assistantId && "assistantMessage" in context
+				? this._nativeResults?.bind(context, assistantId, normalizedContent)
+				: undefined;
 		if (!bound && !hookResult && normalizedContent === content) {
 			return undefined;
 		}
@@ -1116,15 +1188,52 @@ export class AgentSession {
 		return boundary.continue;
 	}
 
+	private _rollbackPendingTaskTurn(): void {
+		const pending = this._pendingTaskTurn;
+		this._pendingTaskTurn = undefined;
+		if (!pending) return;
+		const batch = this._taskBatches?.get(pending);
+		if (batch) for (const key of batch.values()) this._taskTools?.rollback(key);
+	}
+
 	private _installAgentBoundaryHooks(): void {
 		const previousFinishTurn = this.agent.finishTurn;
 		this.agent.finishTurn = async (turn, signal) => {
 			this._boundaryDispatchedMessages.add(turn.message);
-			const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, turn.toolResults);
-			const previousDecision = await previousFinishTurn?.(turn, signal);
-			if (previousDecision?.action === "end") return previousDecision;
-			if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
-			return undefined;
+			const batch = this._taskBatches?.get(turn.message);
+			const { toolBatch, message } = turn;
+			const stop = message.stopReason;
+			const failed =
+				batch &&
+				(!toolBatch ||
+					toolBatch.failed ||
+					stop === "error" ||
+					turn.toolResults.some((result) => result.isError || !this._entryIdsByMessage.has(result)));
+			try {
+				const extensionContinue = await this._dispatchTurnEndBoundary(message, turn.toolResults);
+				const previousDecision = await previousFinishTurn?.(turn, signal);
+				if (batch && this._taskTools) {
+					let disposition: TaskBatchSummary["disposition"] = "success";
+					if (signal?.aborted || this._agentRunAbortRequested || stop === "aborted") disposition = "aborted";
+					else if (previousDecision?.action === "end") disposition = "end";
+					else if (stop === "length") disposition = "length";
+					else if (toolBatch?.terminate) disposition = "terminated";
+					else if (failed) disposition = "failed";
+					this._taskTools.finish(
+						batch,
+						turn,
+						this._entryIdsByMessage.get(message),
+						disposition,
+						disposition === "success" ? this.sessionManager.buildSessionProjection() : undefined,
+					);
+					this._pendingTaskTurn = undefined;
+				}
+				if (previousDecision?.action === "end") return previousDecision;
+				if (extensionContinue || previousDecision?.action === "continue") return { action: "continue" };
+				return undefined;
+			} finally {
+				if (this._pendingTaskTurn) this._rollbackPendingTaskTurn();
+			}
 		};
 	}
 
@@ -1385,6 +1494,12 @@ export class AgentSession {
 			}
 		}
 
+		// A failed append or listener can bypass finishTurn altogether.
+		if (event.type === "agent_end" && this._pendingTaskTurn) this._rollbackPendingTaskTurn();
+		const taskKey =
+			this._pendingTaskTurn && event.type === "message_end" && event.message.role === "toolResult"
+				? this._taskBatches?.get(this._pendingTaskTurn)?.get(event.message.toolCallId)
+				: undefined;
 		// Emit to extensions first, then notify public listeners.
 		await this._emitExtensionEvent(event);
 		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
@@ -1409,6 +1524,8 @@ export class AgentSession {
 			) {
 				// Regular LLM message - persist as SessionMessageEntry
 				entryId = this.sessionManager.appendMessage(event.message);
+				if (taskKey && event.message.role === "toolResult")
+					this._taskTools?.persist(taskKey, entryId, event.message);
 				if (this._nativeResults && event.message.role === "toolResult") {
 					const entry = this.sessionManager.getEntry(entryId);
 					if (entry) this._nativeResults.persist(event.message.content, entry);
@@ -2289,6 +2406,7 @@ export class AgentSession {
 				await this.agent.continue();
 			}
 		} finally {
+			if (this._pendingTaskTurn) this._rollbackPendingTaskTurn();
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = undefined;
 			this._runSystemPromptOptions = undefined;
@@ -4466,6 +4584,17 @@ export class AgentSession {
 		for (const {
 			definition: { name },
 		} of candidates) {
+			// Specialist extensions are otherwise silently skipped below. Never authorize
+			// a detached target with ambiguous provenance, even after a registry refresh.
+			if (this._taskTools && subagentName(name) && !this._taskTargetCollisions?.has(name)) {
+				this._taskTargetCollisions ??= new Set();
+				this._taskTargetCollisions.add(name);
+				this._extensionRunner.emitError({
+					extensionPath: `${BUILTIN_PATH_PREFIX}${name}`,
+					event: "register_tool",
+					error: `Detached target collision: ${name} is unavailable until reload.`,
+				});
+			}
 			if (this._nativeLoadout.enabled.has(name) && !this._nativeCollisions.has(name)) {
 				this._nativeCollisions.add(name);
 				collisions.push(name);
@@ -4574,13 +4703,105 @@ export class AgentSession {
 		return this._isDeclarable(name) && this._toolDefinitions.get(name)?.definition.defaultActive !== false;
 	}
 
+	// Activation is deferred until long-lived hosts implement commit, settlement and shutdown.
+	private _backgroundToolsEnabled(): boolean {
+		return false;
+	}
+
+	private _createTaskTools(): TaskTools | undefined {
+		const dispatch = this._foreground;
+		const manager = this._taskManager;
+		if (
+			!dispatch ||
+			!manager ||
+			!this._backgroundToolsEnabled() ||
+			!["interactive", "rpc", "sdk-long-lived"].includes(this._subagentHost)
+		)
+			return;
+		const registration = this._baseToolDefinitions;
+		const current = () => registration === this._baseToolDefinitions && manager === this._taskManager;
+		const callableNative = (name: string) =>
+			current() &&
+			!this._taskTargetCollisions?.has(name) &&
+			registration.has(name) &&
+			this.getToolDefinition(name) === registration.get(name) &&
+			this.getCallableToolNames().includes(name);
+		const { TaskTools } = loadManaged();
+		return new TaskTools({
+			manager,
+			dispatch,
+			callableNative,
+			currentRun: () =>
+				current() && this._isAgentRunActive && !this._agentRunAbortRequested ? dispatch.currentRunId : undefined,
+			hooks: {
+				authorize: async (role, parentToolCallId, input, signal) => {
+					this._assertRuntimeReady();
+					signal.throwIfAborted();
+					if (!callableNative(role)) throw new Error("Unavailable task target");
+					const runner = this._extensionRunner;
+					const toolCallId = `${parentToolCallId}/target`;
+					const decision = await runner.emitToolCall(
+						{
+							type: "tool_call",
+							toolName: role,
+							toolCallId,
+							parentToolCallId,
+							input: input as Record<string, unknown>,
+						},
+						true,
+						signal,
+					);
+					signal.throwIfAborted();
+					if (decision?.block || runner !== this._extensionRunner || !callableNative(role))
+						throw new Error("Task target denied");
+					return runner.createToolContext(toolCallId, signal, true);
+				},
+				filter: async (role, parentToolCallId, input, result, signal) => {
+					if (!current()) throw new Error("Stale task target");
+					const toolCall = {
+						type: "toolCall" as const,
+						id: `${parentToolCallId}/target`,
+						name: role,
+						arguments: input as BeforeToolCallContext["toolCall"]["arguments"],
+					};
+					const filtered = await this._filterToolResult(
+						{ toolCall, args: input, result, isError: !!result.isError },
+						parentToolCallId,
+						true,
+						signal,
+					);
+					return filtered ? { ...result, ...filtered, content: filtered.content ?? result.content } : result;
+				},
+			},
+		});
+	}
+
 	private _createManagedToolDefinitions(
 		candidate: SubagentExecutionSnapshot,
 		environment: () => ChildEnvironment,
 	): ToolDefinition[] {
-		if (!candidate.tasks.sidetask || !this._foreground) return [];
+		this._taskTools = candidate.tasks.backgroundExecution ? this._createTaskTools() : undefined;
+		this._taskBatches = this._taskTools ? new WeakMap() : undefined;
+		const controls: ToolDefinition[] =
+			this._taskTools?.definitions.map(
+				({ name: toolName, ...tool }): ToolDefinition => ({
+					...tool,
+					name: toolName,
+					prepareLoadout: tool.prepareLoadout
+						? (loadout) =>
+								this._taskTools?.definitions.find(({ name }) => name === toolName)?.prepareLoadout?.(loadout)
+						: undefined,
+					execute: (...args: Parameters<ToolDefinition["execute"]>) => {
+						const active = this._taskTools?.definitions.find(({ name }) => name === toolName);
+						if (!active) throw new Error("Stale task control");
+						return active.execute(...args);
+					},
+				}),
+			) ?? [];
+		if (!candidate.tasks.sidetask || !this._foreground) return controls;
 		const registration = this._baseToolDefinitions;
 		return [
+			...controls,
 			this._foreground.sidetask(
 				environment,
 				() => {
@@ -4615,6 +4836,9 @@ export class AgentSession {
 		const candidate = options.candidate ?? this.effectiveSubagentExecution;
 		let native: ToolDefinition[] = [];
 		this._nativeCollisions.clear();
+		this._taskTargetCollisions = undefined;
+		this._taskTools = undefined;
+		this._taskBatches = undefined;
 		const autoResizeImages = this.settingsManager.getImageAutoResize();
 		const shellCommandPrefix = this.settingsManager.getShellCommandPrefix();
 		const shellPath = this.settingsManager.getShellPath();
@@ -5307,6 +5531,10 @@ export class AgentSession {
 			if (gate) {
 				gate.release(true);
 				this._taskManager = this._newTaskManager(this._effectiveSubagentExecution);
+				if (this._taskTools) {
+					this._taskTools = this._createTaskTools();
+					this._taskBatches = new WeakMap();
+				}
 			}
 
 			// Attach label to target entry when not summarizing (no summary entry to label)

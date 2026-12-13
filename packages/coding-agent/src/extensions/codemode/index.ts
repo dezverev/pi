@@ -9,6 +9,7 @@
 import type { ExtensionAPI, ExtensionFactory } from "../../core/extensions/types.ts";
 import { SETTINGS_DEFAULTS } from "../../core/settings-defaults.ts";
 import type { CodemodeMode } from "../../core/settings-manager.ts";
+import { registerCodemodeExecutor } from "./identity.ts";
 import { createCodemodeToolDefinition } from "./tool.ts";
 
 export interface CodemodeExtensionOptions {
@@ -31,18 +32,17 @@ function readInlineBudget(pi: ExtensionAPI): number | undefined {
 
 export function createCodemodeExtension(options: CodemodeExtensionOptions = {}): ExtensionFactory {
 	return (pi) => {
-		pi.registerTool({
-			...createCodemodeToolDefinition({
-				appendEntry: (customType, data) => pi.appendEntry(customType, data),
-				models: options.models ?? true,
-				getToolNamespace: (name) => pi.getAllTools().find((tool) => tool.name === name)?.namespace,
-				getToolGuidelines: () =>
-					new Map(pi.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []] as const)),
-				getMode: () => options.mode ?? readMode(pi),
-				getInlineBudget: () => options.inlineBudget ?? readInlineBudget(pi),
-			}),
-			defaultActive: false,
+		const tool = createCodemodeToolDefinition({
+			appendEntry: (customType, data) => pi.appendEntry(customType, data),
+			models: options.models ?? true,
+			getToolNamespace: (name) => pi.getAllTools().find((tool) => tool.name === name)?.namespace,
+			getToolGuidelines: () =>
+				new Map(pi.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []] as const)),
+			getMode: () => options.mode ?? readMode(pi),
+			getInlineBudget: () => options.inlineBudget ?? readInlineBudget(pi),
 		});
+		registerCodemodeExecutor(tool.execute);
+		pi.registerTool({ ...tool, defaultActive: false });
 	};
 }
 

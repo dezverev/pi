@@ -133,6 +133,8 @@ export interface AfterToolCallContext {
 
 /** Context passed to completed-turn callbacks. */
 export interface AgentTurnContext {
+	/** Finalized tool outcomes before mutable message events. Absent for turns without tools. */
+	toolBatch?: { readonly terminate: boolean; readonly failed: boolean };
 	/** The assistant message that completed the turn. */
 	message: AssistantMessage;
 	/** Tool result messages emitted for the completed turn. */

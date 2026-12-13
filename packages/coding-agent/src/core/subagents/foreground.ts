@@ -15,6 +15,7 @@ import { createSidetaskTool, validateSidetask } from "./sidetask.ts";
 import type { SubagentTaskManager } from "./task-manager.ts";
 
 export { SubagentTaskManager } from "./task-manager.ts";
+export { TaskTools } from "./task-tools.ts";
 
 // Bind selection inputs synchronously: admission (including the implementation lock) must
 // precede async profile loading. Don't create another runtime or retain credentials.

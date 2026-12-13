@@ -268,6 +268,7 @@ async function runLoop(
 			const toolCalls = message.content.filter((c) => c.type === "toolCall");
 
 			const toolResults: ToolResultMessage[] = [];
+			let toolBatch: PrepareNextTurnContext["toolBatch"];
 			hasMoreToolCalls = false;
 			if (toolCalls.length > 0) {
 				// A "length" stop means the output was cut off by the token limit, so
@@ -278,7 +279,9 @@ async function runLoop(
 						? await failToolCallsFromTruncatedMessage(toolCalls, emit)
 						: await executeToolCalls(currentContext, message, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);
-				hasMoreToolCalls = !executedToolBatch.terminate;
+				const { terminate, failed } = executedToolBatch;
+				toolBatch = { terminate, failed };
+				hasMoreToolCalls = !terminate;
 
 				for (const result of toolResults) {
 					currentContext.messages.push(result);
@@ -289,6 +292,7 @@ async function runLoop(
 			lastCompletedTurn = {
 				message,
 				toolResults,
+				...(toolBatch && { toolBatch }),
 				context: currentContext,
 				newMessages,
 			};
@@ -509,7 +513,7 @@ async function failToolCallsFromTruncatedMessage(
 		await emitToolResultMessage(toolResultMessage, emit);
 		messages.push(toolResultMessage);
 	}
-	return { messages, terminate: false };
+	return { messages, terminate: false, failed: true };
 }
 
 /**
@@ -535,6 +539,7 @@ async function executeToolCalls(
 type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
 	terminate: boolean;
+	failed: boolean;
 };
 
 async function executeToolCallsSequential(
@@ -586,6 +591,7 @@ async function executeToolCallsSequential(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(finalizedCalls),
+		failed: finalizedCalls.some((call) => call.isError),
 	};
 }
 
@@ -656,6 +662,7 @@ async function executeToolCallsParallel(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
+		failed: orderedFinalizedCalls.some((call) => call.isError),
 	};
 }
 

@@ -1,8 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import type { AgentTurnContext, BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
+import type { RequestSnapshot } from "../request-provenance.ts";
+import type { SessionProjection } from "../session-manager.ts";
 import type { ToolDef } from "../tools/index.ts";
 import type { Assistant, DetachedHooks } from "./detached.ts";
 import type { ForegroundDispatch } from "./foreground.ts";
@@ -58,7 +61,17 @@ interface Operation extends TaskOperation {
 	block?: { text: string; deliveryToken: string };
 	filtered?: boolean;
 }
+export interface TaskBatchSummary {
+	assistantEntryId?: string;
+	disposition: "success" | "failed" | "terminated" | "aborted" | "length" | "end";
+	operations: (TaskOperation & { outerId: string })[];
+	truncated: boolean;
+	launched: string[];
+	deliveries: (NonNullable<RequestSnapshot["proof"]> & { id: string; runId: string; callId: string })[];
+}
+
 interface BatchCall {
+	persisted?: { entryId: string; message: ToolResultMessage };
 	assistant: Assistant;
 	runId: string;
 	nested: boolean;
@@ -123,6 +136,8 @@ export class TaskTools {
 	>();
 	private run?: string;
 	private launches = 0;
+	/** Latest task batch only. Delivery candidates do not acknowledge reports. */
+	lastBatch?: TaskBatchSummary;
 
 	constructor(host: TaskToolHost) {
 		this.host = host;
@@ -160,6 +175,7 @@ export class TaskTools {
 		if (!runId || this.calls.has(key)) throw new Error("Unauthorized task boundary");
 		if (this.run !== runId) {
 			this.run = runId;
+			this.lastBatch = undefined;
 			this.launches = 0;
 		}
 		this.calls.set(key, { assistant, runId, nested, outerId, operations: new Map() });
@@ -309,6 +325,93 @@ export class TaskTools {
 		if (!op?.block) return;
 		outer.selected = op;
 		return { type: "text" as const, text: op.block.text };
+	}
+
+	/** Bind the post-message_end result before any boundary edit can replace it. */
+	persist(key: object, entryId: string, message: ToolResultMessage) {
+		const outer = this.calls.get(key);
+		const op = outer?.selected;
+		if (
+			outer &&
+			op?.block &&
+			message.toolCallId === outer.outerId &&
+			message.toolName === (outer.nested ? "codemode" : op.name) &&
+			intact(message, op.block.text)
+		) {
+			outer.persisted = { entryId, message };
+		}
+	}
+
+	finish(
+		batch: ReadonlyMap<string, object>,
+		turn: AgentTurnContext,
+		assistantEntryId: string | undefined,
+		disposition: TaskBatchSummary["disposition"],
+		projection?: SessionProjection,
+	) {
+		const summary: TaskBatchSummary = {
+			assistantEntryId,
+			disposition,
+			operations: [],
+			truncated: false,
+			launched: [],
+			deliveries: [],
+		};
+		this.lastBatch = summary;
+		const entries = new Map(projection?.entries.map((entry) => [entry.sourceEntry.id, entry.messages]));
+		const assistant = assistantEntryId ? entries.get(assistantEntryId)?.[0] : undefined;
+		for (const [outerId, key] of batch) {
+			const outer = this.calls.get(key);
+			if (!outer) continue;
+			for (const { name, callId, ids } of outer.operations.values()) {
+				if (summary.operations.length >= 64) {
+					summary.truncated = true;
+					break;
+				}
+				summary.operations.push({ name, callId, ids: [...ids], outerId });
+			}
+			const persisted = outer.persisted;
+			const result = persisted && entries.get(persisted.entryId)?.[0];
+			if (
+				disposition !== "success" ||
+				!persisted ||
+				!turn.toolResults.includes(persisted.message) ||
+				turn.toolResults.filter((message) => message.toolCallId === outerId).length !== 1 ||
+				result?.role !== "toolResult" ||
+				result.toolCallId !== outerId ||
+				result.toolName !== (outer.nested ? "codemode" : outer.selected?.name) ||
+				assistant?.role !== "assistant" ||
+				assistant.content.filter((block) => block.type === "toolCall" && block.id === outerId).length !== 1 ||
+				!assistant.content.some(
+					(block) => block.type === "toolCall" && block.id === outerId && block.name === result.toolName,
+				)
+			) {
+				this.rollback(key);
+				continue;
+			}
+			try {
+				const { name, id, runId, callId, text } = this.commit(key, outerId, result);
+				if (name === "task_start") summary.launched.push(id);
+				if (name === "task_result") {
+					if (summary.deliveries.length >= 32) {
+						summary.truncated = true;
+						continue;
+					}
+					const block = result.content.findIndex((part) => part.type === "text" && part.text === text);
+					summary.deliveries.push({
+						id,
+						runId,
+						callId,
+						toolCallId: outerId,
+						entryId: persisted.entryId,
+						block,
+						sha256: createHash("sha256").update(text).digest("hex"),
+					});
+				}
+			} catch {
+				// commit releases expired, revoked or edited receipts in its finally block.
+			}
+		}
 	}
 
 	rollback(key: object) {

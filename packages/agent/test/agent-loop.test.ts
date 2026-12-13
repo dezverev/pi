@@ -1247,7 +1247,8 @@ describe("agentLoop with AgentMessage", () => {
 		const config: AgentLoopConfig = {
 			model: createModel(),
 			convertToLlm: identityConverter,
-			finishTurn: ({ context, toolResults }) => {
+			finishTurn: ({ context, toolResults, toolBatch }) => {
+				expect(toolBatch).toEqual({ terminate: true, failed: false });
 				ordering.push("finishTurn");
 				expect(toolResults).toHaveLength(1);
 				expect(context.messages.at(-1)?.role).toBe("toolResult");
@@ -1927,6 +1928,9 @@ describe("agentLoop with AgentMessage", () => {
 			model: createModel(),
 			convertToLlm: identityConverter,
 			beforeToolCall: async () => ({ block: true, reason: "Blocked by policy", terminate: true }),
+			finishTurn: ({ toolBatch }) => {
+				expect(toolBatch).toEqual({ terminate: true, failed: true });
+			},
 		};
 
 		let llmCalls = 0;

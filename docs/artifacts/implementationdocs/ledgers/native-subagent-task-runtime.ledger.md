@@ -854,3 +854,61 @@ Complementary existing tests in the changed suite: live scout model/progress and
 
 <!-- implementationsubagent-confidence:fb0765e4-3273-4a9a-8b89-1dbb27bcd2ed:final:93% -->
 2026-12-13 07:41 UTC — Completed internal task controls. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed (formatted test); from `packages/coding-agent` `node ../../node_modules/vitest/dist/cli.js --run test/subagent-task-manager.test.ts test/subagent-task-tools.test.ts` passed 25/25. Actual manager, validated ToolDefs and reserveTarget with injected host and worker; no live exposure, project-model suite or builds. Two core files, test above and ledger only. No deviations or blockers. Session hooks, batch disposition, codemode transport, acknowledgment and settlement remain later pieces.
+
+## 3a — Session task hooks
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:initial:88% -->
+2026-12-13 07:43 UTC — Read complete `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Existing per-generation dispatch, hook callbacks and faux suite support private task pipeline and isolated checks. No live exposure.
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:milestone-1:87% -->
+2026-12-13 07:45 UTC — Added opt-in strict emission in `packages/coding-agent/src/core/extensions/runner.ts`, managed export in `subagents/foreground.ts` and codemode executor identity in `src/extensions/codemode/index.ts`. Next bind session before/after, generation and batch keys without eager codemode loading.
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:milestone-2:86% -->
+2026-12-13 07:46 UTC — `packages/coding-agent/src/core/agent-session.ts` now gates controls and links target hooks, projection and outer keys. Lightweight `src/extensions/codemode/identity.ts` avoids eager imports. Typecheck and exercise session path next.
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:milestone-3:86% -->
+2026-12-13 07:47 UTC — Root check formatted three files then TS2322 at agent-session.ts:4703: linked arguments need JsonObject. Use validated toolCall argument type, refresh loadout delegation and add tests.
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:milestone-4:86% -->
+2026-12-13 07:49 UTC — Corrected linked argument type and delegated loadout across generations. Added `packages/coding-agent/test/suite/agent-session-subagents.test.ts` host commit, hooks, retrieval, mutation, shadow and nesting cases. Running focused validation.
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:milestone-5:85% -->
+2026-12-13 07:49 UTC — Isolated focused pair 177 passed, 1 skipped, one shadow test failed. `_refreshToolRegistry` excludes specialist extension candidates before identity checks. Track candidate collision for detached authorization without changing foreground selection.
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:milestone-6:90% -->
+2026-12-13 07:49 UTC — Candidate collisions denied. Isolated root check passed (formatted two); focused Vitest 178 passed, 1 skipped. Review found runner context signal defaults to parent; bind linked hooks and tool execution to manager signal and test directly.
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:milestone-7:91% -->
+2026-12-13 07:51 UTC — Bound target contexts to task signal and asserted hook and execution identity. Root check passed (formatted runner). Add explicit stale generation and launcher veto checks before final repeat.
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:milestone-8:92% -->
+2026-12-13 07:52 UTC — Focused pair 180 passed, 1 skipped, including retained SDK control refusal after reload and veto. Root npm run check passed (formatted suite); final post-format repeat next.
+
+<!-- implementationsubagent-confidence:4f9db5e9-d5e0-4e27-ab86-0c8f97d2e989:final:92% -->
+2026-12-13 07:52 UTC — Completed 3a session hooks. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed; from `packages/coding-agent`, `node ../../node_modules/vitest/dist/cli.js --run test/subagent-task-tools.test.ts test/suite/agent-session-subagents.test.ts` again 180 passed, one skipped. Faux managed scout, real extension and codemode paths, private host commit, filtering, stale and denied paths verified. Five sources, suite and ledger above only. No deviations or blockers. Automatic batch commit, export and live activation remain later work.
+
+## 3a.1 — Batch commit barrier
+
+<!-- implementationsubagent-confidence:84a68344-e51e-42cb-a8cc-c00d2fa489ec:initial:89% -->
+2026-12-13 07:53 UTC — Read full `docs/artifacts/implementationdocs/native-subagent-task-runtime.md` and ledger. In progress. Loop finish, message persistence and private fixture support one barrier and focused real-session checks. No blockers.
+
+<!-- implementationsubagent-confidence:84a68344-e51e-42cb-a8cc-c00d2fa489ec:milestone-1:90% -->
+2026-12-13 07:55 UTC — `packages/agent/src/{types,agent-loop}.ts` carry finalized failure and termination separately. Isolated HF_TOKEN-unset `test/agent-loop.test.ts` 40/40 including terminating success and permission error. Next wire staged session and projected receipt checks.
+
+<!-- implementationsubagent-confidence:84a68344-e51e-42cb-a8cc-c00d2fa489ec:milestone-2:87% -->
+2026-12-13 07:56 UTC — `packages/coding-agent/src/core/{agent-session,subagents/task-tools}.ts` now bind original post-message_end append, projected call and result, release pending reservations and retain bounded latest metadata. Next exercise automated commit, rollback and proof-only retrieval.
+
+<!-- implementationsubagent-confidence:84a68344-e51e-42cb-a8cc-c00d2fa489ec:milestone-3:87% -->
+2026-12-13 07:58 UTC — Added real-session launch, negative and proof cases in `packages/coding-agent/test/suite/agent-session-subagents.test.ts`. Three suites 210 passed, one skipped, ten fixture assertions expected retained cancellations; manager rollback publishes then deletes (task-manager.ts:458–470). Check events and empty list instead.
+
+<!-- implementationsubagent-confidence:84a68344-e51e-42cb-a8cc-c00d2fa489ec:milestone-4:91% -->
+2026-12-13 07:58 UTC — Corrected cancellation assertions. Root npm run check passed (formatted three), isolated coding-agent suites 220 passed, one skipped. Strengthen ambiguous result and altered retrieval rejection, explicit lease evidence and disposition checks before final validation.
+
+<!-- implementationsubagent-confidence:84a68344-e51e-42cb-a8cc-c00d2fa489ec:milestone-5:89% -->
+2026-12-13 08:00 UTC — Hardened duplicate checks and added filtered retrieval, termination reasons and real implementation guard test. Root check passed (formatted three), focused suites 221 passed, one skipped; new guard fixture ENOENT before launch, add missing nested directory.
+
+<!-- implementationsubagent-confidence:84a68344-e51e-42cb-a8cc-c00d2fa489ec:milestone-6:93% -->
+2026-12-13 08:01 UTC — Corrected fixture. Supplied coding-agent suites passed 222, one optional skip including real shared lease release, duplicate denial and retrieval filtering. Final root and agent checks next.
+
+<!-- implementationsubagent-confidence:84a68344-e51e-42cb-a8cc-c00d2fa489ec:final:93% -->
+2026-12-13 08:01 UTC — Completed 3a.1 commit barrier. Isolated TMPDIR, HF_TOKEN unset: root `npm run check` passed without fixes; packages/agent Vitest agent-loop 40/40; packages/coding-agent Vitest suite/agent-session-boundaries, suite/agent-session-subagents and subagent-task-tools 222 passed, one skipped. Faux real-session proof through append and active projection, explicit end/error/abort/expiry and lease paths; no live providers. Six files above and ledger only. No deviations or blockers. Private activation only; codemode bridge, acknowledgment and settlement remain separate.
