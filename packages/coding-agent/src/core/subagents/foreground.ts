@@ -9,13 +9,15 @@ import type { ModelRuntime } from "../model-runtime.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
 import type { ToolDef } from "../tools/index.ts";
 import type { ChildEnvironment } from "./child.ts";
+import { isCustomNativeTool } from "./custom-actions.ts";
 import { createCustomAgentTool, validateCustomAgent } from "./custom-agent.ts";
 import type { CustomAgentGeneration } from "./custom-generation.ts";
 import type { CustomIssuerSession } from "./custom-issuer.ts";
 import type { SpecialistDelegation } from "./custom-specialist.ts";
 import { type Assistant, type CustomIssue, type DetachedHooks, type NativeTarget, reserveTarget } from "./detached.ts";
 import type { ForegroundServices } from "./load-managed.ts";
-import type { SubagentName } from "./names.ts";
+import { type ManualIssueFactory, type ManualJob, prepareManualJob } from "./manual-group.ts";
+import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
 import type { IssuedContext } from "./selected-context.ts";
 import { createSidetaskTool, validateSidetask } from "./sidetask.ts";
 import type { SubagentTaskManager } from "./task-manager.ts";
@@ -232,6 +234,18 @@ export class ForegroundDispatch {
 		return reserveTarget(target, args, assistant, this.turn(assistant), callId, hooks, required, signal, issue);
 	}
 
+	prepareManualJob(
+		job: ManualJob,
+		runId: string,
+		signal: AbortSignal,
+		issue: ManualIssueFactory,
+		hooks: DetachedHooks,
+		callable: (role: string) => boolean,
+	) {
+		if (!this.customHost) throw new Error("Managed root required");
+		return prepareManualJob(this.targets, this.customHost.generation, job, runId, signal, issue, hooks, callable);
+	}
+
 	reserveManualCustom(
 		assistant: Assistant,
 		id: string,
@@ -260,18 +274,7 @@ export class ForegroundDispatch {
 		return reserveTarget(target, { task, contextMode }, undefined, id, id, hooks, false, signal);
 	}
 
-	private register(
-		tool: ToolDef,
-		prepare: (
-			callId: string,
-			input: object,
-			turnId: string,
-			assistant?: Assistant,
-			detached?: boolean,
-			customIssue?: CustomIssue,
-		) => ReturnType<NativeTarget["prepare"]>,
-		contextForking = false,
-	): ToolDef {
+	private register(tool: ToolDef, prepare: NativeTarget["prepare"], contextForking = false): ToolDef {
 		this.targets.set(tool.name, {
 			tool,
 			prepare,
@@ -337,33 +340,57 @@ export class ForegroundDispatch {
 		runtime: ModelRuntime,
 		issuer: CustomIssuerSession["lookup"],
 		current: () => { manager?: SubagentTaskManager; leafId: string | null; nativeCallable: Set<string> },
+		getIssuedContext: (assistant: Assistant) => IssuedContext | undefined,
+		contextForking: boolean,
 	): ToolDef | undefined {
+		const managed = { selected: true, contextForking } as const;
 		const summaries = generation.summaries;
 		if (!summaries.length) return;
 		let definition: ReturnType<typeof createCustomAgentTool>;
 		try {
-			definition = createCustomAgentTool(async () => {
-				throw new Error("Custom agent requires admission");
-			}, summaries);
+			definition = createCustomAgentTool(
+				async () => {
+					throw new Error("Custom agent requires admission");
+				},
+				summaries,
+				managed,
+			);
 		} catch {
 			// Never publish a subset of an oversized catalog.
 			return;
 		}
 		this.customIssuer = issuer;
 		this.customHost = { generation, runtime, current };
-		return this.register(defineTool(definition), (callId, input, turnId, _assistant, _detached, issue) => {
+		return this.register(defineTool(definition), (callId, input, turnId, assistant, _detached, issue, group) => {
 			validateCustomAgent(input);
-			if (!issue) throw new Error("Invalid custom agent call authorization");
+			if (!issue || !assistant) throw new Error("Invalid custom agent call authorization");
+			let selection: { issued: IssuedContext; turns: number | "fork" } | undefined;
+			if (input.contextMode === "fork" || input.contextMode === "selected") {
+				const issued = getIssuedContext(assistant);
+				if (!issued || (input.contextMode === "fork" && !contextForking))
+					throw new Error("Custom context unavailable. Use explicit context.");
+				selection = {
+					issued: Object.freeze({ ...issued }),
+					turns: input.contextMode === "fork" ? "fork" : (input.recentTurns ?? 3),
+				};
+			}
 			const { manager, leafId } = current();
 			const entry = generation.lookup(input.agent);
 			if (!manager || !entry) throw new Error("Custom agent unavailable");
 			const env = environment();
-			const ceiling = issue.permissions.nativeCallable;
+			const ceiling = group
+				? issue.permissions.nativeCallable.filter(
+						(name) =>
+							name === definition.name ||
+							(isCustomNativeTool(name) && !SUBAGENT_NAMES.some((role) => role === name)),
+					)
+				: issue.permissions.nativeCallable;
 			const revocationSignal = entry.source === "project" ? generation.projectSignal : undefined;
 			const bind = this.services.admitCustomAgent(env, {
 				entry,
 				runtime,
 				parent: issue.route,
+				selection,
 				allows: issue.allows,
 				signal: revocationSignal,
 				authority: () => {
@@ -392,11 +419,12 @@ export class ForegroundDispatch {
 					title: definition.label,
 					model: bind.model,
 					thinking: bind.thinking,
+					resources: bind.resources,
 					cwd: env.cwd,
 					recheck: bind.recheck,
 				},
 				execute: async (context, _token, _ctx, onUpdate) => {
-					const value = await createCustomAgentTool(bind(context), generation.summaries).execute(
+					const value = await createCustomAgentTool(bind(context), generation.summaries, managed).execute(
 						callId,
 						input,
 						context.signal,
@@ -509,7 +537,7 @@ export class ForegroundDispatch {
 		} = this.services;
 		const role = subagentName(tool.name);
 		if (!role || role !== tool.name) throw new Error("Unknown specialist");
-		return this.register(tool, (callId, input, turnId, _assistant, detached) => {
+		return this.register(tool, (callId, input, turnId, _assistant, detached, _issue, group) => {
 			const { manager, leafId, callable } = current();
 			if (!manager || !callable) throw new Error(`${role} is no longer callable`);
 			const env = environment();
@@ -607,6 +635,7 @@ export class ForegroundDispatch {
 					const invocation: ChildEnvironment = {
 						...env,
 						customHost,
+						requireIsolation: group && role === "visual-critic",
 						onCleanDecomposition:
 							role === "implementationsubagent" && !detached
 								? () => {

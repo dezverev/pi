@@ -68,9 +68,12 @@ function isMergeableObject(value: unknown): value is Record<string, unknown> {
 
 type SubagentPreferences = Pick<Settings, "subagentExecutionMode" | "subagentTasks">;
 
+type TaskPreferences = NonNullable<Settings["subagentTasks"]>;
+type DefaultedTasks = Required<Pick<TaskPreferences, keyof typeof SETTINGS_DEFAULTS.subagentTasks>>;
+
 export interface SubagentExecutionSnapshot {
 	readonly mode: NonNullable<Settings["subagentExecutionMode"]>;
-	readonly tasks: Readonly<Required<NonNullable<Settings["subagentTasks"]>>>;
+	readonly tasks: Readonly<DefaultedTasks & TaskPreferences>;
 }
 
 function subagentSnapshot(settings: SubagentPreferences): SubagentExecutionSnapshot {
@@ -91,7 +94,10 @@ function subagentSnapshot(settings: SubagentPreferences): SubagentExecutionSnaps
 			if (value !== "off" && value !== "global" && value !== "global-and-project") {
 				throw new Error("Invalid subagentTasks.customAgents: expected off, global or global-and-project");
 			}
-		} else if (!Object.hasOwn(SETTINGS_DEFAULTS.subagentTasks, key) || typeof value !== "boolean") {
+		} else if (
+			(key !== "wrapAfterVerifiedTasks" && !Object.hasOwn(SETTINGS_DEFAULTS.subagentTasks, key)) ||
+			typeof value !== "boolean"
+		) {
 			throw new Error(`Invalid subagentTasks.${key}: expected a supported boolean preference`);
 		}
 	}

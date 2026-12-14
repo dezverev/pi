@@ -6,7 +6,8 @@ import { AgentSession } from "../src/core/agent-session.ts";
 describe("prepareInitialMessage", () => {
 	function session(mode = "managed", sidetask = true): Pick<AgentSession, "classifySubagentCommand"> {
 		return Object.create(AgentSession.prototype, {
-			effectiveSubagentExecution: { value: { mode, tasks: { sidetask } } },
+			isManualWorkflowRunning: { value: false },
+			effectiveSubagentExecution: { value: { mode, tasks: { sidetask, customAgents: "off" } } },
 		});
 	}
 
@@ -28,6 +29,25 @@ describe("prepareInitialMessage", () => {
 			}
 		},
 	);
+
+	test("rejects workflows before reading files or composing startup input", async () => {
+		const host: Pick<AgentSession, "classifySubagentCommand"> = {
+			classifySubagentCommand: (text) => (/^\/fanout\b/u.test(text) ? "workflow" : undefined),
+		};
+		for (const [args, stdin] of [
+			[["/fanout engine"], undefined],
+			[["@missing", "/fanout engine"], "prefix"],
+			[[], "/fanout engine"],
+			[["out engine"], "/fan"],
+		] as const) {
+			const parsed = parseArgs([...args]);
+			const messages = [...parsed.messages];
+			expect(await prepareInitialMessage(host, parsed, stdin)).toEqual({
+				error: expect.stringContaining("startup"),
+			});
+			expect(parsed.messages).toEqual(messages);
+		}
+	});
 
 	test("leaves unprefixed commands intact for native and extension dispatch", async () => {
 		for (const host of [session(), session("legacy"), session("managed", false)]) {

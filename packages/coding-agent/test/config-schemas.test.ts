@@ -46,6 +46,15 @@ describe("generated configuration schemas", () => {
 		}
 	});
 
+	it("requires a boolean for automatic session wrap and defaults to off", () => {
+		const schema = JSON.parse(renderConfigSchemas().get("schemas/settings.schema.json") ?? "");
+		const wrap = schema.properties.subagentTasks.properties.wrapAfterVerifiedTasks;
+		expect(wrap.default).toBe(false);
+		const validator = Compile(wrap);
+		for (const value of [true, false]) expect(validator.Check(value)).toBe(true);
+		for (const value of ["true", "false", 1, null, {}]) expect(validator.Check(value)).toBe(false);
+	});
+
 	it("limits custom agent scope to the three supported values and defaults to off", () => {
 		const schema = JSON.parse(renderConfigSchemas().get("schemas/settings.schema.json") ?? "");
 		const scope = schema.properties.subagentTasks.properties.customAgents;

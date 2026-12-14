@@ -92,6 +92,35 @@ describe("parseCustomAgentDefinition", () => {
 		expect(customNativeTools(tools, allowed)).toEqual(["read", "visual-critic"]);
 	});
 
+	it("keeps an optional shortcut separate from exact shell commands", () => {
+		expect(parse(file())).not.toHaveProperty("command");
+		const result = parse(file(`${fields}\ncommand: perf-audit\ncommands: [' echo ok ']`));
+		expect(result.command).toBe("perf-audit");
+		expect(result.commands).toEqual([" echo ok "]);
+		const longest = `a-${"2".repeat(46)}`;
+		expect(parse(file(`${fields}\ncommand: '${longest}'`)).command).toBe(longest);
+	});
+
+	it("requires one literal, non-block shortcut in the role name grammar", () => {
+		const invalid = ["", "/go", "Go", " go", "go ", "a b", "a:b", "a_b", "a.b", "a--b", "-a", "a-", "1a"];
+		for (const name of [...invalid, "con", "lpt9", "x".repeat(49)]) reject(file(`${fields}\ncommand: '${name}'`));
+		for (const value of [
+			"null",
+			"true",
+			"42",
+			"[go]",
+			"{go: now}",
+			"|-\n  go",
+			">-\n  go",
+			"&a go",
+			"*a",
+			"!!str go",
+			"go\n'command': other",
+		]) {
+			reject(file(`${fields}\ncommand: ${value}`));
+		}
+	});
+
 	it("retains exact command strings without expanding patterns or stripping whitespace", () => {
 		const commands = ["npm run check", " npm run check ", "echo *.ts && echo done", "Get-Item -Path 'a b'"];
 		const result = parse(file(`${fields}\ntools: [bash, powershell]\ncommands: ${JSON.stringify(commands)}`));

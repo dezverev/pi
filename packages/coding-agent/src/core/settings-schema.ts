@@ -394,6 +394,12 @@ export const SettingsSchema = Type.Object(
 						}),
 					),
 					contextForking: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.subagentTasks.contextForking })),
+					wrapAfterVerifiedTasks: Type.Optional(
+						Type.Boolean({
+							description: "Request a session wrap after verified runs with required detached tasks.",
+							default: false,
+						}),
+					),
 					customAgents: Type.Optional(
 						Type.Union([Type.Literal("off"), Type.Literal("global"), Type.Literal("global-and-project")], {
 							description:

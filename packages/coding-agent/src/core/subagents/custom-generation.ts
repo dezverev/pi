@@ -2,6 +2,7 @@ import fs, { type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import type { SubagentExecutionSnapshot } from "../settings-manager.ts";
 import { type CustomAgentCatalog, loadCustomAgentCatalog } from "./custom-catalog.ts";
+import { type CustomAgentShortcuts, resolveCustomAgentShortcuts } from "./custom-shortcuts.ts";
 import { findProjectRoot } from "./project-model.ts";
 
 export type AuthorizeCustomAgentProject = (
@@ -21,6 +22,9 @@ export interface CustomAgentGenerationOptions {
 export interface CustomAgentGeneration extends CustomAgentCatalog {
 	/** Already aborted if no project authority was acquired. */
 	readonly projectSignal: AbortSignal;
+	readonly hasShortcutClaims: boolean;
+	claimsShortcut(name: string): boolean;
+	shortcuts(occupied: Iterable<string>): CustomAgentShortcuts;
 	list(): Pick<CustomAgentCatalog, "summaries" | "diagnostics">;
 	dispose(): void;
 }
@@ -97,6 +101,16 @@ export function createCustomAgentGeneration(options: CustomAgentGenerationOption
 			return false;
 		},
 	});
+	// Remember names only. Withdrawal must neither forward a former shortcut to the parent
+	// nor promote a surviving global role that originally had a duplicate claim.
+	const claims = new Set<string>();
+	const duplicates = new Set<string>();
+	for (const { id } of catalog.summaries) {
+		const name = catalog.lookup(id)?.definition.command;
+		if (!name) continue;
+		if (claims.has(name)) duplicates.add(name);
+		claims.add(name);
+	}
 	const controller = new AbortController();
 	const empty = Object.freeze([]);
 	let disposed = false;
@@ -129,6 +143,11 @@ export function createCustomAgentGeneration(options: CustomAgentGenerationOption
 		revoke();
 	}
 	return Object.freeze({
+		hasShortcutClaims: claims.size > 0,
+		claimsShortcut: (name: string) => !disposed && claims.has(name),
+		shortcuts(occupied: Iterable<string>) {
+			return resolveCustomAgentShortcuts(this, [...reservedNames, ...occupied], duplicates);
+		},
 		list() {
 			const view = current();
 			return { summaries: view?.summaries ?? empty, diagnostics: view?.diagnostics ?? empty };

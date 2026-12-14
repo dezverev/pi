@@ -10,6 +10,7 @@ import type { ToolDef } from "../tools/index.ts";
 import { validateCustomAgent } from "./custom-agent.ts";
 import type { Assistant, DetachedHooks } from "./detached.ts";
 import type { CustomStartScript, ForegroundDispatch } from "./foreground.ts";
+import type { ManualIssueFactory, ManualJob, ManualOutcome } from "./manual-group.ts";
 import { SUBAGENT_NAMES } from "./names.ts";
 import type { SubagentTaskManager, TaskStatus } from "./task-manager.ts";
 
@@ -46,7 +47,12 @@ type Projection = { content: readonly { type: string; text?: string }[]; isError
 export interface TaskToolHost {
 	manager: SubagentTaskManager;
 	dispatch: Pick<ForegroundDispatch, "reserve"> &
-		Partial<Pick<ForegroundDispatch, "reserveManualSidetask" | "reserveManualCustom" | "checkCustomStart">>;
+		Partial<
+			Pick<
+				ForegroundDispatch,
+				"reserveManualSidetask" | "reserveManualCustom" | "checkCustomStart" | "prepareManualJob"
+			>
+		>;
 	directCustomStart?(): boolean;
 	projectAgentsVisible?(): boolean;
 	hooks: DetachedHooks;
@@ -636,6 +642,50 @@ export class TaskTools {
 		return (
 			this.host.callableNative(role) && Object.keys(schemas).every((control) => this.host.callableNative(control))
 		);
+	}
+
+	async runManualGroup(
+		jobs: readonly ManualJob[],
+		signal: AbortSignal,
+		issue: ManualIssueFactory,
+		progress?: (status: TaskStatus) => void,
+	): Promise<ManualOutcome[]> {
+		const { manager, dispatch, hooks } = this.host;
+		if (!dispatch.prepareManualJob || !jobs.length || jobs.length > 16) throw new Error("Invalid manual group");
+		signal.throwIfAborted();
+		const runId = randomUUID();
+		const requests = structuredClone(jobs).map((job) => {
+			const prepared = dispatch.prepareManualJob!(job, runId, signal, issue, hooks, (role) =>
+				this.host.callableNative(role),
+			);
+			if (prepared.manager !== manager) throw new Error("Stale manual target");
+			return prepared.request;
+		});
+		for (const request of requests) request.recheck();
+		signal.throwIfAborted();
+		const unsubscribe = manager.subscribe((event) => {
+			if (event.runId === runId) progress?.(event);
+		});
+		try {
+			const handles = manager.foregroundGroup(requests);
+			return await Promise.all(
+				handles.map(async ({ id, completion }): Promise<ManualOutcome> => {
+					const result = await completion.catch(() => undefined);
+					const status = manager.status(id);
+					const durationMs = status ? Math.max(0, (status.endedAt ?? Date.now()) - status.createdAt) : 0;
+					if (result) return { id, durationMs, state: result.state, reason: result.reason, ...result.value };
+					return {
+						id,
+						durationMs,
+						text: "",
+						reason: status?.reason ?? "task_failed",
+						state: status?.state === "cancelled" ? "cancelled" : "failed",
+					};
+				}),
+			);
+		} finally {
+			unsubscribe();
+		}
 	}
 
 	reserveManualCustom(assistant: Assistant, id: string, signal: AbortSignal) {

@@ -49,6 +49,7 @@ import type { SidetaskRunner } from "./sidetask.ts";
 import type { TaskContext } from "./task-manager.ts";
 
 export interface ChildEnvironment {
+	requireIsolation?: boolean;
 	customHost?: CustomSpecialistHost;
 	onCleanDecomposition?: () => void;
 	taskContext?: TaskContext;
@@ -123,7 +124,7 @@ type ResearchTask = (
 	| { name: "sidetask"; selected?: ReturnType<typeof selectedContext> }
 	| {
 			name: "custom_agent";
-			selected?: never;
+			selected?: ReturnType<typeof selectedContext>;
 			commands?: readonly string[];
 			check(tools: string[], model: Model<Api>, prepared?: Provider): void;
 	  }
@@ -266,6 +267,7 @@ export function admitCustomAgent(
 			createRuntime(signal: AbortSignal, track: (runtime: ModelRuntime) => void): Promise<ModelRuntime>;
 		};
 		parent: CustomAgentRoute;
+		selection?: { issued: IssuedContext; turns: number | "fork" };
 		allows?: (id: string, model: Model<Api>) => boolean;
 		signal?: AbortSignal;
 		authority: () => { enabled: boolean; nativeCallable: ReadonlySet<string>; blockImages?: boolean };
@@ -278,6 +280,8 @@ export function admitCustomAgent(
 		persist: false,
 		blockToolImages: environment.blockImages || environment.blockToolImages === true,
 	};
+	const { selection } = binding;
+	if (selection) root.excludedTools = [...(root.excludedTools ?? []), ...SUBAGENT_NAMES];
 	const { commands } = entry.definition;
 	const parent = structuredClone(binding.parent);
 	const current = () => {
@@ -291,6 +295,11 @@ export function admitCustomAgent(
 	const first = current();
 	const excluded = createToolNameMatcher(root.excludedTools ?? []);
 	const ceiling = customNativeTools(entry.definition.tools, first).filter((name) => !excluded(name));
+	// Specialist profiles can select their own tools, including shells, after admission.
+	const shell = ceiling.some(
+		(name) => name === "bash" || name === "powershell" || SUBAGENT_NAMES.some((role) => role === name),
+	);
+	const writes = shell || ceiling.includes("edit") || ceiling.includes("write");
 	const select = (source = specialist?.runtime) =>
 		selectCustomAgentModel(root.agentDir, entry, rootRuntime, parent, source);
 	// Keep the snapshot private: even the worker session receives a separate copy.
@@ -298,6 +307,16 @@ export function admitCustomAgent(
 	const { model, thinkingLevel } = pinned;
 	const inherited = pinned.modelSource === "parent" ? specialist : undefined;
 	const runtime = inherited?.runtime ?? rootRuntime;
+	if (
+		selection &&
+		(specialist ||
+			pinned.modelSource !== "parent" ||
+			pinned.thinkingSource !== "parent" ||
+			selection.issued.runtime !== runtime ||
+			!isDeepStrictEqual(runtime.inheritedPhysicalModel(selection.issued.snapshot), model))
+	)
+		throw new Error("Inherited context requires the issuing parent without overrides. Use explicit context.");
+	const selected = selection && selectedContext(selection.issued, selection.turns);
 	const pinProvider = (target: ModelRuntime) => {
 		const provider = target.getProvider(model.provider);
 		if (!provider) throw new Error("Custom agent provider unavailable");
@@ -312,18 +331,22 @@ export function admitCustomAgent(
 	if (allows && !allows(entry.id, model)) throw new Error("Custom agent provider unavailable");
 	const revalidate = () => {
 		const callable = current();
+		if (selection && !selection.issued.isCurrent(selection.issued.snapshot))
+			throw new Error("Stale custom context. Use explicit context.");
 		if (!isDeepStrictEqual(select(), pinned) || !matches() || (allows && !allows(entry.id, model)))
 			throw new Error("Custom agent profile changed after admission");
 		return callable;
 	};
 	const bind =
 		(context: TaskContext): CustomAgentRunner =>
-		async ({ agent, instructions, prompt }, signal, onProgress) => {
+		async ({ agent, instructions, prompt, selectedTurns }, signal, onProgress) => {
+			if (selectedTurns !== selection?.turns) throw new Error("Custom context changed after admission");
 			if (agent !== entry.id) throw new Error("Custom agent identity changed");
 			let workerRuntime = runtime;
 			let matchesWorker = matches;
 			const task: ResearchTask = {
 				name: "custom_agent",
+				selected,
 				commands,
 				prompt: JSON.stringify({ role: entry.definition.body, assignment: JSON.parse(prompt) }),
 				check(tools, request, prepared) {
@@ -390,9 +413,10 @@ export function admitCustomAgent(
 			);
 			// Cleanup can deliver a usage receipt to a listener that revokes the project.
 			revoked?.throwIfAborted();
-			return { ...result, ...customActivity(result, ceiling) };
+			return { ...result, ...customActivity(result, ceiling), ...(selected && { selection: selected.stats() }) };
 		};
 	return Object.assign(bind, {
+		resources: Object.freeze({ cargoGpu: shell, writes: writes ? ("workspace" as const) : undefined }),
 		model: `${model.provider}/${model.id}`,
 		thinking: thinkingLevel,
 		recheck() {
@@ -612,11 +636,13 @@ async function executeChild(
 				),
 			);
 		}
+		// The session includes cwd in the system prompt. Keep workspace names out of blind reviews.
+		const sessionCwd = environment.requireIsolation ? resolve("/") : cwd;
 		const sessionDir = settingsManager.getSessionDir();
 		const sessionManager =
 			environment.persist && task.name !== "visual-critic"
 				? SessionManager.create(cwd, sessionDir ? resolve(cwd, sessionDir) : getDefaultSessionDir(cwd, agentDir))
-				: SessionManager.inMemory(cwd);
+				: SessionManager.inMemory(sessionCwd);
 		if (cleanup) {
 			cleanup.manager = sessionManager;
 			signal.throwIfAborted();
@@ -703,6 +729,7 @@ async function executeChild(
 										throw new Error("Custom agent effort changed");
 								};
 								check();
+								if (task.selected) return task.selected.stream(request, context, options, check);
 								return modelRuntime.streamSimple(
 									request,
 									context,
@@ -723,7 +750,7 @@ async function executeChild(
 						}
 					: undefined,
 			inheritedStream:
-				research && task.selected
+				task.name === "sidetask" && task.selected
 					? (model, context, options) => {
 							signal.throwIfAborted();
 							checkSession();
@@ -734,6 +761,7 @@ async function executeChild(
 					: undefined,
 			workerTaskContext: environment.taskContext,
 			...services,
+			cwd: sessionCwd,
 			subagentAgentDir: environment.agentDir,
 			blockSubagentToolImages: environment.blockToolImages,
 			rustSymbols: environment.rustSymbols,
@@ -816,6 +844,14 @@ async function executeChild(
 				session.getCallableToolNames().length === 0 &&
 				loader.getAgentsFiles().agentsFiles.length === 0 &&
 				loader.getExtensions().extensions.every((extension) => extension.path.startsWith("builtin:"));
+			if (
+				environment.requireIsolation &&
+				(!isolated ||
+					task.name !== "visual-critic" ||
+					loader.getSystemPrompt() !== task.instructions ||
+					loader.getAppendSystemPrompt().length > 0)
+			)
+				throw new Error("Blind visual review requires an isolated critic profile.");
 			if (cleanup) checkSession();
 			await session.prompt(task.prompt, {
 				expandPromptTemplates: false,

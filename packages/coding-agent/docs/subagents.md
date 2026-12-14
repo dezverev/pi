@@ -70,7 +70,7 @@ Each round incurs three reviewer runs. `/goal` shows whether goal mode is on. `/
 
 By default (`legacy`), Pi calls each specialist directly. To limit concurrent work, choose **Subagent execution mode** in `/settings` or enter `/subagents mode managed`, then run `/reload`. Calling a specialist by name still returns its result in the foreground. The same five tools, model settings and exclusions apply.
 
-In managed mode, **Max concurrent subagent tasks** in `/settings` limits top-level invocations per session (1–16, default 3), not model connections. A vetting call uses one slot for all three parallel reviewers, and nested workers share their parent's slot. Up to 32 calls can wait in order for up to five minutes. Implementation work requires immediate capacity and the process-wide implementation lock; it never queues.
+In managed mode, **Max concurrent subagent tasks** in `/settings` limits top-level invocations per session (1–16, default 3), not model connections. A vetting call uses one slot for all three parallel reviewers, and nested workers share their parent's slot. Up to 32 calls can wait for up to five minutes. The earliest runnable job starts first. An independent reader can pass a writer waiting for a resource, but a later conflicting job cannot. Implementation work requires immediate capacity and the process-wide implementation lock; it never queues.
 
 `/subagents mode` or `/subagents mode status` shows the effective and saved settings without calling a model. If an extension owns `/subagents`, legacy mode runs the extension; use `/settings` instead. Changes are saved in the parent agent directory, not the project, and apply together on successful `/reload` or startup. Wait for active work to finish or cancel it and wait for cleanup before changing settings or reloading.
 
@@ -136,6 +136,7 @@ For example, save `.zzpi/agents/performance-auditor.md`:
 ---
 name: performance-auditor
 description: Compare rendering and simulation costs using existing source and measurements.
+command: perf-audit
 tools: [read, grep, find, ls]
 ---
 Cite file and line evidence, distinguish measured costs from estimates, and recommend the next measurement. Do not run a benchmark.
@@ -151,11 +152,21 @@ To use this example directly, run these commands in the interactive editor:
 /agents run project:performance-auditor Compare the hot paths in src/water.ts and src/hull.ts
 ```
 
+The optional `command` field gives this exact definition a shortcut: `/perf-audit Compare the hot paths` is equivalent to `/agents run project:performance-auditor Compare the hot paths`. Use the lowercase role-name grammar below, without `/`. This is separate from the `commands` shell allowlist. Built-ins, extensions, templates, skills and workflow commands keep their names. A duplicate or reserved shortcut is disabled; `/agents` shows why. The qualified role remains available. Reload after changing definitions. Submit shortcuts directly while idle, not via startup text, queued input or templates.
+
 List and show are local operations. Use `/agents show <id>` to check effective tools and shell restrictions. Run requires an idle session, a callable native `custom_agent` and a result channel. In a saved session, send one conversation message first so usage can be recorded. With `--no-session` usage stays in memory. If background tasks are enabled the command returns an optional task ID before launch. This optional run cannot launch `implementationsubagent`. Use `/tasks` to inspect or cancel it. Otherwise wait for the report or press Escape to abort. The command text is not added to parent dialogue.
 
 Use `/agents model <id>` or `/agents thinking <id>` for a picker. Append a configured `provider/model` or thinking level to set it directly. Append `default` to clear one field, or use `/agents reset <id>` to clear both. Overrides are stored in `<agent-dir>/custom-agent-profiles/`, not in the definition. They apply only to that source, root, name and definition digest. A changed definition requires a new selection. Thinking is clamped to the selected model. For manual runs select a physical parent model, not an unresolved virtual route. Custom dispatch refuses a changed provider or endpoint, model-level headers and URLs containing credentials, a query or a fragment. A reset clears the selections but can leave an empty profile record so an older open picker cannot undo the reset.
 
-Custom agents receive the explicit assignment and their role instructions, not conversation history. File paths are hints, not attachments. Workers run in memory and return advisory reports, not specialist reviews or approvals. They inherit the issuing physical model and thinking level unless the user has selected an override. Files may specify only `model: inherit`, `thinking: inherit` and `context: explicit` for these optional fields.
+By default custom agents receive the explicit assignment and their role instructions, not conversation history. File paths are hints, not attachments. Workers run in memory and return advisory reports, not specialist reviews or approvals. They inherit the issuing physical model and thinking level unless the user has selected an override. Files may specify only `model: inherit`, `thinking: inherit` and `context: explicit` for these optional fields.
+
+### Share context with a custom role
+
+Only a root caller can request history. `/agents selected project:performance-auditor Compare the alternatives` quotes the last three eligible turns. `/agents fork project:performance-auditor Compare the alternatives` requests all eligible text, including labelled compaction background, and requires the global `subagentTasks.contextForking: true` setting. Neither requires sidetask. The manual cutoff is the last eligible parent request, excluding its answer. `/agents run` and shortcuts never opt in.
+
+For direct `custom_agent` calls or a `task_start` request, set `contextMode` to `selected` (optional `recentTurns`: 1–8, default 3) or `fork`. The snapshot belongs to the issuing request. Selected can omit older whole turns to fit 16,000 characters and the input budget, reporting the omissions. Fork refuses rather than truncating at 256 KiB of quoted evidence or the input budget. Edits or compaction may invalidate a snapshot.
+
+**Copied text can contain secrets and costs input tokens.** The [sidetask evidence and verified destination restrictions](#sidetask) apply, including the same physical model, endpoint and credential source on every send. Use a plain configured-key `openai-completions` provider in `models.json`, without role overrides or session-affinity routing. Stock OpenAI Responses (both API key and Sign in with ChatGPT) is not supported for inheritance. Use explicit assignments instead. Inherited workers cannot delegate to specialists or send image follow-ups. A specialist calling a custom agent always supplies an explicit assignment. Ordinary tools can still read and change files as allowed below.
 
 ### Choose tools for a custom role
 
@@ -182,6 +193,27 @@ A managed specialist called directly by the root session can opt in by setting `
 
 Use a lowercase ASCII name starting with a letter, with letters, digits and single separating hyphens, at most 48 characters, matching the filename stem. Native names are reserved. Provide a one-line description (up to 240 characters) and nonempty body (up to 16,000 characters). Keep each catalog directory to 32 entries and each Markdown file to 32 KiB of UTF-8. Links, conflicting spellings and unknown or duplicate YAML fields are rejected. Overflow disables the affected catalog rather than publishing a subset. The combined tool declaration must fit 32 KiB. A catalog that exceeds this budget is not advertised; shorten descriptions or reduce the number of definitions.
 
+## Parent workflows
+
+In a managed session with custom agents enabled, submit a workflow directly while idle in the terminal or via RPC `prompt`. Bind the indicated shortcuts with `command` on trusted custom definitions. These are **foreground** commands even when background execution is enabled. They do not start parent dialogue. In saved sessions send a conversation message first so Pi can record usage. Use `/tasks` or RPC task controls during the group to inspect or cancel one job; abort cancels the group. Wait for the combined report, including any failed, cancelled, skipped or unresolved checks. Reports are private UI notifications, not acknowledgments of model-launched tasks. They do not survive restart.
+
+- `/fanout global:docs,perf -- Compare the two implementations` shares a literal task across up to 16 qualified roles or active shortcuts. For different assignments use `/fanout global:docs: Check links ;; perf: Review costs`. Without a task, roles run their standard audit.
+- `/closeout-audit [scope]` uses `engine` for boundaries and related proposals and `perf` for performance and budgets. It adds `asset` for mechanical checks when `assets/` contains a GLB or you pass `--with-assets`. Use the flag for trees exceeding the 4,096-entry scan limit.
+- `/asset-review model.glb | front.png,side.png | reference.png -- Owner's visual target` first uses a read-only `asset` definition. Report a named finite observation such as `measurement: width=3 m` as an evidence item. Missing measurements, blocked or unresolved reports stop the workflow. The isolated native `visual-critic` then receives only the owner's brief, captures and positive references. Use comma-separated PNG/JPEG paths. No first report goes to the critic. A non-blind or non-passing verdict cannot clear the check.
+
+The parent coordinates jobs; grouped custom agents use ordinary native tools only. Custom workers with shell access share a single Cargo/GPU lane. Unconfined writers serialize with other writers; host-owned disjoint outputs and independent reads can overlap. This scheduling is per session, not a sandbox or cross-process lock. The process-wide single implementation worker rule still applies.
+
+### Session wrap
+
+Bind `retro` and `handoff` to two distinct read-only definitions (`tools: []` is sufficient). Run `/session-wrap parser-fix Fixed the parser. Unicode input remains untested.` Pi requests a retrospective and continuation independently, checks quoted evidence and creates these files relative to the working directory (UTC date):
+
+- `docs/architecture/retrospectives/YYYY-MM-DD-parser-fix.md`
+- `docs/handoffs/YYYY-MM-DD-parser-fix.md`
+
+Use 1–64 lowercase letters or digits separated by single hyphens and up to 12,000 characters of notes. Notes are sent to both roles and included in the files. Without notes Pi can use recent retained task receipts (role, status and delivery only), not the transcript. Receipts don't establish project results. Include notes for specific decisions, failures, artifacts and next steps. Work must be drained and required reports delivered. Check the summary and paths: existing outputs are never replaced, and retrying on the same date asks for missing files only. A partial run leaves successful files in place. These documents are advisory, not proof of project completion.
+
+To opt into automatic close-out, set `subagentTasks.wrapAfterVerifiedTasks: true` in the agent directory and `/reload`. This also requires background execution. Once a directly prompted parent run verifies delivery of required tasks and produces an answer, Pi uses those task receipts for a `tasks-<digest>` wrap before settlement. It can incur two additional worker calls and write files. It skips busy or ineligible runs; ordinary turns, manual workflows, restart, reload and shutdown do not trigger it. A failed wrap does not change the original task outcome. Disable the setting and reload to stop automatic wraps.
+
 ## Sidetask
 
 For an independent comparison or recommendation, enable **Use sidetask** in `/settings` after switching to managed mode, then `/reload`. This registers the tool and its command. [Background tasks](#background-tasks) require a separate opt-in. `/sidetask on`, `off` and `toggle` change only the current branch's active selection, subject to tool restrictions. `/sidetask status` shows that selection even during a manual call. To unregister, turn off the setting and `/reload`.
@@ -194,7 +226,7 @@ The model can call `sidetask` with a `task`, optional title, context, relevant p
 
 - `contextMode: "explicit"` (default and `/sidetask run`) copies no conversation history.
 - `contextMode: "selected"` shares recent dialogue from the issuing request. Only this mode accepts `recentTurns` (1–8, default 3). Older whole turns can be omitted to fit 16,000 characters and the input budget. The report shows omissions.
-- `contextMode: "fork"` shares all eligible text from the issuing request, including the current compaction summary as labelled background. It requires **Sidetask context forking** in `/settings` (`subagentTasks.contextForking: true`) and `/reload`. A fork must fit both 256 KiB of quoted evidence and the target input budget with room for the answer. If it doesn't fit, ask for selected or explicit context instead. Pi won't truncate the fork or start a paid summarization.
+- `contextMode: "fork"` shares all eligible text from the issuing request, including the current compaction summary as labelled background. It requires **Subagent context forking** in `/settings` (`subagentTasks.contextForking: true`) and `/reload`. A fork must fit both 256 KiB of quoted evidence and the target input budget with room for the answer. If it doesn't fit, ask for selected or explicit context instead. Pi won't truncate the fork or start a paid summarization.
 
 For example, after discussing a design, enter `/sidetask fork Find a competing approach and compare its costs`. The cutoff is the **last eligible parent request**, not its answer or later unsent messages. Without an eligible request, use `/sidetask run`. This is not `/fork`: it creates no conversation branch and grants no additional tools. The child sees a fixed snapshot, not live updates. With background execution enabled the assignment is optional and returns an ID.
 

@@ -22,8 +22,14 @@ export async function prepareInitialMessage(
 ): Promise<InitialMessageResult | { error: string }> {
 	// Only the first positional is prefixed. Check it before reading files or losing command identity.
 	const first = parsed.messages[0];
+	const command = first && session.classifySubagentCommand(first);
+	if (
+		command === "workflow" ||
+		(stdinContent && session.classifySubagentCommand(stdinContent + (first ?? "")) === "workflow")
+	) {
+		return { error: "Cannot run a workflow from startup input. Submit it directly." };
+	}
 	if (first && (stdinContent !== undefined || parsed.fileArgs.length > 0)) {
-		const command = session.classifySubagentCommand(first);
 		if (command && command !== "subagents") {
 			return { error: `Manual /${command} cannot be combined with piped stdin or @files.` };
 		}

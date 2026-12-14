@@ -550,6 +550,11 @@
           "type": "boolean",
           "default": false
         },
+        "wrapAfterVerifiedTasks": {
+          "type": "boolean",
+          "description": "Request a session wrap after verified runs with required detached tasks.",
+          "default": false
+        },
         "customAgents": {
           "anyOf": [
             {

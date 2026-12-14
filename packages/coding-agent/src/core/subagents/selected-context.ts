@@ -55,13 +55,29 @@ export function selectedContext(issued: IssuedContext, limit: number | "fork") {
 			}
 		: dialogue(history, limit);
 	let stats: SelectionStats | undefined;
-	const stream: StreamFn = (model, context, options) =>
+	const stream = (
+		model: Parameters<StreamFn>[0],
+		context: Parameters<StreamFn>[1],
+		options?: Parameters<StreamFn>[2],
+		authorize?: () => void,
+	) =>
 		lazyStream(
 			model,
 			async () => {
+				authorize?.();
 				check();
 				const target = runtime.getPhysicalModel(model.provider, model.id);
 				if (!target || target.api !== model.api || target.baseUrl !== model.baseUrl) refuse();
+				// Tool images can be merged into a single wire message and have a separate token budget.
+				// Only text follow-ups are verified for inherited streams.
+				for (const message of context.messages) {
+					if (
+						(message.role === "user" || message.role === "toolResult") &&
+						typeof message.content !== "string" &&
+						message.content.some((part) => part.type === "image")
+					)
+						refuse();
+				}
 				const output = target.maxTokens;
 				const fits = (bytes: number) =>
 					Number.isSafeInteger(output) &&
@@ -110,6 +126,7 @@ export function selectedContext(issued: IssuedContext, limit: number | "fork") {
 									maxRetries: 0,
 								},
 								(size, reserve) => {
+									authorize?.();
 									check();
 									if (reserve !== output || !fits(size)) refuse();
 								},

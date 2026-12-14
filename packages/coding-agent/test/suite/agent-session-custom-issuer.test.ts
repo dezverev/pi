@@ -59,9 +59,9 @@ const request = { agent: "global:audit", task: "inspect" };
 const direct = () => fauxToolCall("custom_agent", request, { id: "direct" });
 const done = () => fauxAssistantMessage("done");
 
-test("custom-only SDK pins each physical request and original batch without history capture", async () => {
+test("custom-only SDK pins each physical request and original batch without granting faux inheritance", async () => {
 	const { session, run, answers } = await fixture();
-	expect(session.requestProvenance).toBeUndefined();
+	expect(session.requestProvenance).toBeDefined();
 	await session.setModel(session.modelRuntime.getModel("router", "auto")!);
 	const start = fauxToolCall("task_start", { role: "custom_agent", request }, { id: "start" });
 	const script = fauxToolCall("codemode", { script: "return 'original'" }, { id: "script" });
@@ -107,7 +107,7 @@ test("custom-only SDK pins each physical request and original batch without hist
 	if (other.type !== "toolCall") throw new Error("Expected custom_agent");
 	other.name = "task_start";
 	expect(session.getCustomAgentIssue(second, "direct")).toBeUndefined();
-	expect(session.requestProvenance).toBeUndefined();
+	expect(session.getIssuedContext()).toBeUndefined();
 });
 
 test("a mutable message listener cannot replace an issuing script or add a call", async () => {

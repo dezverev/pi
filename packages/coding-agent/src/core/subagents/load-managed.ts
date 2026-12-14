@@ -9,6 +9,7 @@ import { subagentName } from "./names.ts";
 import { createRoleRuntime, createSubagentSettings, getSubagentModels, profileFile } from "./profile.ts";
 import { readProjectSubagentModel } from "./project-model.ts";
 import { createSubagentTools } from "./tools.ts";
+import type * as Workflows from "./workflows.ts";
 
 // Keep the require literal for esbuild and Bun to embed, but don't initialize either
 // managed module until a managed generation is constructed. Node can require ESM
@@ -17,6 +18,12 @@ export function loadManaged(): typeof Managed {
 	if (isBundledNode || isBunBinary) return require("./foreground.js");
 	const load = createRequire(import.meta.url);
 	return load(import.meta.url.endsWith(".ts") ? "./foreground.ts" : "./foreground.js");
+}
+
+export function loadWorkflows(): typeof Workflows {
+	if (isBundledNode || isBunBinary) return require("./workflows.js");
+	const load = createRequire(import.meta.url);
+	return load(import.meta.url.endsWith(".ts") ? "./workflows.ts" : "./workflows.js");
 }
 
 export function loadCustomGeneration(): typeof CustomGeneration {

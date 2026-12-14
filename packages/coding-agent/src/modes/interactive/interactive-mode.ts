@@ -498,6 +498,8 @@ export class InteractiveMode {
 	private editor: ActiveEditor;
 	private editorComponentFactory: EditorFactory | undefined;
 	private autocompleteProvider: AutocompleteProvider | undefined;
+	private shortcutGeneration?: symbol;
+	private selectedShortcut?: { name: string; id: string; generation: symbol };
 	private autocompleteProviderWrappers: AutocompleteProviderFactory[] = [];
 	private fdPath: string | undefined;
 	private editorContainer: Container;
@@ -848,8 +850,20 @@ export class InteractiveMode {
 			slashCommands.push({
 				name: "agents",
 				description: "List or manage custom agents",
-				argumentHint: "[show <id>|run <id> <task>|model <id>|thinking <id>|reset <id>]",
+				argumentHint: this.session.effectiveSubagentExecution?.tasks.contextForking
+					? "[show <id>|run <id> <task>|selected <id> <task>|fork <id> <task>|model <id>|thinking <id>|reset <id>]"
+					: "[show <id>|run <id> <task>|selected <id> <task>|model <id>|thinking <id>|reset <id>]",
 			});
+		}
+		for (const [name, description, argumentHint] of [
+			["fanout", "Run independent custom agents", "<agents> -- <task> | <agent>: <task> ;; ..."],
+			["closeout-audit", "Check boundaries and performance", "[--with-assets] [scope]"],
+			["session-wrap", "Write a retrospective and handoff", "<slug> [notes]"],
+			["asset-review", "Inspect an asset before blind review", "<asset> | <captures> | <references> -- <brief>"],
+		]) {
+			if (this.session.classifySubagentCommand(`/${name}`) === "workflow") {
+				slashCommands.push({ name, description, argumentHint });
+			}
 		}
 		if (!this.session.extensionRunner.getCommand("subagents")) {
 			slashCommands.push({
@@ -898,11 +912,39 @@ export class InteractiveMode {
 			}
 		}
 
-		return new CombinedAutocompleteProvider(
+		const generation = Symbol();
+		this.shortcutGeneration = generation;
+		const shortcuts = localAgents ? this.session.getCustomAgentShortcuts() : [];
+		for (const { name, id, description } of shortcuts) {
+			slashCommands.push({ name, description: `${id} — ${description}`, argumentHint: "<task>" });
+		}
+		const provider = new CombinedAutocompleteProvider(
 			[...slashCommands, ...templateCommands, ...extensionCommands, ...skillCommandList],
 			this.sessionManager.getCwd(),
 			this.fdPath,
 		);
+		if (!shortcuts.length) return provider;
+
+		// Trust can be withdrawn without rebuilding the editor. Keep the identity shown in
+		// this menu through Tab and subsequent task edits, even across provider replacement.
+		const bindings = new Map(shortcuts.map(({ name, id }) => [name, id]));
+		return {
+			shouldTriggerFileCompletion: provider.shouldTriggerFileCompletion.bind(provider),
+			getSuggestions: async (...args) => {
+				const result = await provider.getSuggestions(...args);
+				if (!result?.prefix.startsWith("/")) return result;
+				const live = new Map(this.session.getCustomAgentShortcuts().map(({ name, id }) => [name, id]));
+				const items = result.items.filter(
+					({ value }) => !bindings.has(value) || live.get(value) === bindings.get(value),
+				);
+				return items.length ? { ...result, items } : null;
+			},
+			applyCompletion: (lines, row, column, item, prefix) => {
+				const id = bindings.get(item.value);
+				if (id && prefix.startsWith("/")) this.selectedShortcut = { name: item.value, id, generation };
+				return provider.applyCompletion(lines, row, column, item, prefix);
+			},
+		};
 	}
 
 	private setupAutocompleteProvider(): void {
@@ -1329,27 +1371,8 @@ export class InteractiveMode {
 		void this.maybeWarnAboutAnthropicSubscriptionAuth();
 
 		// Process initial messages
-		if (initialMessage) {
-			try {
-				if (this.session.classifySubagentCommand(initialMessage) === "tasks") this.openTasks(initialMessage);
-				else await this.session.prompt(initialMessage, { images: initialImages });
-			} catch (error: unknown) {
-				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-				this.showError(errorMessage);
-			}
-		}
-
-		if (initialMessages) {
-			for (const message of initialMessages) {
-				try {
-					if (this.session.classifySubagentCommand(message) === "tasks") this.openTasks(message);
-					else await this.session.prompt(message);
-				} catch (error: unknown) {
-					const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
-					this.showError(errorMessage);
-				}
-			}
-		}
+		if (initialMessage) await this.submitInitialInput(initialMessage, initialImages);
+		for (const message of initialMessages ?? []) await this.submitInitialInput(message);
 
 		// Main interactive loop
 		while (true) {
@@ -2812,12 +2835,27 @@ export class InteractiveMode {
 		};
 	}
 
+	private dialogShutdown?: AbortController;
+
 	private createExtensionUIContext(): ExtensionUIContext {
+		this.dialogShutdown ??= new AbortController();
+		const { signal } = this.dialogShutdown;
+		const dialog = (opts?: ExtensionUIDialogOptions) => ({
+			...opts,
+			signal: opts?.signal ? AbortSignal.any([signal, opts.signal]) : signal,
+		});
 		return {
-			select: (title, options, opts) => this.showExtensionSelector(title, options, opts),
-			confirm: (title, message, opts) => this.showExtensionConfirm(title, message, opts),
-			input: (title, placeholder, opts) => this.showExtensionInput(title, placeholder, opts),
-			notify: (message, type) => this.showExtensionNotify(message, type),
+			select: (title, options, opts) =>
+				this.isShuttingDown ? Promise.resolve(undefined) : this.showExtensionSelector(title, options, dialog(opts)),
+			confirm: (title, message, opts) =>
+				this.isShuttingDown ? Promise.resolve(false) : this.showExtensionConfirm(title, message, dialog(opts)),
+			input: (title, placeholder, opts) =>
+				this.isShuttingDown
+					? Promise.resolve(undefined)
+					: this.showExtensionInput(title, placeholder, dialog(opts)),
+			notify: (message, type) => {
+				if (!this.isShuttingDown) this.showExtensionNotify(message, type);
+			},
 			onTerminalInput: (handler) => this.addExtensionTerminalInputListener(handler),
 			setStatus: (key, text) => this.setExtensionStatus(key, text),
 			setWorkingMessage: (message) => {
@@ -2833,11 +2871,15 @@ export class InteractiveMode {
 			setFooter: (factory) => this.setExtensionFooter(factory),
 			setHeader: (factory) => this.setExtensionHeader(factory),
 			setTitle: (title) => this.ui.terminal.setTitle(title),
-			custom: (factory, options) => this.showExtensionCustom(factory, options),
+			custom: (factory, options) =>
+				this.isShuttingDown
+					? Promise.reject(new Error("Session closing"))
+					: this.showExtensionCustom(factory, options),
 			pasteToEditor: (text) => this.editor.handleInput(`\x1b[200~${text}\x1b[201~`),
 			setEditorText: (text) => this.editor.setText(text),
 			getEditorText: () => this.editor.getExpandedText?.() ?? this.editor.getText(),
-			editor: (title, prefill) => this.showExtensionEditor(title, prefill),
+			editor: (title, prefill) =>
+				this.isShuttingDown ? Promise.resolve(undefined) : this.showExtensionEditor(title, prefill),
 			addAutocompleteProvider: (factory) => {
 				this.autocompleteProviderWrappers.push(factory);
 				this.setupAutocompleteProvider();
@@ -2883,7 +2925,7 @@ export class InteractiveMode {
 		const index = this.extensionDialogs.findIndex((dialog) => dialog.component === component);
 		if (index === -1) return;
 		this.extensionDialogs.splice(index, 1);
-		if (index === this.extensionDialogs.length) this.showTopExtensionDialog();
+		if (!this.isShuttingDown && index === this.extensionDialogs.length) this.showTopExtensionDialog();
 	}
 
 	private showTopExtensionDialog(): void {
@@ -2918,8 +2960,6 @@ export class InteractiveMode {
 				resolve(option);
 			};
 			const onAbort = () => finish(undefined);
-			opts?.signal?.addEventListener("abort", onAbort, { once: true });
-
 			const selector = new ExtensionSelectorComponent(
 				title,
 				options,
@@ -2927,6 +2967,7 @@ export class InteractiveMode {
 				() => finish(undefined),
 				{ tui: this.ui, timeout: opts?.timeout, onToggleToolsExpanded: () => this.toggleToolOutputExpansion() },
 			);
+			opts?.signal?.addEventListener("abort", onAbort, { once: true });
 			this.pushExtensionDialog(selector, blocked);
 		});
 	}
@@ -2978,8 +3019,6 @@ export class InteractiveMode {
 				resolve(value);
 			};
 			const onAbort = () => finish(undefined);
-			opts?.signal?.addEventListener("abort", onAbort, { once: true });
-
 			const input = new ExtensionInputComponent(
 				title,
 				placeholder,
@@ -2987,6 +3026,7 @@ export class InteractiveMode {
 				() => finish(undefined),
 				{ tui: this.ui, timeout: opts?.timeout },
 			);
+			opts?.signal?.addEventListener("abort", onAbort, { once: true });
 			this.pushExtensionDialog(input, { kind: "question", message: title });
 		});
 	}
@@ -2996,7 +3036,9 @@ export class InteractiveMode {
 	 */
 	private showExtensionEditor(title: string, prefill?: string): Promise<string | undefined> {
 		return new Promise((resolve) => {
+			const onAbort = () => finish(undefined);
 			const finish = (value: string | undefined) => {
+				this.dialogShutdown?.signal.removeEventListener("abort", onAbort);
 				this.removeExtensionDialog(editor);
 				resolve(value);
 			};
@@ -3010,6 +3052,7 @@ export class InteractiveMode {
 				undefined,
 				this.settingsManager.getExternalEditorCommand(),
 			);
+			this.dialogShutdown?.signal.addEventListener("abort", onAbort, { once: true });
 			this.pushExtensionDialog(editor, { kind: "question", message: title });
 		});
 	}
@@ -3103,7 +3146,7 @@ export class InteractiveMode {
 	 * Show a notification for extensions.
 	 */
 	private showExtensionNotify(message: string, type?: "info" | "warning" | "error"): void {
-		if (type === "error") {
+		if (type === "error" && !this.session.isManualWorkflowRunning) {
 			this.showError(message);
 		} else if (type === "warning") {
 			this.showWarning(message);
@@ -3111,7 +3154,7 @@ export class InteractiveMode {
 			// Manual reports and launch receipts have no transcript copy. Keep them outside the mutable status line.
 			const text = message.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => (ch === "\n" ? ch : " "));
 			this.chatContainer.addChild(new Spacer(1));
-			this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", text), 1, 0));
+			this.chatContainer.addChild(new ThemedText(() => theme.fg(type === "error" ? "error" : "dim", text), 1, 0));
 			this.ui.requestRender();
 		} else {
 			this.showStatus(message);
@@ -3167,9 +3210,21 @@ export class InteractiveMode {
 				disposeComponent();
 			};
 
+			const onAbort = () => {
+				if (closed) return;
+				closed = true;
+				reject(new Error("Session closing"));
+				if (isOverlay) removeOverlay();
+				else if (component) {
+					this.removeExtensionDialog(component);
+					disposeComponent();
+				}
+			};
+			this.dialogShutdown?.signal.addEventListener("abort", onAbort, { once: true });
 			const close = (result: T) => {
 				if (closed) return;
 				closed = true;
+				this.dialogShutdown?.signal.removeEventListener("abort", onAbort);
 				if (isOverlay) {
 					removeOverlay();
 					resolve(result);
@@ -3209,6 +3264,7 @@ export class InteractiveMode {
 				})
 				.catch((err) => {
 					if (closed) return;
+					this.dialogShutdown?.signal.removeEventListener("abort", onAbort);
 					if (!isOverlay) restoreEditor();
 					reject(err);
 				});
@@ -3399,12 +3455,27 @@ export class InteractiveMode {
 		}
 	}
 
+	private async submitInitialInput(text: string, images?: ImageContent[]): Promise<void> {
+		try {
+			const command = this.session.classifySubagentCommand(text);
+			if (command === "tasks") this.openTasks(text);
+			else if (command === "workflow") {
+				this.showError("Cannot run a workflow from startup input. Submit it directly.");
+			} else if (command === "agents" && !/^\s*\/agents(?:\s|$)/u.test(text)) {
+				this.showError("Cannot run a custom agent shortcut from startup input. Submit it directly.");
+			} else await this.session.prompt(text, { images });
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : "Unknown error occurred");
+		}
+	}
+
 	private async submitPendingInput(text: string): Promise<void> {
 		// Native commands bypass getUserInput. A queued one belongs to the previous runtime.
-		if (this.session.classifySubagentCommand(text) === "agents") {
+		const command = this.session.classifySubagentCommand(text);
+		if (command === "agents" || command === "workflow") {
 			this.compactionQueuedMessages.push({ text, mode: "steer" });
 			this.updatePendingMessagesDisplay();
-			this.showError("/agents became active. Dequeue the pending input and resubmit it directly.");
+			this.showError("Manual command became active. Dequeue the pending input and resubmit it directly.");
 			return;
 		}
 		await this.session.prompt(text);
@@ -3422,13 +3493,39 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
+	private async submitWorkflow(text: string): Promise<void> {
+		const session = this.session;
+		if (session.isManualSidetaskRunning || session.isStreaming || session.isCompacting || session.isBashRunning) {
+			this.editor.setText(text);
+			this.showError("Cannot queue a workflow. Submit it when idle.");
+			return;
+		}
+		this.editor.setText("");
+		const pending = session.prompt(text);
+		// Admission is synchronous. Advertise /tasks only while this group owns the session.
+		const admitted = session.isManualWorkflowRunning;
+		const refresh = admitted && !session.effectiveSubagentExecution.tasks.backgroundExecution;
+		try {
+			if (refresh) this.setupAutocompleteProvider();
+			await pending;
+		} catch (error) {
+			if (!admitted && !this.editor.getText()) this.editor.setText(text);
+			this.showError(error instanceof Error ? error.message : "Unable to execute workflow.");
+		} finally {
+			if (admitted && this.shutdownRequested) await this.checkShutdownRequested();
+			if (refresh && !this.isShuttingDown) this.setupAutocompleteProvider();
+		}
+	}
+
 	private async submitAgentsCommand(text: string): Promise<void> {
 		const inspect = /^\/agents(?:\s+show\s+\S+)?$/u.test(text);
 		if (!inspect && (this.session.isStreaming || this.session.isCompacting || this.session.isBashRunning)) {
+			this.editor.setText(text);
 			this.showError("Cannot queue /agents. Submit it when idle.");
 			return;
 		}
 		// Dispatch immediately, never through pending input or a streaming queue.
+		this.selectedShortcut = undefined;
 		this.editor.setText("");
 		try {
 			await this.session.prompt(text);
@@ -3450,17 +3547,34 @@ export class InteractiveMode {
 		return false;
 	}
 
+	private rejectStaleShortcut(text: string): boolean {
+		const selected = this.selectedShortcut;
+		if (!selected || text.split(/\s/u, 1)[0] !== `/${selected.name}`) return false;
+		if (
+			selected.generation === this.shortcutGeneration &&
+			this.session.getCustomAgentShortcuts().some(({ name, id }) => name === selected.name && id === selected.id)
+		) {
+			return false;
+		}
+		this.editor.setText(text);
+		this.showError("Stale custom agent shortcut. Check /agents and select again.");
+		return true;
+	}
+
 	private setupEditorSubmitHandler(): void {
 		this.defaultEditor.onSubmit = async (text: string) => {
 			text = text.trim();
 			if (!text) return;
+			if (this.selectedShortcut && this.rejectStaleShortcut(text)) return;
 			if (text.startsWith("/tasks") && this.session.classifySubagentCommand(text) === "tasks") {
 				this.editor.setText("");
 				this.openTasks(text);
 				return;
 			}
-			if (text.startsWith("/agents") && this.session.classifySubagentCommand(text) === "agents") {
-				return this.submitAgentsCommand(text);
+			if (text.startsWith("/")) {
+				const command = this.session.classifySubagentCommand(text);
+				if (command === "workflow") return this.submitWorkflow(text);
+				if (command === "agents") return this.submitAgentsCommand(text);
 			}
 			if (
 				this.session.isManualSidetaskRunning &&
@@ -3471,7 +3585,10 @@ export class InteractiveMode {
 				await this.session.prompt(text);
 				return;
 			}
-			if ((this.session.isStreaming || this.session.isCompacting) && this.rejectBusySubmission(text)) return;
+			if ((this.session.isStreaming || this.session.isCompacting) && this.rejectBusySubmission(text)) {
+				if (this.session.isManualWorkflowRunning) this.editor.setText(text);
+				return;
+			}
 
 			// Handle commands
 			if (text === "/settings") {
@@ -4615,6 +4732,19 @@ export class InteractiveMode {
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
+		// Authorization and input hooks can be waiting on a user dialog while disposal awaits them.
+		this.dialogShutdown?.abort();
+		let warning: string | undefined;
+		const dispose = async () => {
+			const unsubscribe = this.session.subscribe((event) => {
+				if (event.type === "task_reports_discarding") warning = event.message;
+			});
+			try {
+				await this.runtimeHost.dispose();
+			} finally {
+				unsubscribe();
+			}
+		};
 		// Keep signal handlers registered until terminal cleanup has completed.
 		// `signal-exit` checks the listener list during the same SIGTERM/SIGHUP
 		// dispatch and re-sends the signal if only its own listeners remain.
@@ -4627,23 +4757,19 @@ export class InteractiveMode {
 			// terminal. If the terminal is gone, dispose() still runs to the end:
 			// the stream error handler only bounds the remaining shutdown with
 			// handleTerminalLost's timeout, and the restore writes fail harmlessly.
-			await this.runtimeHost.dispose();
-			this.themeController.disableAutoSync();
-			await this.ui.terminal.drainInput(1000);
-			this.stop();
-			process.exit(0);
+			await dispose();
 		}
 
-		// Interactive quit (Ctrl+D, Ctrl+C, /quit, extension shutdown()). Stop the
-		// TUI before emitting shutdown events so extension UI cleanup cannot repaint
-		// the final frame while the process is exiting.
+		// Interactive quit stops the TUI before disposing; signals drain the runtime first.
 		// Drain any in-flight Kitty key release events before stopping.
 		// This prevents escape sequences from leaking to the parent shell over slow SSH.
 		this.themeController.disableAutoSync();
 		await this.ui.terminal.drainInput(1000);
 
 		this.stop();
-		await this.runtimeHost.dispose();
+		if (!options?.fromSignal) await dispose();
+		if (warning && !this.terminalLost) process.stderr.write(`Warning: ${warning}\n`);
+		if (options?.fromSignal) return process.exit(0);
 
 		const resumeCommand = formatResumeCommand(this.sessionManager);
 		if (resumeCommand) {
@@ -4676,6 +4802,7 @@ export class InteractiveMode {
 		setTimeout(exit, TERMINAL_LOST_EXIT_TIMEOUT_MS);
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
+		this.dialogShutdown?.abort();
 		this.recordCrash("terminal_lost", error);
 		killTrackedDetachedChildren();
 		void this.runtimeHost.dispose().finally(exit);
@@ -4816,7 +4943,9 @@ export class InteractiveMode {
 
 	private async handleFollowUp(): Promise<void> {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
+		if (this.selectedShortcut && this.rejectStaleShortcut(text)) return;
 		const command = this.session.classifySubagentCommand(text);
+		if (command === "workflow") return this.submitWorkflow(text);
 		if (command === "agents") return this.submitAgentsCommand(text);
 		if (command === "tasks") {
 			this.editor.setText("");
@@ -5135,9 +5264,12 @@ export class InteractiveMode {
 			return;
 		}
 
-		const isNewCommand = ({ text }: CompactionQueuedMessage) =>
-			text.startsWith("/") && this.session.classifySubagentCommand(text) === "agents";
-		const advice = "/agents became active. Dequeue the pending input and resubmit it directly.";
+		const isNewCommand = ({ text }: CompactionQueuedMessage) => {
+			if (!text.trimStart().startsWith("/")) return false;
+			const command = this.session.classifySubagentCommand(text);
+			return command === "agents" || command === "workflow";
+		};
+		const advice = "Manual command became active. Dequeue the pending input and resubmit it directly.";
 		if (this.compactionQueuedMessages.some(isNewCommand)) {
 			this.showError(advice);
 			return;

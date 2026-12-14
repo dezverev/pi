@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -168,7 +169,13 @@ import type { SpecialistDelegation } from "./subagents/custom-specialist.ts";
 import type { ForegroundDispatch } from "./subagents/foreground.ts";
 import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goal.ts";
 import { reserveImplementation } from "./subagents/implementation.ts";
-import { createForegroundDispatch, loadCustomGeneration, loadManaged } from "./subagents/load-managed.ts";
+import {
+	createForegroundDispatch,
+	loadCustomGeneration,
+	loadManaged,
+	loadWorkflows,
+} from "./subagents/load-managed.ts";
+import type { ManualIssueFactory, ManualJob, ManualOutcome } from "./subagents/manual-group.ts";
 import {
 	parseSubagentCommand,
 	type SubagentProfileName,
@@ -221,6 +228,37 @@ import {
 const runtimeStreamFunctions = new WeakMap<StreamFn, ModelRuntime>();
 const IMPLEMENTATION_MODE_ENTRY = "implementationsubagent-mode-state";
 const agentsCommand = /^\s*\/agents(?:\s|$)/u;
+// Synthetic issuers belong only to the hook pipeline, never to agent state or the session log.
+function manualAssistant(
+	model: Pick<AssistantMessage, "api" | "provider"> & { id: string },
+	call: ToolCall,
+): AssistantMessage {
+	return {
+		role: "assistant",
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		content: [call],
+		stopReason: "toolUse",
+		timestamp: Date.now(),
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+	};
+}
+
+type WorkflowBatch = (jobs: readonly ManualJob[]) => Promise<readonly ManualOutcome[]>;
+
+function isWorkflow(name: string | undefined) {
+	return name === "fanout" || name === "closeout-audit" || name === "asset-review" || name === "session-wrap";
+}
+
+const shortcutCommand = /^\s*\/([a-z][a-z0-9-]{0,47})(?:\s|$)/u;
 
 /** Mark `streamFn` as resolving auth through `modelRuntime` on its own. */
 export function markRuntimeStreamFunction(streamFn: StreamFn, modelRuntime: ModelRuntime): void {
@@ -620,6 +658,13 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _manualSidetask?: AbortController;
+	#manualWorkflow?: string;
+	#wrapTasks = new Set<string>();
+	#wrapCandidate?: string;
+
+	get isManualWorkflowRunning(): boolean {
+		return !!this.#manualWorkflow;
+	}
 	#manualCustom?: { assistant: AssistantMessage; lookup: CustomIssuerSession["lookup"] };
 	private _inheritedScripts?: WeakMap<AssistantMessage, Set<string>>;
 	private readonly _customScripts = new WeakMap<
@@ -715,6 +760,7 @@ export class AgentSession {
 	private _baseToolsOverride?: Record<string, AgentTool>;
 	private _sessionStartEvent: SessionStartEvent;
 	private _extensionUIContext?: ExtensionUIContext;
+	private _shortcutResourcesReady = false;
 	private _extensionMode: ExtensionMode = "print";
 	private _extensionCommandContextActions?: ExtensionCommandContextActions;
 	private _extensionAbortHandler?: () => void;
@@ -874,6 +920,7 @@ export class AgentSession {
 	}
 
 	private _projectionChanged = () => {
+		this.#wrapCandidate = undefined;
 		this._requestProvenance?.invalidate(true);
 		if (this._taskTools?.trackingEvidence) this._taskTools.project(this.sessionManager.buildSessionProjection());
 	};
@@ -886,7 +933,7 @@ export class AgentSession {
 		);
 		this._requestProvenance?.invalidate();
 		this._requestProvenance =
-			snapshot.tasks.sidetask || snapshot.tasks.backgroundExecution
+			snapshot.tasks.sidetask || snapshot.tasks.backgroundExecution || snapshot.tasks.customAgents !== "off"
 				? new RequestProvenance(snapshot.tasks)
 				: undefined;
 		const manager = new SubagentTaskManager(
@@ -933,12 +980,20 @@ export class AgentSession {
 	private _warnBeforeDiscard(): void {
 		const manager = this._taskManager;
 		if (!manager) return;
-		const ids = manager
+		const pending = manager
 			.list()
-			.filter((task) => task.detached && task.endedAt !== undefined && !task.acknowledged)
-			.map((task) => task.id);
+			.filter(
+				(task) =>
+					task.detached &&
+					task.endedAt !== undefined &&
+					(!task.acknowledged || (task.reportLost && !task.artifactsInspected)),
+			);
+		const ids = pending.map((task) => task.id);
 		if (!ids.length) return;
-		const message = `Discarding ${ids.length} uncollected task report(s). Handles from this runtime will no longer work.`;
+		let message = `Discarding ${ids.length} uncollected task report(s). Handles from this runtime will no longer work.`;
+		if (pending.some((task) => task.reportLost && !task.artifactsInspected)) {
+			message += " Lost implementation report: inspect workspace artifacts before continuing.";
+		}
 		this._emit({ type: "task_reports_discarding", owner: manager.owner.namespace, ids, message }, true);
 		try {
 			this._extensionUIContext?.notify(message, "warning");
@@ -3000,11 +3055,21 @@ export class AgentSession {
 		onStarted?: () => void,
 		goal?: GoalRun,
 		userDirected = false,
+		directPrompt = false,
 	): Promise<void> {
 		this._assertRuntimeReady();
 		this._assertNoManualSidetask();
 		this._foreground?.startRun(!!goal);
 		this._taskTools?.beginRun(this._foreground!.currentRunId);
+		const wrapRun =
+			userDirected &&
+			directPrompt &&
+			this.supportsDetachedSubagents &&
+			this.effectiveSubagentExecution.tasks.customAgents !== "off" &&
+			this.effectiveSubagentExecution.tasks.wrapAfterVerifiedTasks
+				? this._foreground?.currentRunId
+				: undefined;
+		this.#wrapCandidate = wrapRun && !this.agent.hasQueuedMessages() ? wrapRun : undefined;
 		const priorLeaf = goal ? this.sessionManager.getLeafId() : null;
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
@@ -3116,10 +3181,18 @@ export class AgentSession {
 			this._flushPendingCustomMessages();
 			if (tasks) {
 				if (goal?.signal.aborted && tasks.guarded) tasks.notVerifiedReason ??= "goal_off";
-				this._emit(
-					tasks.outcome(this._agentRunAbortRequested || tasks.notVerifiedReason === "aborted", answer),
-					true,
+				const outcome = tasks.outcome(
+					this._agentRunAbortRequested || tasks.notVerifiedReason === "aborted",
+					answer,
 				);
+				// Decide from the owning run, never from a mutable or replayed event.
+				const delivered =
+					answer && outcome.runId === wrapRun && outcome.outcome === "verified" && outcome.ids.length
+						? new Set(outcome.ids)
+						: undefined;
+				this._emit(outcome, true);
+				if (delivered && wrapRun) await this.#wrapVerifiedRun(wrapRun, delivered);
+				this.#wrapCandidate = undefined;
 			}
 			if (goal?.signal === this._goalController?.signal) this._goalController = undefined;
 			await this._emitAgentSettled();
@@ -3367,6 +3440,40 @@ export class AgentSession {
 		options?.preflightSignal?.throwIfAborted();
 		const command = this.classifySubagentCommand(text);
 		if (command === "tasks") throw new Error("/tasks is local to the interactive UI. Use task APIs instead.");
+		if (command === "workflow") {
+			const name = shortcutCommand.exec(text)?.[1];
+			if (!isWorkflow(name)) throw new Error("Invalid workflow command.");
+			return this._runManualWorkflow(name, options, (lookup) => {
+				const { planWorkflow, runWorkflow, runSessionWrap } = loadWorkflows();
+				const args = text.trimStart().slice(name.length + 1);
+				if (name === "session-wrap") {
+					const input = args.trimStart();
+					const slug = /^\S*/u.exec(input)![0];
+					const notes = input.slice(slug.length).trimStart();
+					const receipts = this._manualWrapReceipts();
+					return async (runBatch, signal, canPublish) => {
+						try {
+							return await runSessionWrap({
+								canPublish,
+								slug,
+								notes,
+								receipts: notes ? undefined : receipts,
+								cwd: this._cwd,
+								signal,
+								lookup,
+								runBatch,
+							});
+						} catch (error) {
+							// RPC has already received started. Report recipe refusal before settlement.
+							const message = error instanceof Error && !("code" in error) ? error.message : "Preflight failed";
+							return { ok: false, text: `/session-wrap: ${message}` };
+						}
+					};
+				}
+				const plan = planWorkflow(name, args, this._cwd, lookup);
+				return (batch) => runWorkflow(plan, batch);
+			});
+		}
 		if (command === "agents") {
 			const ui = this._extensionUIContext;
 			if (!ui || !this.#customAgents || this.subagentHost === "print" || this.subagentHost === "json")
@@ -3374,14 +3481,37 @@ export class AgentSession {
 			if (options?.streamingBehavior || options?.expandPromptTemplates === false || options?.source === "extension")
 				throw new Error("Cannot queue or expand /agents. Submit it directly.");
 			if (options?.images?.length) throw new Error("Manual /agents accepts text only.");
+			if (!agentsCommand.test(text)) {
+				if (!this._shortcutResourcesReady) throw new Error("Wait for command discovery before using shortcuts.");
+				const generation = this.#customAgents;
+				const name = shortcutCommand.exec(text)![1];
+				const shortcuts = generation.shortcuts(this._shortcutOwners());
+				if (shortcuts.ambiguous.has(name))
+					throw new Error("Ambiguous shortcut. Use /agents run with a qualified ID.");
+				const entry = shortcuts.bindings.get(name);
+				if (!entry || generation.lookup(entry.id) !== entry || generation !== this.#customAgents)
+					throw new Error("Custom agent shortcut unavailable. Retry /agents.");
+				const task = text
+					.trim()
+					.slice(name.length + 1)
+					.trim();
+				if (!task) throw new Error(`Usage: /${name} <task> (text only)`);
+				if (!this.supportsDetachedSubagents) throw new Error("Manual /agents run is unavailable in this host.");
+				return this._runManualResearch(task, "explicit", options, entry.id);
+			}
 			if (this._extensionRunner.getCommand("agents") || this.promptTemplates.some((item) => item.name === "agents"))
 				throw new Error("/agents conflicts with an extension command or prompt template.");
 			const action = text.trim().slice("/agents".length).trim();
-			if (/^run(?:\s|$)/u.test(action)) {
-				const match = /^run\s+(\S+)\s+(.+)$/su.exec(action);
-				if (!match) throw new Error("Usage: /agents run <source:id> <task> (text only)");
-				if (!this.supportsDetachedSubagents) throw new Error("Manual /agents run is unavailable in this host.");
-				return this._runManualResearch(match[2], false, options, match[1]);
+			const command = /^(run|selected|fork)(?:\s|$)/u.exec(action)?.[1];
+			if (command) {
+				const match = /^\S+\s+(\S+)\s+(.+)$/su.exec(action);
+				if (!match) throw new Error(`Usage: /agents ${command} <source:id> <task> (text only)`);
+				if (!this.supportsDetachedSubagents)
+					throw new Error(`Manual /agents ${command} is unavailable in this host.`);
+				if (command === "fork" && !this.effectiveSubagentExecution.tasks.contextForking)
+					throw new Error("Context forking is disabled. Use /agents run with explicit context instead.");
+				const mode = command === "fork" || command === "selected" ? command : "explicit";
+				return this._runManualResearch(match[2], mode, options, match[1]);
 			}
 			if (/^(model|thinking|reset)(?:\s|$)/u.test(action)) {
 				const generation = this.#customAgents;
@@ -3427,6 +3557,7 @@ export class AgentSession {
 				this._modelRuntime,
 				model && { model, thinkingLevel: this.thinkingLevel },
 				new Set(this._customNativeCallable().filter((name) => !this._excludedTools?.(name))),
+				this._shortcutOwners(),
 			);
 			ui.notify(message, "info");
 			options?.preflightResult?.("handled");
@@ -3563,6 +3694,7 @@ export class AgentSession {
 			() => options?.preflightResult?.("started"),
 			goal,
 			trigger.messageType === "user" && options?.source !== "extension",
+			options?.expandPromptTemplates !== false && !options?.streamingBehavior,
 		);
 	}
 
@@ -3755,12 +3887,36 @@ export class AgentSession {
 		return true;
 	}
 
+	private _shortcutOwners(): Set<string> {
+		const names = [
+			...this._extensionRunner.getRegisteredCommands().flatMap(({ name, invocationName }) => [name, invocationName]),
+			...this.promptTemplates.map(({ name }) => name),
+			...this._resourceLoader.getSkills().skills.map(({ name }) => `skill:${name}`),
+		];
+		return new Set(names.map((name) => name.replace(/^\//, "").toLowerCase()));
+	}
+
+	/** @internal Completion metadata only; never expose catalog entries to clients. */
+	getCustomAgentShortcuts(): { name: string; id: string; description: string }[] {
+		const generation = this.#customAgents;
+		if (!this._shortcutResourcesReady || !generation?.hasShortcutClaims) return [];
+		return Array.from(generation.shortcuts(this._shortcutOwners()).bindings, ([name, entry]) => ({
+			name,
+			id: entry.id,
+			description: entry.definition.description.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " "),
+		}));
+	}
+
 	/** @internal Keep the legacy extension route, including its normal queue checks. */
-	classifySubagentCommand(text: string): "subagents" | "sidetask" | "tasks" | "agents" | undefined {
+	classifySubagentCommand(text: string): "subagents" | "sidetask" | "tasks" | "agents" | "workflow" | undefined {
 		const effective = this.effectiveSubagentExecution;
 		if (effective.mode === "managed" && effective.tasks.customAgents !== "off" && agentsCommand.test(text))
 			return "agents";
-		if (effective.mode === "managed" && effective.tasks.backgroundExecution && /^\s*\/tasks(?:\s|$)/u.test(text))
+		if (
+			effective.mode === "managed" &&
+			(effective.tasks.backgroundExecution || this.isManualWorkflowRunning) &&
+			/^\s*\/tasks(?:\s|$)/u.test(text)
+		)
 			return "tasks";
 		if (effective.mode === "managed" && effective.tasks.sidetask && /^\s*\/sidetask(?:\s|$)/u.test(text))
 			return "sidetask";
@@ -3769,13 +3925,27 @@ export class AgentSession {
 			(effective.mode === "managed" || !this._extensionRunner.getCommand("subagents"))
 		)
 			return "subagents";
+		if (effective.mode === "managed" && effective.tasks.customAgents !== "off") {
+			const name = shortcutCommand.exec(text)?.[1];
+			const workflow = isWorkflow(name);
+			if (name && (workflow || this.#customAgents?.claimsShortcut(name))) {
+				// Reservation is conservative; only yield to commands the current input can actually invoke.
+				if (name === "debug" || BUILTIN_SLASH_COMMANDS.some((item) => item.name === name)) return;
+				if (
+					text.split(" ", 1)[0] === `/${name}` &&
+					(this._extensionRunner.getCommand(name) || this.promptTemplates.some((item) => item.name === name))
+				)
+					return;
+				return workflow ? "workflow" : "agents";
+			}
+		}
 		return undefined;
 	}
 
 	private _assertNoManualSidetask(): void {
 		if (this._manualSidetask)
 			throw new Error(
-				`Session busy with /${this.#manualCustom ? "agents" : "sidetask"}. Wait for cleanup or abort.`,
+				`Session busy with /${this.#manualWorkflow ?? (this.#manualCustom ? "agents" : "sidetask")}. Wait for cleanup or abort.`,
 			);
 	}
 
@@ -3783,6 +3953,14 @@ export class AgentSession {
 		const command = this.classifySubagentCommand(text);
 		if (command === "tasks") throw new Error("Cannot queue or expand /tasks. Use the interactive UI or task APIs.");
 		if (command) throw new Error(`Cannot queue or expand /${command}. Use prompt() directly instead.`);
+		// A TUI-only command may have no handler in this host. Never send a rejected claim as dialogue.
+		const name = shortcutCommand.exec(text)?.[1];
+		if (
+			name &&
+			(this.#customAgents?.claimsShortcut(name) || (this.#customAgents && isWorkflow(name))) &&
+			!(text.split(" ", 1)[0] === `/${name}` && this.promptTemplates.some((item) => item.name === name))
+		)
+			throw new Error("Custom agent shortcut unavailable. Retry /agents.");
 	}
 
 	private _expandSubmission(text: string, expand: boolean): string {
@@ -3795,9 +3973,9 @@ export class AgentSession {
 		return expanded;
 	}
 
-	private _assertManualCommandIdle(command: "agents" | "sidetask"): void {
+	private _assertManualCommandIdle(command: string, settlingRun?: string): void {
 		if (
-			!this.isIdle ||
+			(settlingRun ? this.#wrapCandidate !== settlingRun || this.isCompacting : !this.isIdle) ||
 			this._promptPreflightCount ||
 			this._queueInputsInFlight ||
 			this._goalController ||
@@ -3809,17 +3987,216 @@ export class AgentSession {
 			throw new Error(`Session busy. Submit /${command} when idle.`);
 	}
 
+	private _assertManualUsage(name: string): void {
+		if (
+			this.sessionManager.isPersisted() &&
+			!this.sessionManager
+				.getEntries()
+				.some((e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"))
+		)
+			throw new Error(`Send a conversation message first so ${name} usage can be saved, or use --no-session.`);
+	}
+
+	async #wrapVerifiedRun(runId: string, delivered: ReadonlySet<string>): Promise<void> {
+		const ui = this._extensionUIContext;
+		if (!ui?.notify || this._agentRunAbortRequested || this._shutdownDrain) return;
+		const current = () =>
+			this._isAgentRunActive &&
+			this._foreground?.currentRunId === runId &&
+			this.#wrapCandidate === runId &&
+			!this._agentRunAbortRequested &&
+			!this._shutdownDrain &&
+			this._reloadState === "ready" &&
+			this._extensionUIContext === ui &&
+			!this.agent.hasQueuedMessages() &&
+			!this._pendingNextTurnMessages.length;
+		try {
+			if (!current()) throw new Error("Run changed");
+			const slug = `tasks-${createHash("sha256").update(runId).digest("hex").slice(0, 16)}`;
+			await this._runManualWorkflow(
+				"session-wrap",
+				undefined,
+				(lookup) => {
+					const receipts = this._manualWrapReceipts(delivered);
+					const { runSessionWrap } = loadWorkflows();
+					const retro = lookup("retro");
+					const handoff = lookup("handoff");
+					if (!retro || !handoff) throw new Error("Missing wrap shortcuts");
+					const canPublish = () => {
+						this._assertManualCommandIdle("session-wrap", runId);
+						const owners = this._shortcutOwners();
+						const aliases = this.#customAgents?.shortcuts(owners).bindings;
+						return (
+							current() &&
+							!owners.has("session-wrap") &&
+							this._customNativeCallable().includes("custom_agent") &&
+							aliases?.get("retro")?.id === retro &&
+							aliases.get("handoff")?.id === handoff
+						);
+					};
+					return (runBatch, signal) =>
+						runSessionWrap({ slug, receipts, cwd: this._cwd, signal, lookup, runBatch, canPublish });
+				},
+				runId,
+			);
+		} catch {
+			if (this._agentRunAbortRequested || this._shutdownDrain) return;
+			try {
+				await ui.notify(
+					"Automatic wrap skipped. Check /agents for retro and handoff and confirm /session-wrap is available before retrying when idle.",
+					"warning",
+				);
+			} catch {
+				// A broken notification channel must not prevent parent settlement.
+			}
+		}
+	}
+
+	private _manualWrapReceipts(delivered?: ReadonlySet<string>): string[] {
+		const tasks = this._taskManager?.list() ?? [];
+		if (tasks.some((task) => task.detached && task.required && !task.acknowledged))
+			throw new Error("Required task delivery outstanding. Resolve it before /session-wrap.");
+		if (tasks.some((task) => task.reportLost && !task.artifactsInspected))
+			throw new Error("Inspect failed implementation artifacts before /session-wrap.");
+		// Keep only retained wrap IDs. A previous close-out is not evidence of new work.
+		this.#wrapTasks = new Set(tasks.filter(({ id }) => this.#wrapTasks.has(id)).map(({ id }) => id));
+		const eligible = tasks.filter(
+			({ id, endedAt }) => endedAt !== undefined && !this.#wrapTasks.has(id) && (!delivered || delivered.has(id)),
+		);
+		if (delivered && eligible.length !== delivered.size) throw new Error("Not all required receipts are available.");
+		return eligible
+			.sort((a, b) => b.sequence - a.sequence)
+			.slice(0, 32)
+			.map(({ role, state, required, detached, acknowledged }) => {
+				const delivery = detached ? (acknowledged ? "acknowledged" : "unacknowledged") : "not applicable";
+				return `role=${role}; state=${state}; required=${required}; delivery=${delivery}`;
+			});
+	}
+
+	private async _runManualWorkflow(
+		name: string,
+		options: PromptOptions | undefined,
+		plan: (
+			lookup: (key: string) => string | undefined,
+		) => (
+			batch: WorkflowBatch,
+			signal: AbortSignal,
+			canPublish: () => boolean,
+		) => Promise<{ ok: boolean; text: string }>,
+		settlingRun?: string,
+	): Promise<void> {
+		if (options?.streamingBehavior || options?.expandPromptTemplates === false || options?.source === "extension")
+			throw new Error(`Cannot queue or expand /${name}. Submit it directly when idle.`);
+		if (options?.images?.length) throw new Error(`/${name} accepts text only.`);
+		this._assertNoManualSidetask();
+		this._assertManualCommandIdle(name, settlingRun);
+		const generation = this.#customAgents;
+		const issuer = this.#customIssuer;
+		const ui = this._extensionUIContext;
+		if (!this.supportsDetachedSubagents || !generation || !issuer || this._baseToolsOverride || !ui?.notify)
+			throw new Error(`Manual /${name} unavailable in this host.`);
+		if (!this._shortcutResourcesReady) throw new Error("Wait for command discovery before using workflows.");
+		const owners = this._shortcutOwners();
+		if (owners.has(name)) throw new Error(`/${name} conflicts with an existing command.`);
+		this._assertManualUsage(name);
+		const model = this.model;
+		if (!model) throw new Error(formatNoModelSelectedMessage());
+		const registered = this._taskTools;
+		const tools = registered ?? this._createTaskTools();
+		const native = this._customNativeCallable().filter((tool) => !this._excludedTools?.(tool));
+		if (!tools || !native.includes("custom_agent")) throw new Error("Native custom_agent unavailable.");
+		const { bindings } = generation.shortcuts(owners);
+		const aliases = new Map<string, string>();
+		const execute = plan((key) => {
+			if (key.includes(":")) return generation.lookup(key)?.id;
+			const entry = bindings.get(key);
+			if (!entry || generation.lookup(entry.id) !== entry) return;
+			aliases.set(entry.id, key);
+			return entry.id;
+		});
+		const controller = new AbortController();
+		const signal = options?.preflightSignal
+			? AbortSignal.any([controller.signal, options.preflightSignal])
+			: controller.signal;
+		const route = { model, thinkingLevel: this.thinkingLevel };
+		const authorities: (() => boolean)[] = [];
+		const issue: ManualIssueFactory = (id, assignment) => {
+			const assistant = manualAssistant(model, {
+				type: "toolCall",
+				id,
+				name: "custom_agent",
+				arguments: { ...assignment },
+			});
+			const alias = aliases.get(assignment.agent);
+			const lookup = issuer.manual(assistant, id, assignment, route, native, () => {
+				if (
+					signal.aborted ||
+					this._manualSidetask !== controller ||
+					this._extensionUIContext !== ui ||
+					this._taskTools !== registered ||
+					generation !== this.#customAgents ||
+					!this._shortcutResourcesReady ||
+					!this._customNativeCallable().includes("custom_agent")
+				)
+					return false;
+				const current = this._shortcutOwners();
+				return (
+					!current.has(name) &&
+					(!alias || generation.shortcuts(current).bindings.get(alias) === bindings.get(alias))
+				);
+			});
+			const authority = lookup(assistant, id);
+			if (!authority) throw new Error("Manual custom agent authorization unavailable.");
+			authorities.push(authority.active);
+			return { assistant, issue: authority };
+		};
+		this._customEditEpoch++;
+		this._manualSidetask = controller;
+		this.#manualWorkflow = name;
+		let started = false;
+		try {
+			signal.throwIfAborted();
+			if (!settlingRun) this._foreground?.startRun(false);
+			if (options?.source === "rpc" && options.preflightResult) {
+				options.preflightResult("started");
+				started = true;
+			}
+			const batch: WorkflowBatch = (jobs) =>
+				tools.runManualGroup(jobs, signal, issue, (status) => {
+					if (name === "session-wrap") this.#wrapTasks.add(status.id);
+					const calls = status.progress?.calls;
+					const detail = calls === undefined ? "" : ` — ${calls} calls`;
+					ui.notify(`/${name} [${status.id}] ${status.state}${detail}`, "info");
+				});
+			// One role can finish before a sibling drains. Recheck even the finished role before publishing.
+			const result = await execute(
+				batch,
+				signal,
+				() => !this._shutdownDrain && !this._taskManager?.busy && authorities.every((active) => active()),
+			);
+			const text = result.text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => (ch === "\n" ? ch : " "));
+			await ui.notify(text, result.ok ? "info" : "error");
+			signal.throwIfAborted();
+			if (!started) options?.preflightResult?.("handled");
+		} finally {
+			this.#manualWorkflow = undefined;
+			this._manualSidetask = undefined;
+			if (started) this._emit({ type: "agent_settled", aborted: signal.aborted }, true);
+			this._resolveIdleWaitIfIdle();
+		}
+	}
+
 	private async _runManualSidetask(text: string, options?: PromptOptions): Promise<void> {
 		this._assertNoManualSidetask();
 		const fork = /^\/sidetask\s+fork(?:\s|$)/u.test(text);
 		const task = /^\/sidetask\s+(?:run|fork)\s+(.+)$/su.exec(text)?.[1]?.trim();
 		if (!task) throw new Error(`Usage: /sidetask ${fork ? "fork" : "run"} <task> (text only)`);
-		return this._runManualResearch(task, fork, options);
+		return this._runManualResearch(task, fork ? "fork" : "explicit", options);
 	}
 
 	private async _runManualResearch(
 		task: string,
-		fork: boolean,
+		contextMode: "explicit" | "selected" | "fork",
 		options?: PromptOptions,
 		agent?: string,
 	): Promise<void> {
@@ -3830,7 +4207,12 @@ export class AgentSession {
 			throw new Error("Background task controls unavailable.");
 		const name = agent ? "custom_agent" : "sidetask";
 		const label = agent ? "Custom agent" : "Sidetask";
-		const contextMode = fork ? "fork" : "explicit";
+		const inherited = contextMode !== "explicit";
+		const issued = inherited ? this.getIssuedContext() : undefined;
+		if (inherited && !issued) {
+			if (!agent) throw new Error("No eligible issuing request for fork. Use /sidetask run instead.");
+			throw new Error("No eligible issuing request. Use /agents run with explicit context instead.");
+		}
 		this._customEditEpoch++;
 		const controller = new AbortController();
 		this._manualSidetask = controller;
@@ -3840,13 +4222,7 @@ export class AgentSession {
 			? AbortSignal.any([controller.signal, options.preflightSignal])
 			: controller.signal;
 		try {
-			if (
-				this.sessionManager.isPersisted() &&
-				!this.sessionManager
-					.getEntries()
-					.some((e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"))
-			)
-				throw new Error(`Send a conversation message first so ${name} usage can be saved, or use --no-session.`);
+			this._assertManualUsage(name);
 			const tools = this._getCallableTools();
 			const native = this._baseToolDefinitions.get(name);
 			if (!native || this.getToolDefinition(name) !== native || !tools.some((t) => t.name === name))
@@ -3856,14 +4232,8 @@ export class AgentSession {
 			const model = this.model;
 			if (!model) throw new Error(formatNoModelSelectedMessage());
 			const id = crypto.randomUUID();
-			const warning =
-				"Fork cutoff: last eligible parent request, excluding its answer. Copied text may contain sensitive data and costs input tokens.";
-			if (fork) {
-				const issued = this.getIssuedContext();
-				if (!issued) throw new Error("No eligible issuing request for fork. Use /sidetask run instead.");
-				this._manualFork = { issued };
-			}
-			const assignment = agent ? Object.freeze({ agent, task }) : undefined;
+			const warning = `${contextMode === "selected" ? "Selected" : "Fork"} cutoff: last eligible parent request, excluding its answer. Copied text may contain sensitive data and costs input tokens.`;
+			const assignment = agent ? { agent, task, ...(inherited && { contextMode }) } : undefined;
 			const call: ToolCall = {
 				type: "toolCall",
 				id,
@@ -3872,24 +4242,8 @@ export class AgentSession {
 			};
 			const grant = agent && !taskTools ? this.#bindProjectCall(call, agent, signal) : undefined;
 			if (grant) signal = grant.signal;
-			// This issuer belongs only to the hook pipeline, never to agent state or the session log.
-			const assistantMessage: AssistantMessage = {
-				role: "assistant",
-				api: model.api,
-				provider: model.provider,
-				model: model.id,
-				content: [call],
-				stopReason: "toolUse",
-				timestamp: Date.now(),
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-			};
+			const assistantMessage = manualAssistant(model, call);
+			if (issued) this._manualFork = { issued, assistant: assignment || !taskTools ? assistantMessage : undefined };
 			if (assignment) {
 				if (!this.#customIssuer || this._baseToolsOverride) throw new Error("Native custom_agent unavailable.");
 				const lookup = this.#customIssuer.manual(
@@ -3911,10 +4265,10 @@ export class AgentSession {
 			if (taskTools) {
 				const ticket = assignment
 					? taskTools.reserveManualCustom(assistantMessage, id, signal)
-					: taskTools.reserveManualSidetask(task, id, signal, contextMode);
+					: taskTools.reserveManualSidetask(task, id, signal, contextMode === "fork" ? "fork" : "explicit");
 				try {
 					signal.throwIfAborted();
-					if (fork) await ui.notify(warning, "info");
+					if (issued) await ui.notify(warning, "info");
 					signal.throwIfAborted();
 					if (options?.manualTaskReceipt) await options.manualTaskReceipt(ticket.id);
 					else {
@@ -3929,8 +4283,7 @@ export class AgentSession {
 				}
 				return;
 			}
-			if (this._manualFork) {
-				this._manualFork.assistant = assistantMessage;
+			if (issued) {
 				await ui.notify(warning, "info");
 				signal.throwIfAborted();
 			}
@@ -3993,7 +4346,7 @@ export class AgentSession {
 				throw new Error(
 					"Subagents busy. Wait for completion or cancel and wait for cleanup before changing settings.",
 				);
-			const gate = this.beginOwnerTransition();
+			const gate = this.beginOwnerTransition("settings");
 			try {
 				saved = await this.settingsManager.saveSubagentExecution(
 					typeof change === "object"
@@ -4018,10 +4371,11 @@ export class AgentSession {
 		const showCustom =
 			(effective.mode === "managed" && effective.tasks.customAgents !== "off") ||
 			(saved.mode === "managed" && saved.tasks.customAgents !== "off");
+		const showWrap = effective.tasks.wrapAfterVerifiedTasks || saved.tasks.wrapAfterVerifiedTasks;
 		const describe = ({ mode, tasks }: SubagentExecutionSnapshot) =>
 			mode === "legacy"
 				? "legacy"
-				: `managed (limit ${tasks.maxConcurrentTasks}, sidetask ${tasks.sidetask ? "on" : "off"}, background ${tasks.backgroundExecution ? "on" : "off"}${tasks.contextForking ? ", context forking on" : ""}${showCustom ? `, custom agents ${tasks.customAgents}` : ""})`;
+				: `managed (limit ${tasks.maxConcurrentTasks}, sidetask ${tasks.sidetask ? "on" : "off"}, background ${tasks.backgroundExecution ? "on" : "off"}${tasks.contextForking ? ", context forking on" : ""}${showCustom ? `, custom agents ${tasks.customAgents}` : ""}${showWrap ? `, automatic wrap ${tasks.wrapAfterVerifiedTasks ? "on" : "off"}` : ""})`;
 		const reload =
 			describe(effective) === describe(saved) ? "No /reload required." : "Run /reload or restart to apply.";
 		const collision = this._extensionRunner.getCommand("subagents")
@@ -4191,6 +4545,7 @@ export class AgentSession {
 	 * Internal: Queue a steering message (already expanded, no extension command check).
 	 */
 	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
+		this.#wrapCandidate = undefined;
 		this._steeringMessages.push(text);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
@@ -4207,6 +4562,7 @@ export class AgentSession {
 	 * Internal: Queue a follow-up message (already expanded, no extension command check).
 	 */
 	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
+		this.#wrapCandidate = undefined;
 		this._followUpMessages.push(text);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
@@ -4285,6 +4641,7 @@ export class AgentSession {
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
 		} else if (this.isStreaming && options?.triggerTurn !== false) {
+			this.#wrapCandidate = undefined;
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(appMessage);
 			} else {
@@ -5237,6 +5594,7 @@ export class AgentSession {
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
+		this._shortcutResourcesReady = false;
 		if (bindings.uiContext !== undefined) {
 			this._extensionUIContext = bindings.uiContext;
 		}
@@ -5262,6 +5620,7 @@ export class AgentSession {
 		await this._extensionRunner.emit(this._sessionStartEvent);
 		this._extensionRunner.reportUnhandledMcpServers();
 		await this.extendResourcesFromExtensions(this._sessionStartEvent.reason === "reload" ? "reload" : "startup");
+		this._shortcutResourcesReady = true;
 	}
 
 	private async extendResourcesFromExtensions(reason: "startup" | "reload"): Promise<void> {
@@ -5628,7 +5987,10 @@ export class AgentSession {
 			runner,
 		);
 
-		if (!this._baseToolsOverride && this._nativeLoadout.enabled.has("sidetask")) {
+		if (
+			!this._baseToolsOverride &&
+			(this._nativeLoadout.enabled.has("sidetask") || this._nativeLoadout.enabled.has("custom_agent"))
+		) {
 			this._nativeResults ??= new NativeResultOrigins();
 			for (const tool of wrappedBuiltInTools) this._nativeResults.track(tool);
 		} else this._nativeResults = undefined;
@@ -5796,6 +6158,11 @@ export class AgentSession {
 						leafId: this.sessionManager.getLeafId(),
 						nativeCallable: new Set(this._customNativeCallable()),
 					}),
+					(assistant) =>
+						this._manualFork && assistant === this._manualFork.assistant
+							? this._manualFork.issued
+							: this.getIssuedContext(assistant),
+					candidate.tasks.contextForking,
 				);
 			const signal = generation.projectSignal;
 			const custom = create();
@@ -5999,10 +6366,20 @@ export class AgentSession {
 	}
 
 	/** @internal Hold across replacement preflight. Release on veto, shutdown on commit. */
-	beginOwnerTransition(): { drain: () => Promise<void>; release: (invalidate?: boolean) => void } | undefined {
+	beginOwnerTransition(
+		purpose: "discard" | "settings" = "discard",
+	): { drain: () => Promise<void>; release: (invalidate?: boolean) => void } | undefined {
 		this._assertRuntimeReady();
 		this._assertNoManualSidetask();
 		if (!this._taskManager) return undefined;
+		if (
+			purpose === "discard" &&
+			this._taskManager.list().some((task) => task.reportLost && !task.artifactsInspected)
+		) {
+			throw new Error(
+				"Inspect failed implementation artifacts and confirm recovery before changing sessions or reloading.",
+			);
+		}
 		const finish = this._taskManager.fence();
 		this._transitioning = true;
 		let held = true;
@@ -6055,12 +6432,23 @@ export class AgentSession {
 				!this.classifySubagentCommand("/agents")
 			) {
 				if (this._queueInputsInFlight) throw new Error("Wait for queued input to finish before enabling /agents.");
-				const becomesCommand = (text: string) => agentsCommand.test(text);
+				const becomesCommand = (text: string) =>
+					agentsCommand.test(text) || isWorkflow(shortcutCommand.exec(text)?.[1]);
 				if (this._steeringMessages.some(becomesCommand) || this._followUpMessages.some(becomesCommand)) {
-					throw new Error("Dequeue pending /agents messages (SDK: clearQueue()) before reloading, then resubmit.");
+					throw new Error(
+						"Dequeue pending /agents or workflow messages (SDK: clearQueue()) before reloading, then resubmit.",
+					);
 				}
 			}
 			nextCatalog = this.#discoverCustomAgents(candidate);
+			if (nextCatalog?.hasShortcutClaims) {
+				if (this._queueInputsInFlight) throw new Error("Wait for queued input before reloading shortcuts.");
+				for (const text of [...this._steeringMessages, ...this._followUpMessages]) {
+					const name = shortcutCommand.exec(text)?.[1];
+					if (name && nextCatalog.claimsShortcut(name))
+						throw new Error("Dequeue pending custom agent shortcuts before reloading, then resubmit.");
+				}
+			}
 			this._assertOpen();
 			if (!gate && candidate.mode === "managed")
 				this._movementLease = this.sessionManager.acquireMovementLease(this._projectionChanged);

@@ -161,7 +161,11 @@ With [custom agents](subagents.md#custom-agents) enabled, use `prompt`, not `ste
 {"id":"d","type":"prompt","message":"/agents run project:performance-auditor Compare src/water.ts and src/hull.ts"}
 ```
 
-Inspection and changes are local (`handled`) and use UI notifications. Run while idle. Without background execution, `started` precedes the foreground report notification and `agent_settled`. With background execution, `handled` and `data.taskId` precede dispatch of an optional task. Use the task commands below. Its `role` is `custom_agent` and `agent` is the source-qualified ID. The parent receives no new dialogue from a manual command. The built-in `/agents` command is not listed by `get_commands`.
+Inspection and changes are local (`handled`) and use UI notifications. Run while idle. Without background execution, `started` precedes the foreground report notification and `agent_settled`. With background execution, `handled` and `data.taskId` precede dispatch of an optional task. Use the task commands below. Its `role` is `custom_agent` and `agent` is the source-qualified ID. The parent receives no new dialogue from a manual command. The built-in `/agents` command, role shortcuts and workflows are not listed by `get_commands`.
+
+An active shortcut such as `/perf-audit Compare costs` uses the same explicit assignment and receipt semantics as `/agents run`. For opt-in [context sharing](subagents.md#share-context-with-a-custom-role) use `/agents selected <id> <task>` or `/agents fork <id> <task>`. Use `prompt` while idle. Unsupported destinations require explicit input.
+
+Submit [parent workflows](subagents.md#parent-workflows) (`/fanout`, `/closeout-audit`, `/asset-review`, `/session-wrap`) the same way. They return `started`, then progress and a combined result through UI notifications, followed by `agent_settled`. A `started` response is not a successful audit. While a foreground group is running, list, inspect and cancel also work without background execution. Foreground reports are delivered in the notification, not retained by inspection. An opted-in automatic wrap runs between the verified `task_run_outcome` and settlement.
 
 ## Subagent tasks
 

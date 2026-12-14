@@ -1,4 +1,7 @@
 import { getEventListeners } from "node:events";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { reserveImplementation } from "../src/core/subagents/implementation.ts";
 import {
@@ -284,6 +287,204 @@ describe("generation and admission", () => {
 		expect(release).toHaveBeenCalledTimes(2);
 		manager = new SubagentTaskManager("s", 1, 2, () => undefined);
 		expect(next).toThrow(/busy/);
+		expect(manager.busy).toBe(false);
+	});
+});
+
+describe("foreground groups", () => {
+	function cargo(wait: Promise<void>, workspace = false) {
+		return request({
+			resources: { cargoGpu: true, writes: workspace ? "workspace" : undefined },
+			async execute() {
+				await wait;
+				return ok;
+			},
+		});
+	}
+
+	it("rolls back unpublished admissions, listeners and identities; denies direct and nested implementations", async () => {
+		const lock = vi.fn(() => ({ release() {}, transfer: () => Symbol() }));
+		manager = new SubagentTaskManager("s", 1, 2, lock);
+		const controller = new AbortController();
+		const recheck = vi.fn();
+		const event = vi.fn();
+		manager.subscribe(event);
+		const first = request({ signal: controller.signal, revocationSignal: controller.signal, recheck });
+		expect(() => manager.foregroundGroup([])).toThrow();
+		expect(() => manager.foregroundGroup(Array.from({ length: 17 }, () => request()))).toThrow();
+		for (const last of [first, request({ role: impl }), request({ signal: AbortSignal.abort() })]) {
+			expect(() => manager.foregroundGroup([first, last])).toThrow();
+			expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+			expect(manager.busy).toBe(false);
+		}
+		await Promise.resolve();
+		expect(event).not.toHaveBeenCalled();
+		expect(recheck).not.toHaveBeenCalled();
+		const nested = request({
+			role: "custom_agent",
+			async execute(root) {
+				await root.child("custom_agent", async (child) => {
+					expect(() => child.reserveImplementation?.()).toThrow();
+					expect(() => child.child(impl, async () => ok)).toThrow();
+				});
+				return ok;
+			},
+		});
+		await Promise.all(manager.foregroundGroup([first, nested]).map((job) => job.completion));
+		expect(lock).not.toHaveBeenCalled();
+		expect(recheck).toHaveBeenCalledOnce();
+	});
+
+	it("progresses at one, rolls back capacity overflow and preserves required results", async () => {
+		const required = launch();
+		const batch = (length: number) => manager.foregroundGroup(Array.from({ length }, () => request()));
+		const jobs = [...batch(16), ...batch(15)];
+		const last = request();
+		expect(() => manager.foregroundGroup([last, request()])).toThrow(/queue full/);
+		jobs.push(...manager.foregroundGroup([last]));
+		await Promise.all(jobs.map((job) => job.completion));
+		expect(manager.status(required)?.acknowledged).toBe(false);
+		expect(manager.result(required)).toEqual(ok);
+		expect(manager.busy).toBe(false);
+	});
+
+	it("bounds conflicting waiters despite idle slots and rechecks detached commits", async () => {
+		const lock = vi.fn(() => ({ release() {}, transfer: () => Symbol() }));
+		manager = new SubagentTaskManager("s", 1, 16, lock);
+		const hold = gate();
+		const batch = () => Array.from({ length: 16 }, () => cargo(hold.wait));
+		const ticket = manager.reserve(cargo(hold.wait));
+		const jobs = [...manager.foregroundGroup(batch()), ...manager.foregroundGroup(batch())];
+		const controller = new AbortController();
+		const overflow = batch();
+		overflow[0].signal = controller.signal;
+		expect(() => manager.foregroundGroup(overflow)).toThrow(/queue full/);
+		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+		expect(manager.list()).toHaveLength(33);
+		jobs.push(manager.foreground(overflow[0]));
+		expect(() => manager.foreground(overflow[1])).toThrow(/queue full/);
+		expect(() => manager.reserve(overflow[1])).toThrow(/queue full/);
+		expect(ticket.commit).toThrow(/queue full/);
+		expect(manager.status(ticket.id)).toBeUndefined();
+		expect(manager.list().filter((task) => task.state === "queued")).toHaveLength(32);
+		await manager.foreground(request()).completion;
+		hold.release();
+		await Promise.all(jobs.map((job) => job.completion));
+		expect(manager.busy).toBe(false);
+		expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+		expect(lock).not.toHaveBeenCalled();
+		await manager.foreground(overflow[1]).completion;
+	});
+
+	it("allows reads past a blocked dual claim but not a younger conflicting writer", async () => {
+		manager = new SubagentTaskManager("s", 1, 2);
+		const hold = gate();
+		const next = gate();
+		const [active, older, writer, read] = manager.foregroundGroup([
+			cargo(hold.wait),
+			cargo(next.wait, true),
+			request({ resources: { writes: ["private-output"] }, cwd: tmpdir() }),
+			request(),
+		]);
+		await read.completion;
+		expect(manager.status(active.id)?.state).toBe("running");
+		expect(manager.status(older.id)?.state).toBe("queued");
+		expect(manager.status(writer.id)?.state).toBe("queued");
+		expect(JSON.stringify(manager.list())).not.toContain("private-output");
+		hold.release();
+		await active.completion;
+		expect(manager.status(older.id)?.state).toBe("running");
+		expect(manager.status(writer.id)?.state).toBe("queued");
+		next.release();
+		await Promise.all([older.completion, writer.completion]);
+	});
+
+	it("freezes canonical ancestor claims through cancelled descendant drain but allows disjoint siblings", async () => {
+		manager = new SubagentTaskManager("s", 1, 2);
+		const cwd = mkdtempSync(join(tmpdir(), "task-claims-"));
+		try {
+			mkdirSync(join(cwd, "real"));
+			symlinkSync(join(cwd, "real"), join(cwd, "alias"), "junction");
+			writeFileSync(join(cwd, "file"), "");
+			linkSync(join(cwd, "file"), join(cwd, "hard"));
+			symlinkSync(join(cwd, "missing"), join(cwd, "dangling"), "junction");
+			for (const path of ["", "alias/../file", "hard", "dangling/out", "bad\0path"]) {
+				expect(() => manager.foregroundGroup([request(), request({ cwd, resources: { writes: [path] } })])).toThrow(
+					/claim/,
+				);
+				expect(manager.busy).toBe(false);
+			}
+			const held = gate();
+			const writes = ["alias/Café"];
+			const [active, conflict, sibling] = manager.foregroundGroup([
+				request({
+					cwd,
+					resources: { writes },
+					async execute(root) {
+						void root.child("readsubagent", async () => held.wait);
+						return ok;
+					},
+				}),
+				request({ cwd, resources: { writes: [join(cwd, "real", "CAFE\u0301", "child")] } }),
+				request({ cwd, resources: { writes: ["real/Café2"] } }),
+			]);
+			writes[0] = "other";
+			await sibling.completion;
+			manager.cancel(active.id);
+			await manager.foreground(request()).completion;
+			expect(manager.status(active.id)?.state).toBe("draining");
+			expect(manager.status(conflict.id)?.state).toBe("queued");
+			held.release();
+			await expect(active.completion).rejects.toThrow(/cancelled/);
+			await conflict.completion;
+		} finally {
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	it("cancels a queued claim independently and drains its binding without blocking younger jobs", async () => {
+		manager = new SubagentTaskManager("s", 1, 2);
+		const hold = gate();
+		const binding = gate();
+		const execute = vi.fn(async () => ok);
+		const [active, waiting, younger] = manager.foregroundGroup([
+			cargo(hold.wait),
+			request({
+				resources: { cargoGpu: true, writes: "workspace" },
+				async bindQueuedProfile() {
+					await binding.wait;
+					return { model: "bound", thinking: "low" };
+				},
+				execute,
+			}),
+			request({ resources: { writes: "workspace" } }),
+		]);
+		manager.cancel(waiting.id);
+		await younger.completion;
+		expect(manager.status(waiting.id)?.state).toBe("draining");
+		binding.release();
+		await expect(waiting.completion).rejects.toThrow(/cancelled/);
+		expect(execute).not.toHaveBeenCalled();
+		hold.release();
+		await active.completion;
+	});
+
+	it("holds the lane through throwing lease cleanup, then releases it", async () => {
+		const resources = { cargoGpu: true };
+		const later = vi.fn(() => {});
+		const release = vi.fn(() => {
+			throw new Error("cleanup");
+		});
+		manager = new SubagentTaskManager("s", 1, 2, () => ({ release, transfer: () => Symbol() }));
+		const ticket = manager.reserve(request({ role: impl, resources }));
+		const [job] = manager.foregroundGroup([request({ resources, recheck: later })]);
+		expect(manager.status(job.id)?.state).toBe("queued");
+		ticket.commit();
+		await job.completion;
+		expect(release).toHaveBeenCalledOnce();
+		expect(release.mock.invocationCallOrder[0]).toBeLessThan(later.mock.invocationCallOrder[0]);
+		expect(manager.status(ticket.id)?.reason).toBe("cleanup_failed");
+		expect(later).toHaveBeenCalledOnce();
 		expect(manager.busy).toBe(false);
 	});
 });

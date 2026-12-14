@@ -870,6 +870,9 @@ export class ModelRuntime implements Models {
 			!dispatch ||
 			!snapshot.history ||
 			api !== "openai-completions" ||
+			// The adapter adds session affinity headers for these routes. Keep normal parent dispatch.
+			provider === "openrouter" ||
+			baseUrl.includes("openrouter.ai") ||
 			physical?.api !== api ||
 			physical.baseUrl !== baseUrl ||
 			config?.baseUrl !== baseUrl ||

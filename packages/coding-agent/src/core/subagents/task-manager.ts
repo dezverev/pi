@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { UsageTotals } from "../usage-totals.ts";
 import type { ChildToolCall, ChildUsage } from "./activity.ts";
 import type { SubagentName } from "./names.ts";
+import { claims, conflicts, type TaskResources } from "./task-resources.ts";
 
 type Role = SubagentName | "sidetask" | "custom_agent";
 type Terminal = "completed" | "blocked" | "failed" | "cancelled";
@@ -258,6 +259,7 @@ export interface ImplementationLease {
 }
 
 export interface TaskRequest<T> extends TaskIdentity {
+	resources?: TaskResources;
 	signal?: AbortSignal;
 	/** Unlike the launcher signal, authority must remain valid through descendant cleanup. */
 	revocationSignal?: AbortSignal;
@@ -271,6 +273,9 @@ export interface TaskRequest<T> extends TaskIdentity {
 type TaskCompletion<T> = Omit<TaskResult<T>, "state"> & { state: Terminal };
 
 interface Live {
+	key: string;
+	grouped: boolean;
+	resources: TaskResources;
 	status: TaskStatus;
 	controller: AbortController;
 	bindQueuedProfile?: TaskRequest<unknown>["bindQueuedProfile"];
@@ -500,27 +505,54 @@ export class SubagentTaskManager {
 
 	foreground<T>(request: TaskRequest<T>): { id: string; completion: Promise<TaskCompletion<T>> } {
 		const job = this.admit(request, false, true);
+		const handle = this.handle<T>(job);
+		this.enqueue(job);
+		return handle;
+	}
+
+	foregroundGroup<T>(requests: readonly TaskRequest<T>[]) {
+		if (!requests.length || requests.length > 16) throw new Error("Expected 1..16 foreground tasks");
+		const jobs: Live[] = [];
+		try {
+			for (const request of requests) jobs.push(this.admit(request, false, true, true));
+			this.checkQueue(jobs);
+		} catch (error) {
+			// No leases, timers, events or execution until the entire batch is admitted.
+			for (const job of jobs) {
+				job.unlink?.();
+				job.revocation?.unlink();
+				this.live.delete(job.status.id);
+				this.issued.delete(job.key);
+			}
+			throw error;
+		}
+		const handles = jobs.map((job) => this.handle<T>(job));
+		this.enqueue(...jobs);
+		return handles;
+	}
+
+	private handle<T>(job: Live) {
 		const completion = new Promise<TaskCompletion<T>>((resolve, reject) => {
 			job.resolve = (result) => resolve(result as TaskCompletion<T>);
 			job.reject = reject;
 		});
-		this.enqueue(job);
 		return { id: job.status.id, completion };
 	}
 
-	private bindQueued(job: Live): void {
-		const bind = job.bindQueuedProfile;
-		if (bind) {
-			job.binding = (async () => {
-				const { model, thinking } = await bind(job.controller.signal);
-				if (job.stop) return;
-				job.status.model = displayModel(model);
-				job.status.thinking = thinking.slice(0, 32);
-				this.publish(job.status);
-			})();
-			// Dispatch observes the rejection; queued cancellation must drain it too.
-			void job.binding.catch(() => {});
-		}
+	private prepareBinding(job: Live, bind: NonNullable<Live["bindQueuedProfile"]>): () => void {
+		// Install every drain promise before a binder can synchronously cancel or unblock a sibling.
+		const binding = Promise.withResolvers<void>();
+		job.binding = binding.promise;
+		void job.binding.catch(() => {});
+		const run = async () => {
+			if (job.stop) return;
+			const { model, thinking } = await bind(job.controller.signal);
+			if (job.stop) return;
+			job.status.model = displayModel(model);
+			job.status.thinking = thinking.slice(0, 32);
+			this.publish(job.status);
+		};
+		return () => binding.resolve(run());
 	}
 
 	reserve<T>(request: TaskRequest<T>, required = true) {
@@ -540,6 +572,12 @@ export class SubagentTaskManager {
 				if (Date.now() >= job.expires || this.closed || job.revocation?.signal.aborted) {
 					this.rollback(job);
 					throw new Error("Reservation expired");
+				}
+				try {
+					if (!job.lease) this.checkQueue([job]);
+				} catch (error) {
+					this.rollback(job);
+					throw error;
 				}
 				job.unlink?.();
 				job.unlink = undefined;
@@ -574,7 +612,7 @@ export class SubagentTaskManager {
 			throw new Error("Implementation busy or fenced");
 	}
 
-	private admit<T>(request: TaskRequest<T>, detached: boolean, required: boolean): Live {
+	private admit<T>(request: TaskRequest<T>, detached: boolean, required: boolean, grouped = false): Live {
 		if (this.admitting || this.closed || this.fenced || request.owner !== this.owner)
 			throw new Error("Inactive task owner");
 		const { signal, revocationSignal } = request;
@@ -637,6 +675,9 @@ export class SubagentTaskManager {
 		});
 		const { execute, recheck } = request;
 		const job: Live = {
+			key,
+			grouped,
+			resources: claims(cwd, request.resources),
 			status,
 			controller: new AbortController(),
 			bindQueuedProfile: request.bindQueuedProfile,
@@ -653,8 +694,9 @@ export class SubagentTaskManager {
 				}),
 		};
 		if (role === implementation) {
+			if (grouped) throw new Error("Implementation not allowed in foreground groups");
 			this.checkImplementation(status);
-			if (this.free <= 0 || this.queue.length) throw new Error("Implementation busy or fenced");
+			if (this.free <= 0 || this.queue.length || this.blocked(job)) throw new Error("Implementation busy or fenced");
 			this.admitting = true;
 			try {
 				job.lease = this.reserveImplementation?.();
@@ -674,7 +716,7 @@ export class SubagentTaskManager {
 				}
 				throw new Error("Task cancelled");
 			}
-		}
+		} else if (!grouped) this.checkQueue([job]);
 		if (evict) this.results.delete(evict.status.id);
 		this.issued.add(key);
 		this.live.set(id, job);
@@ -719,24 +761,57 @@ export class SubagentTaskManager {
 		}
 	}
 
-	private enqueue(job: Live): void {
-		if (job.lease) {
-			this.dispatch(job);
+	// Idle slots only count for jobs that can actually dispatch. Include earlier batch
+	// members in conflict order, whether they will be running or waiting.
+	private checkQueue(jobs: readonly Live[]): void {
+		if (this.queue.length + jobs.length <= slots) return;
+		const earlier = [...this.queue];
+		let free = this.free;
+		let waiting = earlier.length;
+		for (const job of jobs) {
+			if (free > 0 && !this.blocked(job, earlier.length, earlier)) free--;
+			else if (++waiting > slots) throw new Error("Task queue full");
+			earlier.push(job);
+		}
+	}
+
+	// Keep active claims through cleanup, and never pass an older conflicting waiter.
+	private blocked(job: Live, index = this.queue.length, earlier = this.queue): boolean {
+		for (const other of this.live.values()) {
+			if ((other.lease || other.status.startedAt !== undefined) && conflicts(job.resources, other.resources))
+				return true;
+		}
+		for (let i = 0; i < index; i++) {
+			if (conflicts(job.resources, earlier[i].resources)) return true;
+		}
+		return false;
+	}
+
+	private enqueue(...jobs: Live[]): void {
+		if (jobs[0].lease) {
+			this.dispatch(jobs[0]);
 			return;
 		}
-		const waiting = this.free <= 0 || this.queue.length > 0;
-		job.status.state = "queued";
-		job.status.queuedAt = Date.now();
-		this.queue.push(job);
-		this.arm(job, 5 * minute, () => this.stop(job, "timeout"));
-		if (waiting) this.bindQueued(job);
-		this.publish(job.status);
+		let free = this.free;
+		const bindings: (() => void)[] = [];
+		for (const job of jobs) {
+			if (free > 0 && !this.blocked(job)) free--;
+			else if (job.bindQueuedProfile) bindings.push(this.prepareBinding(job, job.bindQueuedProfile));
+			job.status.state = "queued";
+			job.status.queuedAt = Date.now();
+			this.queue.push(job);
+			this.arm(job, 5 * minute, () => this.stop(job, "timeout"));
+			this.publish(job.status);
+		}
+		for (const bind of bindings) bind();
 		this.pump();
 	}
 
 	private pump(): void {
 		while (!this.closed && this.queue.length && this.free > 0) {
-			const next = this.queue.shift()!;
+			const index = this.queue.findIndex((job, i) => !this.blocked(job, i));
+			if (index < 0) break;
+			const [next] = this.queue.splice(index, 1);
 			if (next.revocation?.signal.aborted) this.stop(next, "cancelled");
 			else if (Date.now() >= next.expires) this.stop(next, "timeout");
 			else this.dispatch(next);
@@ -773,7 +848,7 @@ export class SubagentTaskManager {
 			deadline: job.expires,
 			checkAncestor,
 			reserveImplementation: () => {
-				if (!open || signal.aborted || this.closed || child?.role !== "custom_agent")
+				if (!open || signal.aborted || this.closed || job.grouped || child?.role !== "custom_agent")
 					throw new Error("Task scope closed");
 				this.checkImplementation(status);
 				const lease = this.reserveImplementation?.();
@@ -845,6 +920,8 @@ export class SubagentTaskManager {
 				this.publish(status);
 			},
 			child: (role, worker, label) => {
+				if (job.grouped && role === implementation)
+					throw new Error("Implementation not allowed in foreground groups");
 				if (!open || signal.aborted) throw new Error("Task scope closed");
 				const node: Child = { id: randomUUID(), parentId: id, role, label, startedAt: Date.now() };
 				status.children.push(node);
@@ -1017,6 +1094,7 @@ export class SubagentTaskManager {
 				this.publish(job.status);
 				job.controller.abort(new Error(reason));
 				void job.binding.then(finish, finish);
+				this.pump();
 			} else finish();
 		} else {
 			job.status.state = "draining";

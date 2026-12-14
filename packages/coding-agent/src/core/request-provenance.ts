@@ -320,8 +320,12 @@ export class RequestProvenance {
 	private current = new WeakSet<RequestSnapshot>();
 	private prefix?: { length: number; digest: string };
 
-	constructor(tasks: { sidetask: boolean; backgroundExecution: boolean }) {
-		this.history = tasks.sidetask;
+	constructor(tasks: {
+		sidetask: boolean;
+		backgroundExecution: boolean;
+		customAgents?: "off" | "global" | "global-and-project";
+	}) {
+		this.history = tasks.sidetask || (tasks.customAgents !== undefined && tasks.customAgents !== "off");
 		this.background = tasks.backgroundExecution;
 	}
 

@@ -112,16 +112,22 @@ export function inspectCustomAgents(
 	runtime: ModelRuntime,
 	parent: CustomAgentRoute | undefined,
 	allowed: ReadonlySet<string>,
+	occupied: Iterable<string>,
 ): string {
 	const id = /^show\s+(\S+)$/u.exec(action)?.[1];
 	if (action && !id) throw new Error("Usage: /agents or /agents show <source:name>");
 	const { summaries, diagnostics } = generation.list();
+	const shortcuts = generation.shortcuts(occupied);
 	const lines: string[] = [];
 	for (const name of id ? [id] : summaries.map((summary) => summary.id)) {
 		const entry = generation.lookup(name);
 		if (!entry) throw new Error("Custom agent unavailable. Use /agents for source-qualified IDs.");
 		const { definition } = entry;
 		lines.push(`${entry.id}: ${definition.description}`);
+		if (definition.command) {
+			if (shortcuts.bindings.get(definition.command) === entry) lines.push(`Shortcut: /${definition.command}`);
+			else lines.push(...shortcuts.diagnostics.filter((message) => message.startsWith(`${entry.id}:`)));
+		}
 		lines.push(describeRoute(agentDir, entry, runtime, parent));
 		const tools = customNativeTools(definition.tools, allowed);
 		lines.push(`Allowed tools: ${tools.join(", ") || "none"}`);

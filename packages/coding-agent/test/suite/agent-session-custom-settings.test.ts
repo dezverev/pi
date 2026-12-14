@@ -5,6 +5,33 @@ import { createAgentSessionFromServices, createAgentSessionServices } from "../.
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { createHarness } from "./harness.ts";
 
+test("automatic wrap changes only on successful global settings reload", async () => {
+	const run = await createHarness();
+	onTestFinished(run.cleanup);
+	const { session, settingsManager } = run;
+	const initial = session.effectiveSubagentExecution;
+	expect(initial.tasks).not.toHaveProperty("wrapAfterVerifiedTasks");
+	await settingsManager.saveSubagentExecution({
+		subagentExecutionMode: "managed",
+		subagentTasks: { wrapAfterVerifiedTasks: true },
+	});
+	expect(session.effectiveSubagentExecution).toBe(initial);
+	const preflight = vi.spyOn(settingsManager, "preflightSubagentExecution");
+	preflight.mockRejectedValueOnce(new Error("invalid"));
+	await expect(session.reload()).rejects.toThrow("invalid");
+	preflight.mockRestore();
+	expect(session.effectiveSubagentExecution).toBe(initial);
+	await session.reload();
+	expect(session.effectiveSubagentExecution.tasks.wrapAfterVerifiedTasks).toBe(true);
+	await settingsManager.saveSubagentExecution({ subagentTasks: { wrapAfterVerifiedTasks: false } });
+	expect(session.effectiveSubagentExecution.tasks.wrapAfterVerifiedTasks).toBe(true);
+	expect((await session.subagentExecutionStatus()).message).toMatch(
+		/effective .*automatic wrap on.*saved .*automatic wrap off.*Run \/reload/,
+	);
+	await session.reload();
+	expect(session.effectiveSubagentExecution.tasks.wrapAfterVerifiedTasks).toBe(false);
+});
+
 test("custom discovery saves independently and takes effect only on reload", async () => {
 	const run = await createHarness();
 	onTestFinished(run.cleanup);

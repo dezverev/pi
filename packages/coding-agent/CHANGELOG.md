@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Custom agent shortcuts and context sharing](docs/subagents.md#custom-agents):** Give a role its own slash command. Share selected turns or a frozen snapshot on verified destinations. Explicit assignments remain the default.
+- **[Parallel orchestration](docs/subagents.md#parent-workflows):** Use `/fanout` and `/closeout-audit` to run independent jobs together. Conflicting writers and shared Cargo/GPU work run in sequence.
+- **[Blind asset review and session close-out](docs/subagents.md#parent-workflows):** `/asset-review` checks an asset before an isolated visual review. `/session-wrap` writes a retrospective and handoff. Automatic wrap after verified required tasks is opt-in.
+
+### Fixed
+
+- Warn about uncollected reports during orderly client shutdown and require inspection of lost implementation results before replacing the session or reloading.
+
 ## [1.10.1] - 2026-12-14
 
 ### New Features

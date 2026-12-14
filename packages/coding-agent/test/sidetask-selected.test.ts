@@ -1,7 +1,8 @@
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
@@ -10,8 +11,11 @@ import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { admitSidetask } from "../src/core/subagents/child.ts";
+import { loadCustomAgentCatalog } from "../src/core/subagents/custom-catalog.ts";
+import { setCustomAgentOverride } from "../src/core/subagents/custom-model.ts";
 import type { ForegroundDispatch } from "../src/core/subagents/foreground.ts";
 import { RustSymbols } from "../src/core/subagents/rust-symbols.ts";
+import { selectedContext } from "../src/core/subagents/selected-context.ts";
 import { createSidetaskTool } from "../src/core/subagents/sidetask.ts";
 import { SubagentTaskManager } from "../src/core/subagents/task-manager.ts";
 import { createSubagentTools } from "../src/core/subagents/tools.ts";
@@ -28,6 +32,8 @@ const report = JSON.stringify({
 });
 
 interface Dispatch {
+	custom?: boolean;
+	affinity?: boolean;
 	manual?: boolean;
 	fork?: boolean;
 	contextForking?: boolean;
@@ -52,11 +58,18 @@ interface Dispatch {
 }
 
 async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch?: Dispatch) {
-	const root = mkdtempSync(join(tmpdir(), "pi-selected-"));
+	const root = realpathSync.native(mkdtempSync(join(tmpdir(), "pi-selected-")));
 	const role = join(root, "subagents", "sidetask");
 	mkdirSync(role, { recursive: true });
 	mkdirSync(join(root, ".git"));
 	writeFileSync(join(root, "example"), "read-result");
+	if (dispatch?.custom) {
+		mkdirSync(join(root, "custom-agents"));
+		writeFileSync(
+			join(root, "custom-agents", "audit.md"),
+			"---\nname: audit\ndescription: Compare\ntools: [read, readsubagent]\n---\nAudit-role-sentinel",
+		);
+	}
 	const captures: string[] = [];
 	const hooks: unknown[] = [];
 	const ids: string[] = [];
@@ -71,15 +84,23 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		captures.push(`${req.url} ${body}`);
 		const historyRead = dispatch?.historyRead && captures.length === 1;
 		const launch = dispatch && !dispatch.manual && captures.length === (dispatch.historyRead ? 3 : 1);
-		const research = dispatch && body.includes("You are sidetask,");
+		const custom = dispatch?.custom && body.includes("Audit-role-sentinel");
+		const research = dispatch && (custom || body.includes("You are sidetask,"));
+		const name = dispatch?.custom ? "custom_agent" : "sidetask";
 		const assignment = {
+			...(dispatch?.custom && { agent: "global:audit", ...(dispatch.selected && { recentTurns: 1 }) }),
 			task: "Compare alternatives",
 			...(dispatch?.fork ? { contextMode: "fork" } : dispatch?.selected ? { contextMode: "selected" } : {}),
 		};
 		const target = dispatch?.background
-			? { name: "task_start", arguments: JSON.stringify({ role: "sidetask", request: assignment, required: false }) }
-			: { name: "sidetask", arguments: JSON.stringify(assignment) };
-		const use = retrieve || historyRead || launch || (child && captures.length === 1);
+			? { name: "task_start", arguments: JSON.stringify({ role: name, request: assignment, required: false }) }
+			: { name, arguments: JSON.stringify(assignment) };
+		const use =
+			retrieve ||
+			historyRead ||
+			launch ||
+			(child && captures.length === 1) ||
+			(custom && !body.includes("call_123"));
 		if (use || !child) afterSend();
 		const delta = use
 			? {
@@ -124,7 +145,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 	const address = server.address();
 	if (!address || typeof address === "string") throw new Error("no address");
-	const baseUrl = `http://127.0.0.1:${address.port}/v1`;
+	const baseUrl = `http://127.0.0.1:${address.port}/${dispatch?.affinity ? "openrouter.ai/" : ""}v1`;
 	const modelsPath = join(root, "models.json");
 	writeFileSync(
 		modelsPath,
@@ -150,7 +171,8 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	const settingsManager = SettingsManager.inMemory({
 		subagentExecutionMode: dispatch?.legacy ? "legacy" : "managed",
 		subagentTasks: {
-			sidetask: true,
+			sidetask: !dispatch?.custom,
+			customAgents: dispatch?.custom ? "global" : "off",
 			backgroundExecution: dispatch?.background ?? false,
 			contextForking: dispatch?.contextForking ?? false,
 		},
@@ -222,6 +244,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 				if (dispatch) {
 					pi.on("tool_call", async (event) => {
 						if (dispatch.hook === "rewrite" && event.toolName === "codemode") {
+							if (dispatch.custom) hooks.push("rewrite");
 							const request = { task: "injected", contextMode: dispatch.fork ? "fork" : "selected" };
 							const code =
 								dispatch.inject === "task_start"
@@ -266,6 +289,11 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	const sessionManager = dispatch?.persist
 		? SessionManager.create(root, join(root, "sessions"))
 		: SessionManager.inMemory(root);
+	if (dispatch?.custom) sessionManager.appendMessage({ role: "user", content: "older-sentinel", timestamp: 1 });
+	if (dispatch?.custom && dispatch.manual) {
+		for (const content of ["middle-one", "middle-two"])
+			sessionManager.appendMessage({ role: "user", content, timestamp: 2 });
+	}
 	if (dispatch?.compacted) {
 		sessionManager.appendMessage({ role: "user", content: "replaced-sentinel", timestamp: 1 });
 		sessionManager.appendCompaction("summary-sentinel", null, 100);
@@ -295,7 +323,19 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		settingsManager,
 		resourceLoader,
 		sessionManager,
-		tools: dispatch ? dispatch.tools : [],
+		tools:
+			dispatch?.custom && dispatch.codemode
+				? [
+						"codemode",
+						"read",
+						"custom_agent",
+						...(dispatch.background
+							? ["task_start", "task_status", "task_wait", "task_result", "task_cancel"]
+							: []),
+					]
+				: dispatch
+					? dispatch.tools
+					: [],
 		excludeTools: dispatch?.excludeTools,
 	});
 	const env = {
@@ -348,6 +388,7 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		role,
 		env,
 		session,
+		runtime,
 		bind,
 		run,
 		captures,
@@ -843,6 +884,41 @@ it.each([true, false])("only sends native read evidence to the selected worker (
 	}
 });
 
+it.each([true, false])(
+	"custom-only fork preserves proven reads but never shadow results (shadow %s)",
+	async (shadow) => {
+		const f = await fixture(undefined, undefined, {
+			custom: true,
+			historyRead: true,
+			shadow,
+			fork: true,
+			contextForking: true,
+			tools: ["read", "custom_agent"],
+		});
+		try {
+			await f.session.prompt("read example");
+			await f.session.prompt("compare");
+			const firstWorker = f.captures.find((body) => body.includes("Audit-role-sentinel"))!;
+			expect(firstWorker).toContain("read example");
+			expect(firstWorker).not.toContain("shadow-shell-output");
+			expect(firstWorker.includes("read-result")).toBe(!shadow);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+it("affinity headers do not break the ordinary parent or grant inheritance", async () => {
+	const f = await fixture(undefined, undefined, { custom: true, manual: true, affinity: true });
+	try {
+		await f.session.prompt("ordinary");
+		expect(f.captures).toHaveLength(1);
+		expect(f.session.getIssuedContext()).toBeUndefined();
+	} finally {
+		await f.close();
+	}
+});
+
 it("deduplicates repeated call IDs within one issuing assistant", async () => {
 	const f = await fixture(undefined, undefined, {});
 	try {
@@ -906,6 +982,210 @@ it.each([false, true])(
 				expect(manager.result(ticket.id).value).toMatchObject({ structuredContent: JSON.parse(report) });
 				expect(JSON.stringify(manager.result(ticket.id))).not.toContain("parent-sentinel");
 			}
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+it.each([
+	{ selected: true, fork: false, background: false },
+	{ selected: false, fork: true, background: false },
+	{ selected: false, fork: true, background: true },
+	{ selected: true, fork: false, background: false, codemode: true },
+	{ selected: false, fork: true, background: true, codemode: true },
+])("custom agent inherits only the exact issuer on both sends %j", async (mode) => {
+	const f = await fixture(undefined, undefined, { ...mode, custom: true, contextForking: true, host: "rpc" });
+	try {
+		const lookup = vi.spyOn(f.session, "getIssuedContext");
+		const inherited = vi.spyOn(f.runtime, "streamInherited");
+		await f.session.prompt("issuer-only");
+		if (mode.background) {
+			const manager = f.session.subagentTaskManager!;
+			const [{ id }] = manager.list();
+			await manager.wait([id]);
+			expect(manager.result(id).state).toBe("completed");
+		}
+		expect(lookup).toHaveBeenCalledWith(expect.objectContaining({ role: "assistant", stopReason: "toolUse" }));
+		const workers = f.captures.filter((body) => body.includes("Audit-role-sentinel"));
+		expect(workers).toHaveLength(2);
+		expect(inherited).toHaveBeenCalledTimes(2);
+		expect(inherited.mock.calls[1][0]).toBe(inherited.mock.calls[0][0]);
+		for (const body of workers) {
+			expect(body).toContain("Compare alternatives");
+			expect(body).toContain("issuer-only");
+			expect(body.includes("older-sentinel")).toBe(mode.fork);
+			expect(body).not.toMatch(/hidden-sentinel|parent-answer|readsubagent|custom_agent/);
+		}
+		expect(workers[1]).toContain("read-result");
+		if (!mode.background) {
+			const body = f.captures.at(-1)!;
+			const receipt = JSON.parse(body.slice(body.indexOf("{"))).messages.at(-1).content;
+			if ("codemode" in mode) {
+				expect(receipt).toContain('"omittedTurns":1');
+			} else expect(receipt).toContain(mode.fork ? "Fork: 2 turn(s)" : "older turns omitted: 1");
+		}
+	} finally {
+		await f.close();
+	}
+});
+
+it.each(["selected", "fork"].flatMap((mode) => [false, true].map((background) => ({ mode, background }))))(
+	"manual custom context freezes the last request before notification %j",
+	async ({ mode, background }) => {
+		const fork = mode === "fork";
+		const f = await fixture(undefined, undefined, {
+			custom: true,
+			manual: true,
+			host: "rpc",
+			contextForking: fork,
+			background,
+		});
+		const s = f.session;
+		const notify = vi.fn();
+		try {
+			await s.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+			const command = `/agents ${mode} global:audit Compare  @example\n$1`;
+			await expect(s.prompt(command)).rejects.toThrow(/\/agents run.*explicit/);
+			await expect(s.followUp(command)).rejects.toThrow(/queue/i);
+			expect(f.captures).toHaveLength(0);
+			await s.prompt("cutoff-marker");
+			const before = s.messages.length;
+			const issued = s.getIssuedContext()!;
+			const inherited = vi.spyOn(f.runtime, "streamInherited");
+			const lookup = vi.spyOn(s, "getIssuedContext");
+			notify.mockImplementationOnce(() => {
+				expect(lookup).toHaveBeenCalledTimes(1);
+				lookup.mockReturnValue(undefined);
+			});
+			await s.prompt(command);
+			if (background) {
+				const manager = s.subagentTaskManager!;
+				const [{ id }] = manager.list();
+				await manager.wait([id]);
+				expect(manager.result(id).state).toBe("completed");
+			}
+			expect(notify).toHaveBeenCalledWith(expect.stringMatching(/cutoff.*sensitive.*input tokens/i), "info");
+			expect(s.messages).toHaveLength(before);
+			expect(f.captures).toHaveLength(3);
+			expect(inherited).toHaveBeenCalledTimes(2);
+			for (const [snapshot] of inherited.mock.calls) expect(snapshot).toBe(issued.snapshot);
+			for (const body of f.captures.slice(1)) {
+				const wire = JSON.parse(body.slice(body.indexOf("{")));
+				expect(JSON.parse(wire.messages[1].content[0].text).assignment).toEqual({
+					task: "Compare  @example\n$1",
+					contextMode: mode,
+				});
+				expect(body).toContain("cutoff-marker");
+				expect(body).toContain("middle-one");
+				expect(body).toContain("middle-two");
+				expect(body.includes("older-sentinel")).toBe(fork);
+				expect(body).not.toMatch(/hidden-sentinel|parent-answer|readsubagent|custom_agent/);
+			}
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+it.each(["disabled", "compact", "compact detached", "budget", "cancel"])(
+	"manual custom inheritance sends nothing on %s",
+	async (reason) => {
+		const f = await fixture(undefined, undefined, {
+			custom: true,
+			manual: true,
+			host: "rpc",
+			background: reason === "compact detached" || reason === "cancel",
+		});
+		try {
+			const controller = new AbortController();
+			const notify = vi.fn(() => {
+				if (reason.startsWith("compact")) f.invalidate();
+				if (reason === "cancel") controller.abort();
+			});
+			await f.session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+			await f.session.prompt(reason === "budget" ? "x".repeat(16001) : "cutoff-marker");
+			const mode = reason === "disabled" ? "fork" : "selected";
+			const result = f.session.prompt(`/agents ${mode} global:audit Compare`, {
+				preflightSignal: controller.signal,
+			});
+			await expect(result).rejects.toThrow(reason === "cancel" ? /abort/i : /explicit/i);
+			expect(f.captures).toHaveLength(1);
+			const tasks = f.session.subagentTaskManager!.list();
+			if (reason === "budget") expect(tasks).toMatchObject([{ state: "failed" }]);
+			else expect(tasks).toHaveLength(0);
+		} finally {
+			await f.close();
+		}
+	},
+);
+
+it.each([false, true])("rejects altered custom codemode assignment; background=%s", async (background) => {
+	const f = await fixture(undefined, undefined, {
+		custom: true,
+		selected: true,
+		codemode: true,
+		hook: "rewrite",
+		background,
+		host: "rpc",
+	});
+	try {
+		await f.session.prompt("forbidden-issuer");
+		expect(f.hooks).toContain("rewrite");
+		expect(f.captures).toHaveLength(2);
+		expect(f.captures.join("")).not.toContain("Audit-role-sentinel");
+	} finally {
+		await f.close();
+	}
+});
+
+it.each(["admission", "second wire send"])("custom context refuses a profile override at %s", async (when) => {
+	const f = await fixture(undefined, undefined, { custom: true, selected: true, host: "rpc" });
+	try {
+		const catalog = loadCustomAgentCatalog({ scope: "global", agentDir: f.root, reservedNames: [] });
+		const override = () =>
+			setCustomAgentOverride(f.root, catalog.lookup("global:audit")!, {
+				model: { provider: "localtest", id: "local" },
+			});
+		if (when === "admission") override();
+		const stream = f.runtime.streamInherited.bind(f.runtime);
+		let attempts = 0;
+		vi.spyOn(f.runtime, "streamInherited").mockImplementation((...args) => {
+			if (++attempts === 2) override();
+			return stream(...args);
+		});
+		await f.session.prompt("issuer-only");
+		expect(attempts).toBe(when === "admission" ? 0 : 2);
+		const workers = f.captures.filter((body) => body.includes("Audit-role-sentinel"));
+		expect(workers).toHaveLength(when === "admission" ? 0 : 1);
+		expect(f.captures.at(-1)).toContain("Use explicit context");
+	} finally {
+		await f.close();
+	}
+});
+
+it.each(["unproven", "wrong destination", "disabled fork"])(
+	"custom inheritance refuses %s before sending",
+	async (reason) => {
+		const fork = reason === "disabled fork";
+		const f = await fixture(undefined, undefined, { custom: true, selected: !fork, fork, host: "rpc" });
+		try {
+			if (reason === "unproven") vi.spyOn(f.session, "getIssuedContext").mockReturnValue(undefined);
+			if (reason === "wrong destination")
+				vi.spyOn(f.runtime, "inheritedPhysicalModel").mockReturnValue({
+					...f.runtime.getPhysicalModel("localtest", "local")!,
+					id: "other",
+				});
+			if (fork) {
+				const parameters = f.session.getToolDefinition("custom_agent")!.parameters as { properties: object };
+				Object.assign(parameters.properties, { contextMode: Type.String() });
+			}
+			await f.session.prompt("forbidden-issuer");
+			expect(f.captures).toHaveLength(2);
+			expect(f.captures[1]).toContain(
+				reason === "wrong destination" ? "requires the issuing parent" : "Custom context unavailable",
+			);
+			expect(f.captures.join("")).not.toContain("Audit-role-sentinel");
 		} finally {
 			await f.close();
 		}
@@ -1311,6 +1591,37 @@ it.each(["stale", "over budget"])("refuses a %s follow-up before transmitting ag
 		if (reason === "stale") f.onFirstSend(f.invalidate);
 		else writeFileSync(join(f.root, "example"), "large\n".repeat(3000));
 		await expect(f.run()).rejects.toThrow(/explicit/i);
+		expect(f.captures).toHaveLength(1);
+	} finally {
+		await f.close();
+	}
+});
+
+it("does not resend inherited evidence alongside unbudgeted tool images", async () => {
+	const f = await fixture();
+	try {
+		await f.session.prompt("image follow-up");
+		const selected = selectedContext(f.session.getIssuedContext()!, 1);
+		const model = f.runtime.getPhysicalModel("localtest", "local")!;
+		const reply = await selected
+			.stream(
+				model,
+				normalizeContext({
+					messages: [
+						{ role: "user", content: "Inspect", timestamp: 1 },
+						{
+							role: "toolResult",
+							toolName: "read",
+							toolCallId: "read-image",
+							content: [{ type: "image", mimeType: "image/png", data: "AA==" }],
+							isError: false,
+							timestamp: 2,
+						},
+					],
+				}),
+			)
+			.result();
+		expect(reply.stopReason).toBe("error");
 		expect(f.captures).toHaveLength(1);
 	} finally {
 		await f.close();

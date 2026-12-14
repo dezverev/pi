@@ -92,6 +92,7 @@ describe("InteractiveMode /agents", () => {
 		const context = {
 			session: {
 				classifySubagentCommand: (text: string) => (enabled && text === "/agents" ? "agents" : undefined),
+				getCustomAgentShortcuts: () => [],
 				promptTemplates: [{ name: "agents", description: "template" }],
 				extensionRunner: {
 					getCommand: () => undefined,

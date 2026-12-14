@@ -30,7 +30,7 @@ function describe(task: TaskSummary): string {
 }
 
 function reportText(session: AgentSession, task: TaskInspection): string {
-	if (!task.detached) return "Foreground report in transcript";
+	if (!task.detached) return "See the foreground tool result or manual command report";
 	const result = session.subagentTaskManager?.result(task.id);
 	const value = result?.value as { content?: { type: string; text: string }[] } | null;
 	const body =

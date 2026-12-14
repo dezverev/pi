@@ -430,6 +430,7 @@ describe("SettingsManager", () => {
 				backgroundExecution: true,
 				maxConcurrentTasks: 16,
 				contextForking: true,
+				wrapAfterVerifiedTasks: true,
 				customAgents: "global-and-project",
 			},
 		} as const;
@@ -523,6 +524,10 @@ describe("SettingsManager", () => {
 				{ sidetask: 1 },
 				{ backgroundExecution: "yes" },
 				{ contextForking: null },
+				{ wrapAfterVerifiedTasks: "true" },
+				{ wrapAfterVerifiedTasks: "false" },
+				{ wrapAfterVerifiedTasks: 1 },
+				{ wrapAfterVerifiedTasks: null },
 				...invalidScopes.map((customAgents) => ({ customAgents })),
 				{ unknown: true },
 				...[0, 17, 1.5, "3", null].map((maxConcurrentTasks) => ({ maxConcurrentTasks })),

@@ -9,6 +9,7 @@ import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode
 // registered until async terminal cleanup has completed.
 
 type ShutdownThis = {
+	session: { subscribe: () => () => void };
 	isShuttingDown: boolean;
 	unregisterSignalHandlers: () => void;
 	runtimeHost: { dispose: () => Promise<void> };
@@ -57,6 +58,7 @@ describe("InteractiveMode SIGTERM shutdown with signal-exit (#5724)", () => {
 		const order: string[] = [];
 		const dispose = deferred();
 		const context: ShutdownThis = {
+			session: { subscribe: () => () => {} },
 			isShuttingDown: false,
 			unregisterSignalHandlers: vi.fn(() => {
 				order.push("unregister");

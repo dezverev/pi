@@ -17,6 +17,7 @@ import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode
 // the final TUI frame.
 
 type ShutdownThis = {
+	session: { subscribe: () => () => void };
 	isShuttingDown: boolean;
 	unregisterSignalHandlers: () => void;
 	runtimeHost: { dispose: () => Promise<void> };
@@ -74,6 +75,7 @@ function restoreStdoutIsTTY(): void {
 
 function createContext(order: string[], sessionManager = createSessionManager()): ShutdownThis {
 	return {
+		session: { subscribe: () => () => {} },
 		isShuttingDown: false,
 		unregisterSignalHandlers: vi.fn(),
 		runtimeHost: {

@@ -546,7 +546,7 @@ export class SettingsSelectorComponent extends Container {
 			if (execution.contextForking !== undefined)
 				executionItems.push({
 					id: "context-forking",
-					label: "Sidetask context forking",
+					label: "Subagent context forking",
 					description: `Copies potentially sensitive text and costs input tokens. ${execution.message}`,
 					currentValue: String(execution.contextForking),
 					values: ["false", "true"],

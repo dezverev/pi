@@ -6,6 +6,7 @@ export interface CustomAgentDefinition {
 	readonly description: string;
 	readonly body: string;
 	readonly tools: readonly string[];
+	readonly command?: string;
 	readonly commands?: readonly string[];
 	readonly model: "inherit";
 	readonly thinking: "inherit";
@@ -101,6 +102,7 @@ function parse(filename: string, bytes: Uint8Array): CustomAgentDefinition {
 	let name: string | undefined;
 	let description: string | undefined;
 	let tools: string[] = ["read"];
+	let command: string | undefined;
 	let commands: string[] | undefined;
 	for (const { key, value } of root.items) {
 		switch (literal(key)) {
@@ -115,6 +117,11 @@ function parse(filename: string, bytes: Uint8Array): CustomAgentDefinition {
 			}
 			case "tools":
 				tools = parseTools(value);
+				break;
+			case "command":
+				if (!isScalar(value) || value.type === "BLOCK_LITERAL" || value.type === "BLOCK_FOLDED") return invalid();
+				command = literal(value);
+				if (!validRoleName(command)) return invalid();
 				break;
 			case "commands":
 				commands = parseList(value);
@@ -136,6 +143,7 @@ function parse(filename: string, bytes: Uint8Array): CustomAgentDefinition {
 		description,
 		body,
 		tools: Object.freeze(tools),
+		...(command === undefined ? {} : { command }),
 		...(commands === undefined ? {} : { commands: Object.freeze(commands) }),
 		model: "inherit",
 		thinking: "inherit",

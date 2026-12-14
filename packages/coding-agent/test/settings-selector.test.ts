@@ -126,7 +126,7 @@ describe("SettingsSelectorComponent", () => {
 			expect(render().includes("Background subagent tasks")).toBe(mode === "managed");
 			expect(render().includes("Use sidetask")).toBe(mode === "managed");
 			expect(render().includes("Custom agents")).toBe(mode === "managed");
-			expect(render().includes("Sidetask context forking")).toBe(mode === "managed");
+			expect(render().includes("Subagent context forking")).toBe(mode === "managed");
 			list.selectItem("max-concurrent-tasks");
 			expect(render().includes("Max concurrent subagent tasks")).toBe(mode === "managed");
 			list.selectItem("subagent-execution-mode");

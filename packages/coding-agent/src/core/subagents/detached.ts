@@ -24,6 +24,7 @@ export type NativeTarget = {
 		assistant?: Assistant,
 		detached?: boolean,
 		customIssue?: CustomIssue,
+		group?: boolean,
 	): {
 		manager: SubagentTaskManager;
 		request: Omit<TaskRequest<Result>, "execute" | "recheck"> & { recheck(): void };
@@ -50,7 +51,7 @@ function freezeInput(input: object) {
 
 // No native details (including transcripts) cross the retention boundary. A filter
 // may withhold evidence but cannot replace it with a different passing report.
-function canonicalResult(native: TaskResult<Result>, filtered: Result): TaskResult<unknown> {
+function canonicalResult(native: TaskResult<Result>, filtered: Result, group: boolean) {
 	const { state, reason, value } = native;
 	const content = filtered.content.flatMap((block) =>
 		block.type === "text" && typeof block.text === "string" ? [{ type: "text", text: block.text }] : [],
@@ -58,7 +59,10 @@ function canonicalResult(native: TaskResult<Result>, filtered: Result): TaskResu
 	const intact =
 		isDeepStrictEqual(content, value.content) &&
 		isDeepStrictEqual(filtered.structuredContent, value.structuredContent);
-	const failed = !intact || filtered.isError || value.isError;
+	const truncated =
+		group &&
+		(value.details?.truncated === true || content.some(({ text }) => text.includes("[… report truncated …]")));
+	const failed = !intact || truncated || filtered.isError || value.isError;
 	const details = value.details;
 	const structured = value.structuredContent;
 	const gates = {
@@ -71,23 +75,32 @@ function canonicalResult(native: TaskResult<Result>, filtered: Result): TaskResu
 	return {
 		state: failed ? "failed" : state,
 		reportLost: intact ? undefined : true,
-		reason: reason ?? (!intact ? "verification_filtered" : filtered.isError ? "filter_error" : undefined),
+		reason:
+			reason ??
+			(!intact
+				? "verification_filtered"
+				: truncated
+					? "report_truncated"
+					: filtered.isError
+						? "filter_error"
+						: undefined),
 		value: { content, isError: Boolean(failed), gates, structuredContent: intact ? structured : undefined },
 		evidencePaths: intact && details?.documentPath ? [details.documentPath, details.ledgerPath] : undefined,
-	};
+	} satisfies TaskResult<unknown>;
 }
 
-export function reserveTarget(
+type LinkedValue = ReturnType<typeof canonicalResult>["value"] | null;
+
+export function linkedTarget(
 	{ tool, prepare, contextForking, preflightError }: NativeTarget,
 	args: unknown,
 	assistant: Assistant | undefined,
 	turnId: string,
 	callId: string,
 	{ authorize, filter }: DetachedHooks,
-	required: boolean,
 	signal?: AbortSignal,
 	customIssue?: CustomIssue,
-	checkManualCommit?: () => void,
+	checkGroup?: () => void,
 ) {
 	const role = tool.name;
 	const input = structuredClone(args);
@@ -110,18 +123,17 @@ export function reserveTarget(
 	freezeInput(input);
 	let prepared: ReturnType<NativeTarget["prepare"]>;
 	try {
-		prepared = prepare(callId, input, turnId, assistant, true, customIssue);
+		prepared = prepare(callId, input, turnId, assistant, true, customIssue, !!checkGroup);
 	} catch {
 		throw new Error("preflight_failed: check callable role, profile and issuing parent context");
 	}
 	const { manager, request, execute } = prepared;
-	const ticket = manager.reserve(
-		{
+	return {
+		manager,
+		request: {
 			...request,
-			// A manual reservation is independent of the last parent run and its goal.
-			...(checkManualCommit ? { runId: turnId, goalId: undefined } : {}),
 			signal,
-			execute: async (context, token) => {
+			execute: async (context, token): Promise<TaskResult<LinkedValue>> => {
 				const candidate = structuredClone(input);
 				let ctx: Execution[4];
 				try {
@@ -133,6 +145,7 @@ export function reserveTarget(
 				if (!ctx || !isDeepStrictEqual(candidate, input))
 					return { state: "failed", reason: "target_changed", value: null, beforeEffects: true };
 				try {
+					checkGroup?.();
 					request.recheck();
 					context.signal.throwIfAborted();
 					if (Date.now() >= context.deadline) throw new Error("Task deadline exceeded");
@@ -158,13 +171,32 @@ export function reserveTarget(
 					);
 					// Filtering may await an extension while the host withdraws project trust.
 					if (request.revocationSignal) request.recheck();
-					return canonicalResult(native, filtered);
+					checkGroup?.();
+					return canonicalResult(native, filtered, !!checkGroup);
 				} catch {
 					// A failed filter grants no permission to retain its input or error.
-					return canonicalResult(native, { content: [], details: undefined, isError: true });
+					return canonicalResult(native, { content: [], details: undefined, isError: true }, !!checkGroup);
 				}
 			},
-		},
+		} satisfies TaskRequest<LinkedValue>,
+	};
+}
+
+export function reserveTarget(
+	target: NativeTarget,
+	args: unknown,
+	assistant: Assistant | undefined,
+	turnId: string,
+	callId: string,
+	hooks: DetachedHooks,
+	required: boolean,
+	signal?: AbortSignal,
+	customIssue?: CustomIssue,
+	checkManualCommit?: () => void,
+) {
+	const { manager, request } = linkedTarget(target, args, assistant, turnId, callId, hooks, signal, customIssue);
+	const ticket = manager.reserve(
+		checkManualCommit ? { ...request, runId: turnId, goalId: undefined } : request,
 		required,
 	);
 	if (!checkManualCommit) return ticket;

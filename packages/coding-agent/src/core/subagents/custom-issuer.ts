@@ -121,7 +121,7 @@ export function createCustomIssuer(runtime: ModelRuntime, agentDir: string, sour
 			manual(
 				assistant: AssistantMessage,
 				id: string,
-				assignment: Readonly<{ agent: string; task: string }>,
+				assignment: Readonly<{ agent: string; task: string; contextMode?: "selected" | "fork" }>,
 				parent: CustomAgentRoute,
 				nativeCallable: string[],
 				active: () => boolean,
@@ -135,7 +135,12 @@ export function createCustomIssuer(runtime: ModelRuntime, agentDir: string, sour
 				const target = pin(runtime, selected.model);
 				if (!source || !target) throw new Error("Custom agent provider unavailable");
 				const permissions = Object.freeze({ nativeCallable: Object.freeze(nativeCallable), direct: true });
-				const call: ToolCall = { type: "toolCall", id, name: "custom_agent", arguments: assignment };
+				const call: ToolCall = {
+					type: "toolCall",
+					id,
+					name: "custom_agent",
+					arguments: Object.freeze({ ...assignment }),
+				};
 				const allows = (agent: string, model: PhysicalModel) =>
 					agent === entry.id &&
 					source(route.model) &&

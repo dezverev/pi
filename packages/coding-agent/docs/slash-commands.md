@@ -24,6 +24,12 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/subagents mode [legacy\|managed\|status]` | Show effective and saved [execution mode](subagents.md#execution-mode) or save a choice for `/reload`. Use `/settings` if an extension owns the command. |
 | `/agents` or `/agents show <id>` | List [custom agents](subagents.md#custom-agents) or inspect one locally by its `global:name` or `project:name` ID. Requires managed mode and custom agent discovery. |
 | `/agents run <id> <task>` | Submit a literal text assignment when idle. Runs in the foreground or as an optional background task when enabled. |
+| `/<shortcut> <task>` | Run the exact role declaring `command: shortcut`. Same explicit assignment as `/agents run`. |
+| `/agents selected <id> <task>` or `/agents fork <id> <task>` | Share [recent dialogue or a verified text snapshot](subagents.md#share-context-with-a-custom-role). Fork requires context forking. |
+| `/fanout <roles> -- <task>` or `/fanout <role>: <task> ;; <role>: <task>` | Coordinate [foreground jobs](subagents.md#parent-workflows) by qualified ID or active shortcut. |
+| `/closeout-audit [scope] [--with-assets]` | Run independent `engine`, `perf` and conditional `asset` checks. |
+| `/asset-review <asset> \| <captures> \| <references> -- <brief>` | Mechanical inspection then isolated blind image review. |
+| `/session-wrap <slug> [notes]` | Write a [retrospective and handoff](subagents.md#session-wrap) using `retro` and `handoff`. |
 | `/agents model <id> [provider/model\|default]` | Pick, set or clear this definition’s model override. |
 | `/agents thinking <id> [level\|default]` | Pick, set or clear the thinking level. |
 | `/agents reset <id>` | Clear both custom agent overrides. |

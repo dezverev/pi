@@ -81,6 +81,10 @@ The default scope is `"off"`. The `"global"` scope reads only `<agent-dir>/custo
 
 Review [custom role tools](subagents.md#choose-tools-for-a-custom-role) before enabling either catalog. Roles can read and change files outside the checkout and run commands with your permissions. `commands` checks only the role's direct shell requests, not what an allowed script or delegated specialist does. For example, a role with `edit` could change a script before running it. Project trust and command lists are not a sandbox.
 
+A custom `command` binds a direct shortcut to one role. Check its qualified ID, model and tools in `/agents` before dispatch. Only the caller can request [selected or fork context](subagents.md#share-context-with-a-custom-role); project definitions cannot grant themselves history. The eligible text can still contain secrets. Inherited workers retain ordinary tool permissions, including shell and file access when enabled. Use explicit assignments to minimize disclosure.
+
+[Session wrap](subagents.md#session-wrap) sends supplied notes to both configured roles and saves them alongside generated advice. Omit credentials and private material. The global `wrapAfterVerifiedTasks` preference allows additional calls and file creation after a verified required-task run, using task metadata rather than dialogue. Review the `retro` and `handoff` bindings, including trusted project roles, before enabling it. Resource scheduling and exclusive file creation do not defend against concurrent hostile directory replacement.
+
 ### Project trust without an interactive prompt
 
 Print, JSON, and RPC modes cannot show the built-in trust prompt. If no command-line override, extension, or saved decision applies:

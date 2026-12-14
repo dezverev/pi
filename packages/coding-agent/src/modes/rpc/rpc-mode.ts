@@ -338,6 +338,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
+			if (shuttingDown && event.type !== "task_reports_discarding") return;
 			output(toJsonEvent(event));
 			if (event.type === "agent_settled") {
 				checkShutdownRequested();
@@ -392,7 +393,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (
 					session.subagentHost !== "rpc" ||
 					effective.mode !== "managed" ||
-					!effective.tasks.backgroundExecution ||
+					(!effective.tasks.backgroundExecution &&
+						(command.type === "confirm_implementation_recovery" || !session.isManualWorkflowRunning)) ||
 					!manager
 				)
 					throw new Error("Background tasks are not enabled for this RPC session");
@@ -434,6 +436,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				// prompt preflight succeeds. Queued and immediately handled prompts also count as success.
 				let preflightSucceeded = false;
 				let manualReceipt: string | undefined;
+				const manualLabel =
+					session.classifySubagentCommand(command.message) === "agents" ? "Custom agent" : "Sidetask";
 				// Extension commands run inside prompt(); defer shutdown requests until it settles.
 				activeCommands++;
 				void session
@@ -453,8 +457,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					})
 					.catch((e) => {
 						if (manualReceipt) {
-							const label = /^\s*\/agents\s/u.test(command.message) ? "Custom agent" : "Sidetask";
-							createExtensionUIContext().notify(`${label} ${manualReceipt} was not launched.`, "error");
+							createExtensionUIContext().notify(`${manualLabel} ${manualReceipt} was not launched.`, "error");
 						} else if (!preflightSucceeded) {
 							output(error(id, "prompt", e.message));
 						}
@@ -780,9 +783,12 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		for (const [id, respond] of pendingExtensionRequests) {
 			respond({ type: "extension_ui_response", id, cancelled: true });
 		}
-		unsubscribe?.();
 		unsubscribeBackpressure?.();
-		await runtimeHost.dispose();
+		try {
+			await runtimeHost.dispose();
+		} finally {
+			unsubscribe?.();
+		}
 		detachInput();
 		process.stdin.pause();
 		if (signal !== "SIGTERM") {

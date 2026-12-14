@@ -71,8 +71,7 @@ test("only literal explicit assignments within sidetask bounds", async () => {
 	];
 	for (const extra of [
 		...forbidden.map((key) => ({ [key]: 1 })),
-		{ contextMode: "selected" },
-		{ contextMode: "fork" },
+		{ contextMode: "history" },
 		{ task: " " },
 		{ task: `${full.task}x` },
 		{ relevantPaths: [...full.relevantPaths, "a"] },
@@ -102,6 +101,85 @@ test("only literal explicit assignments within sidetask bounds", async () => {
 		expect(() => validateCustomAgent(input)).toThrow();
 	expect(getter).not.toHaveBeenCalled();
 	expect(run).not.toHaveBeenCalled();
+});
+
+const managed = { selected: true, contextForking: false } as const;
+const selection = { turns: 1, omittedTurns: 4, characters: 10, bytes: 12 };
+
+test("requires opt-in for selected and separate fork authority, independent of mutable declarations", async () => {
+	const run = vi.fn<CustomAgentRunner>();
+	const explicit = createCustomAgentTool(run, summaries);
+	const selected = createCustomAgentTool(run, summaries, managed);
+	const fork = createCustomAgentTool(run, summaries, { ...managed, contextForking: true });
+	expect(explicit.parameters.properties).not.toHaveProperty("recentTurns");
+	for (const contextMode of ["selected", "fork"] as const) {
+		const input = { ...request, contextMode };
+		validateCustomAgent(input);
+		expect(Value.Check(explicit.parameters, input)).toBe(false);
+		expect(Value.Check(selected.parameters, input)).toBe(contextMode === "selected");
+		expect(Value.Check(fork.parameters, input)).toBe(true);
+		await expect(explicit.execute("call", input, undefined, undefined)).rejects.toThrow("Use explicit");
+	}
+	Object.assign(selected.parameters, fork.parameters);
+	await expect(selected.execute("call", { ...request, contextMode: "fork" }, undefined, undefined)).rejects.toThrow(
+		"Use explicit",
+	);
+	expect(run).not.toHaveBeenCalled();
+});
+
+test("recentTurns is literal, bounded and selected only", async () => {
+	const run = vi.fn<CustomAgentRunner>();
+	const tool = createCustomAgentTool(run, summaries, { ...managed, contextForking: true });
+	const getter = vi.fn(() => 3);
+	const input = { ...request, contextMode: "selected" };
+	for (const invalid of [
+		...[0, 9, 1.5, NaN, Infinity, "3", null, undefined, true].map((recentTurns) => ({ ...input, recentTurns })),
+		...["explicit", "fork"].map((contextMode) => ({ ...request, contextMode, recentTurns: 3 })),
+		Object.defineProperty({ ...input }, "recentTurns", { enumerable: true, get: getter }),
+	]) {
+		expect(() => validateCustomAgent(invalid)).toThrow("Invalid custom agent assignment");
+		// @ts-expect-error Malformed literal wire input.
+		await expect(tool.execute("call", invalid, undefined, undefined)).rejects.toThrow("Invalid custom");
+	}
+	expect(getter).not.toHaveBeenCalled();
+	expect(run).not.toHaveBeenCalled();
+});
+
+test("passes only selection intent and renders omission receipts", async () => {
+	const run = vi.fn<CustomAgentRunner>(async ({ selectedTurns }) => ({
+		...answer(),
+		selection: selectedTurns === "fork" ? { ...selection, omittedTurns: 0 } : selection,
+	}));
+	const tool = createCustomAgentTool(run, summaries, { ...managed, contextForking: true });
+	for (const count of [undefined, 1, 8]) {
+		const args = { ...request, contextMode: "selected" as const, ...(count && { recentTurns: count }) };
+		const result = await tool.execute("call", args, undefined, undefined);
+		expect(run.mock.calls.at(-1)?.[0].selectedTurns).toBe(count ?? 3);
+		expect(result.details).toMatchObject({ selection, contextMode: "selected" });
+		expect(JSON.stringify(result.details)).not.toContain("PRIVATE");
+		expect(result.content).toMatchObject([{ text: expect.stringContaining("older turns omitted: 4") }]);
+	}
+	const result = await tool.execute("call", { ...request, contextMode: "fork" }, undefined, undefined);
+	expect(run.mock.calls.at(-1)?.[0].selectedTurns).toBe("fork");
+	expect(result.content).toMatchObject([{ text: expect.stringContaining("Fork: 1 turn(s), 12 bytes") }]);
+	await expect(tool.execute("call", request, undefined, undefined)).rejects.toThrow("Unexpected context receipt");
+});
+
+test("refuses missing inherited receipts and redacts worker errors", async () => {
+	for (const contextMode of ["selected", "fork"] as const) {
+		for (const run of [
+			async () => answer(JSON.stringify({ ...report, summary: "PRIVATE" })),
+			async (): Promise<ChildResult> => ({ ...answer("PRIVATE"), status: "failed" }),
+			async () => {
+				throw new Error("PRIVATE");
+			},
+		]) {
+			const tool = createCustomAgentTool(run, summaries, { ...managed, contextForking: true });
+			await expect(tool.execute("call", { ...request, contextMode }, undefined, undefined)).rejects.toThrow(
+				/^(Missing (selected|fork) context receipt|Custom agent failed)\. Use explicit context\.$/,
+			);
+		}
+	}
 });
 
 test("deterministic JSON catalog without role bodies or authority from mutable declarations", async () => {

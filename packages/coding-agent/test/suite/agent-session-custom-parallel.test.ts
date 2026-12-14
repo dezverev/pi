@@ -7,7 +7,7 @@ import {
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import type { FauxResponseStep } from "@earendil-works/pi-ai/compat";
-import { expect, onTestFinished, test } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
@@ -24,10 +24,11 @@ const report = {
 };
 const calls = (...items: ReturnType<typeof fauxToolCall>[]) => fauxAssistantMessage(items, { stopReason: "toolUse" });
 
-function job(name: string, required = false) {
+function job(name: string, required = false, tools: string[] | "*" = []) {
 	const request = { agent: `global:${name}`, task: "Investigate private assignment" };
 	return {
 		name,
+		tools,
 		request,
 		body: `Private assignment for ${name}`,
 		launch: fauxToolCall("task_start", { role, request, required }, { id: name }),
@@ -77,10 +78,10 @@ async function fixture(maxConcurrentTasks: 1 | 2, ...jobs: ReturnType<typeof job
 	writeFileSync(join(cwd, "schedule.txt"), "Release scheduled for Monday");
 	const dir = join(cwd, "custom-agents");
 	mkdirSync(dir);
-	for (const { name, body } of jobs) {
+	for (const { name, body, tools } of jobs) {
 		writeFileSync(
 			join(dir, `${name}.md`),
-			`---\nname: ${name}\ndescription: Inspect ${name}\ntools: []\n---\n${body}`,
+			`---\nname: ${name}\ndescription: Inspect ${name}\ntools: ${JSON.stringify(tools)}\n---\n${body}`,
 		);
 	}
 	const { session } = await createAgentSession({
@@ -91,7 +92,18 @@ async function fixture(maxConcurrentTasks: 1 | 2, ...jobs: ReturnType<typeof job
 		resourceLoader: run.session.resourceLoader,
 		sessionManager: SessionManager.inMemory(cwd),
 		subagentHost: "sdk-long-lived",
-		tools: [role, "read", "vettingagents", "task_start", "task_status", "task_wait", "task_result", "task_cancel"],
+		tools: [
+			role,
+			"read",
+			"bash",
+			"write",
+			"vettingagents",
+			"task_start",
+			"task_status",
+			"task_wait",
+			"task_result",
+			"task_cancel",
+		],
 		settingsManager: SettingsManager.inMemory({
 			subagentExecutionMode: "managed",
 			subagentTasks: { customAgents: "global", backgroundExecution: true, maxConcurrentTasks },
@@ -195,6 +207,54 @@ test.each(["foreground", "background"])("goal distinguishes identical advisory r
 				advisory: true,
 			});
 	} else expect(evidence.backgroundWorkerGates).toBeUndefined();
+});
+
+test.each(["bash", "write", "vettingagents"])("detached shell blocks foreground %s until drain", async (tool) => {
+	const shell = job("builder", false, ["bash"]);
+	const other = job("checker", false, [tool]);
+	const f = await fixture(2, shell, other);
+	const reserve = vi.spyOn(f.manager, "reserve");
+	const queued = Promise.withResolvers<void>();
+	const unsubscribe = f.manager.subscribe((task) => {
+		if (task.agent === other.request.agent && task.state === "queued") queued.resolve();
+	});
+	const pending = f.prompt(calls(shell.launch), calls(fauxToolCall(role, other.request)));
+	try {
+		await until(shell.entered.promise, queued.promise);
+		expect(reserve.mock.calls[0][0].resources).toEqual({ cargoGpu: true, writes: "workspace" });
+		expect(f.manager.list().find((task) => task.agent === other.request.agent)?.state).toBe("queued");
+		expect(f.starts).toEqual([shell.name]);
+	} finally {
+		unsubscribe();
+		shell.release.resolve();
+		other.release.resolve();
+		await pending;
+	}
+	expect(f.starts).toEqual([shell.name, other.name]);
+	expect(f.manager.busy).toBe(false);
+});
+
+test("wildcards limited to parent reads run concurrently", async () => {
+	const jobs = [job("layout", false, "*"), job("assets", false, "*")];
+	const f = await fixture(2, ...jobs);
+	f.session.setActiveToolsByName([
+		role,
+		"read",
+		"task_start",
+		"task_status",
+		"task_wait",
+		"task_result",
+		"task_cancel",
+	]);
+	const pending = f.prompt(calls(...jobs.map(({ launch }) => launch)));
+	try {
+		await until(...jobs.map(({ entered }) => entered.promise));
+		expect(f.manager.list().filter((task) => task.state === "running")).toHaveLength(2);
+	} finally {
+		for (const worker of jobs) worker.release.resolve();
+		await pending;
+		await f.manager.drain();
+	}
 });
 
 test("two active audits overlap a parent read; only the required report settles the run", async () => {
