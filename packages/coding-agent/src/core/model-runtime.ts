@@ -235,6 +235,7 @@ export class ModelRuntime implements Models {
 		storedProviders: new Set(),
 		auth: new Map(),
 	};
+	private batchingRegistrations = false;
 	private availabilityRefreshSeq = 0;
 	private availabilityErrorSeq = 0;
 	private readonly providerAvailabilitySeq = new Map<string, number>();
@@ -1189,6 +1190,17 @@ export class ModelRuntime implements Models {
 		return { aborted: result.aborted || (options.signal?.aborted ?? false), errors };
 	}
 
+	/** @internal Drain startup registrations synchronously so no background rebuild can outlive setup. */
+	async initializeProviders(register: () => undefined): Promise<void> {
+		this.batchingRegistrations = true;
+		try {
+			register();
+		} finally {
+			this.batchingRegistrations = false;
+		}
+		await this.refresh({ allowNetwork: false });
+	}
+
 	registerNativeProvider(provider: Provider): void {
 		if (!provider.id.trim()) throw new Error("Provider id must not be empty.");
 		this.extensionProviders.delete(provider.id);
@@ -1200,7 +1212,7 @@ export class ModelRuntime implements Models {
 			configuredRequestAuthStatus(this.config.getProvider(provider.id), undefined),
 			provider.auth.oauth && !provider.auth.apiKey ? "oauth" : "api_key",
 		);
-		void this.refresh({ allowNetwork: false });
+		if (!this.batchingRegistrations) void this.refresh({ allowNetwork: false });
 	}
 
 	/**
@@ -1246,7 +1258,7 @@ export class ModelRuntime implements Models {
 			configuredRequestAuthStatus(this.config.getProvider(providerId), effective),
 			effective.oauth && !effective.apiKey ? "oauth" : "api_key",
 		);
-		void this.refresh({ allowNetwork: false });
+		if (!this.batchingRegistrations) void this.refresh({ allowNetwork: false });
 	}
 
 	unregisterProvider(providerId: string): void {
@@ -1280,7 +1292,7 @@ export class ModelRuntime implements Models {
 			this.snapshot = { ...this.snapshot, auth, configuredProviders };
 		}
 		this.updateModelSnapshot();
-		void this.refresh({ allowNetwork: false });
+		if (!this.batchingRegistrations) void this.refresh({ allowNetwork: false });
 	}
 
 	unregisterVirtualModel(providerId: string, id: string): void {

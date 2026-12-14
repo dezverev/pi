@@ -10,6 +10,10 @@
 
 - Managed built-in specialists can opt into calling custom agents with `+custom_agent`. Custom agents cannot call each other, even through a specialist. Use `/agents show <id>` to inspect effective tools and command restrictions.
 
+### Fixed
+
+- Fixed an intermittent delegation failure when a provider refresh from startup finished after a specialist had already issued a custom agent call.
+
 ## [1.10.0] - 2026-12-14
 
 ### New Features

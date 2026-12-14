@@ -156,6 +156,26 @@ export async function createAgentSessionServices(
 	await resourceLoader.reload(options.resourceLoaderReloadOptions);
 
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
+	await modelRuntime.initializeProviders(() => {
+		drainPendingRegistrations(modelRuntime, resourceLoader, diagnostics);
+	});
+	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
+
+	return {
+		cwd,
+		agentDir,
+		modelRuntime,
+		settingsManager,
+		resourceLoader,
+		diagnostics,
+	};
+}
+
+function drainPendingRegistrations(
+	modelRuntime: ModelRuntime,
+	resourceLoader: ResourceLoader,
+	diagnostics: AgentSessionRuntimeDiagnostic[],
+): void {
 	const extensionsResult = resourceLoader.getExtensions();
 	for (const { name, config, extensionPath } of extensionsResult.runtime.pendingProviderRegistrations) {
 		try {
@@ -193,17 +213,6 @@ export async function createAgentSessionServices(
 		}
 	}
 	extensionsResult.runtime.pendingVirtualModelRegistrations = [];
-	await modelRuntime.refresh({ allowNetwork: false });
-	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
-
-	return {
-		cwd,
-		agentDir,
-		modelRuntime,
-		settingsManager,
-		resourceLoader,
-		diagnostics,
-	};
 }
 
 /**
