@@ -200,11 +200,15 @@ export function createImplementationTool(
 				]
 					.filter(Boolean)
 					.join("\n\n");
-				const { text, ...details } = await runChildAgent({ name: NAME, prompt }, env, signal, (activity) =>
-					onUpdate?.({
-						content: [{ type: "text", text: formatChildProgress(activity) }],
-						details: { ...activity, status: "running" },
-					}),
+				const { text, ledgerOnly, ...details } = await runChildAgent(
+					{ name: NAME, prompt, ledger: env.onCleanDecomposition ? ledger : undefined },
+					env,
+					signal,
+					(activity) =>
+						onUpdate?.({
+							content: [{ type: "text", text: formatChildProgress(activity) }],
+							details: { ...activity, status: "running" },
+						}),
 				);
 				const decision = details.status === "completed" ? diagnoseImplementationPieceReport(text) : undefined;
 				const report = decision?.ok ? decision.report : undefined;
@@ -230,6 +234,14 @@ export function createImplementationTool(
 					ledgerUpdated,
 				};
 				const handoffAccepted = isImplementationHandoffAccepted(state);
+				if (
+					ledgerOnly &&
+					report?.status === "needs-decomposition" &&
+					confidence.confidenceEvidenceValid &&
+					documentUnchanged &&
+					ledgerUpdated
+				)
+					env.onCleanDecomposition?.();
 				const parseError =
 					decision && !decision.ok ? `[${decision.kind}:${decision.code}] ${decision.message}` : undefined;
 				const handoff = {

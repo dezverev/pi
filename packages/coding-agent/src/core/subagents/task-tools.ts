@@ -7,18 +7,20 @@ import { Value } from "typebox/value";
 import { type DeliveryWatch, type OuterProof, paired } from "../request-provenance.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { ToolDef } from "../tools/index.ts";
+import { validateCustomAgent } from "./custom-agent.ts";
 import type { Assistant, DetachedHooks } from "./detached.ts";
-import type { ForegroundDispatch } from "./foreground.ts";
+import type { CustomStartScript, ForegroundDispatch } from "./foreground.ts";
 import { SUBAGENT_NAMES } from "./names.ts";
 import type { SubagentTaskManager, TaskStatus } from "./task-manager.ts";
 
 const strict = { additionalProperties: false };
 const id = Type.String({ minLength: 1, maxLength: 256, pattern: "\\S" });
 const single = Type.Object({ id }, strict);
+const directRoles = [...SUBAGENT_NAMES, "sidetask", "custom_agent"];
 const schemas = {
 	task_start: Type.Object(
 		{
-			role: Type.Union([...SUBAGENT_NAMES, "sidetask"].map((name) => Type.Literal(name))),
+			role: Type.Union(directRoles.map((name) => Type.Literal(name))),
 			request: Type.Object({}, { additionalProperties: true, description: "Exact native role arguments" }),
 			required: Type.Optional(Type.Boolean()),
 		},
@@ -43,7 +45,10 @@ type Projection = { content: readonly { type: string; text?: string }[]; isError
 
 export interface TaskToolHost {
 	manager: SubagentTaskManager;
-	dispatch: Pick<ForegroundDispatch, "reserve"> & Partial<Pick<ForegroundDispatch, "reserveManualSidetask">>;
+	dispatch: Pick<ForegroundDispatch, "reserve"> &
+		Partial<Pick<ForegroundDispatch, "reserveManualSidetask" | "reserveManualCustom" | "checkCustomStart">>;
+	directCustomStart?(): boolean;
+	projectAgentsVisible?(): boolean;
 	hooks: DetachedHooks;
 	/** Undefined outside an authorized long-lived parent run. */
 	currentRun(): string | undefined;
@@ -61,6 +66,8 @@ interface Operation extends TaskOperation {
 	ticket?: Ticket;
 	block?: { text: string; deliveryToken: string };
 	filtered?: boolean;
+	checkCustomCommit?(projected: unknown): void;
+	exportContent?: Projection["content"];
 }
 interface Delivery extends OuterProof {
 	id: string;
@@ -89,7 +96,20 @@ interface BatchCall {
 	selected?: Operation;
 }
 
-function status(s: TaskStatus) {
+function validateCustomStart(value: object) {
+	for (const key of Reflect.ownKeys(value)) {
+		const field = Object.getOwnPropertyDescriptor(value, key);
+		if (!Object.hasOwn(schemas.task_start.properties, key) || !field?.enumerable || !("value" in field))
+			throw new Error("Invalid custom task envelope");
+	}
+	validateCustomAgent(Object.getOwnPropertyDescriptor(value, "request")?.value);
+}
+
+function visibleAgent(s: TaskStatus, projectVisible: boolean) {
+	return s.agent?.startsWith("project:") && !projectVisible ? undefined : s.agent;
+}
+
+function status(s: TaskStatus, projectVisible: boolean) {
 	const {
 		id,
 		role,
@@ -106,6 +126,7 @@ function status(s: TaskStatus) {
 	return {
 		id,
 		role,
+		agent: visibleAgent(s, projectVisible),
 		state,
 		required,
 		elapsedMs: Math.max(0, (s.endedAt ?? Date.now()) - s.createdAt),
@@ -152,9 +173,11 @@ export class TaskTools {
 	readonly definitions: ToolDef[];
 	private readonly host: TaskToolHost;
 	private readonly calls = new WeakMap<object, BatchCall>();
+	private readonly failedFilters = new WeakMap<object, TaskOperation[]>();
+	private readonly scriptEvidence = new WeakMap<object, Set<string>>();
 	private readonly issues = new WeakMap<
 		object,
-		{ key: object; operation: Operation; original: unknown; call: Call["toolCall"] }
+		{ key: object; operation: Operation; original: unknown; call: Call["toolCall"]; script?: CustomStartScript }
 	>();
 	private run?: string;
 	private launches = 0;
@@ -261,6 +284,15 @@ export class TaskTools {
 			);
 	}
 
+	/** Record real native work, not the script's self-reported output or timings. */
+	recordScriptWork(key: object, name: string, result: Projection) {
+		if (result.isError || Object.hasOwn(schemas, name) || !this.host.callableNative(name)) return;
+		if (!result.content.some((block) => block.type === "image" || block.text?.trim())) return;
+		const hashes = this.scriptEvidence.get(key) ?? new Set<string>();
+		if (hashes.size < 32) hashes.add(goalDigest([name, result.content]));
+		this.scriptEvidence.set(key, hashes);
+	}
+
 	/** Only independently committed non-control results count. A mixed script cannot
 	 * vouch for its own output, and a fresh call ID does not make old text new. */
 	independentEvidence(
@@ -272,8 +304,9 @@ export class TaskTools {
 		const entries = new Map(projection.entries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
 		let fresh = false;
 		for (const result of turn.toolResults) {
+			const key = batch?.get(result.toolCallId);
 			if (
-				batch?.has(result.toolCallId) ||
+				(key && !this.scriptEvidence.has(key)) ||
 				result.isError ||
 				!result.content.some((c) => c.type === "image" || c.text.trim())
 			)
@@ -289,6 +322,13 @@ export class TaskTools {
 				!isDeepStrictEqual(projected.content, result.content)
 			)
 				continue;
+			if (key) {
+				for (const hash of this.scriptEvidence.get(key) ?? []) {
+					if (!this.evidence.has(hash)) fresh = true;
+					this.evidence.add(hash);
+				}
+				continue;
+			}
 			const hash = createHash("sha256")
 				.update(JSON.stringify([result.toolName, result.content]))
 				.digest("hex");
@@ -320,7 +360,12 @@ export class TaskTools {
 			summary.launched.length > 0 &&
 			!summary.truncated &&
 			summary.operations.every((op) => op.name === "task_start");
-		if (this.empty || (this.launchOnly && (launch || !this.liveRequired.length))) return "stop";
+		const waitedForReport =
+			summary.disposition === "success" &&
+			summary.operations.some(
+				(op) => op.name === "task_wait" && op.ids.some((id) => this.required.has(id) && !this.visible.has(id)),
+			);
+		if (this.empty || (this.launchOnly && (launch || (!this.liveRequired.length && !waitedForReport)))) return "stop";
 		if (launch) {
 			this.launchOnly = true;
 			return "defer";
@@ -353,6 +398,8 @@ export class TaskTools {
 				visual?: string;
 				gate: {
 					role: string;
+					agent?: string;
+					advisory?: boolean;
 					state: string;
 					status?: string;
 					handoffAccepted?: boolean;
@@ -367,10 +414,13 @@ export class TaskTools {
 			const result = projection.entries.find((entry) => entry.sourceEntry.id === d.entryId)?.messages[0];
 			const block = result?.role === "toolResult" && result.content[d.block];
 			if (!block || block.type !== "text") continue;
-			const { role, state, reason, value } = JSON.parse(block.text);
+			const { role, agent, state, reason, value } = JSON.parse(block.text);
 			const text = value?.content?.map((part: { text: string }) => part.text).join("\n");
 			const { status, handoffAccepted, blind, complete } = value?.gates ?? {};
-			const gate = { role, state, status, handoffAccepted, blind, complete };
+			const gate =
+				role === "custom_agent"
+					? { role, agent, state, advisory: true }
+					: { role, state, status, handoffAccepted, blind, complete };
 			const structured = value?.structuredContent;
 			if (role === "implementationsubagent" && structured) delete structured.confidenceRunId;
 			reports.set(d.entryId, {
@@ -453,7 +503,7 @@ export class TaskTools {
 		"Use task_start only for independent work. Specialist routing takes precedence: keep initial orientation with the scout, diagnosis with the debugger and review with the assigned reviewers. Only non-gating research may be optional. Do not poll in loops; use task_wait or await notices. Consume each required task_result before finishing. Use task_cancel for unwanted work; cancellation does not undo edits or satisfy a requirement. During implementation avoid conflicting writes, Git mutations and dependent steps. Review the handoff, diff, ledger and validation before advancing; delivery is not acceptance.";
 
 	eligibleRoles(candidate: ReadonlySet<string>) {
-		return [...SUBAGENT_NAMES, "sidetask"].filter((role) => this.host.callableNative(role, candidate));
+		return directRoles.filter((role) => this.host.callableNative(role, candidate));
 	}
 
 	launcher(tool: AgentTool, roles: string[]): AgentTool {
@@ -502,7 +552,7 @@ export class TaskTools {
 	/** Script-only schema and instructions, using the candidate loadout rather than the previous turn. */
 	catalog(tools: AgentTool[], native: (name: string) => boolean): AgentTool[] {
 		const names = new Set(tools.filter(({ name }) => native(name)).map(({ name }) => name));
-		const roles = [...SUBAGENT_NAMES, "sidetask"].filter((role) => names.has(role));
+		const roles = directRoles.filter((role) => names.has(role));
 		return tools.flatMap((tool): AgentTool[] => {
 			const { name } = tool;
 			if (!names.has(name) || (name !== "task_start" && name !== "task_result")) return [tool];
@@ -536,7 +586,7 @@ export class TaskTools {
 	}
 
 	/** Record an attempt; only validated calls may bind inputs before mutable tool_call hooks. */
-	issue(key: object, context: Call | Omit<Call, "args">) {
+	issue(key: object, context: Call | Omit<Call, "args">, script?: CustomStartScript) {
 		const { toolCall, assistantMessage } = context;
 		const outer = this.calls.get(key);
 		const { name, id: callId } = toolCall;
@@ -567,18 +617,32 @@ export class TaskTools {
 		const original = structuredClone(toolCall.arguments);
 		if (!isDeepStrictEqual(original, args) || !Value.Check(schemas[operation.name], original))
 			throw new Error("Invalid task arguments");
-		this.authorize(
-			outer,
-			operation.name,
-			name === "task_start" ? (original as Static<typeof schemas.task_start>).role : undefined,
-		);
-		this.issues.set(args, { key, operation, original, call: toolCall });
+		const role = name === "task_start" ? (original as Static<typeof schemas.task_start>).role : undefined;
+		this.authorize(outer, operation.name, role);
+		if (role === "custom_agent") {
+			if (
+				!this.host.dispatch.checkCustomStart ||
+				(outer.nested ? !script || script.id !== outer.outerId : script || !this.host.directCustomStart?.())
+			)
+				throw new Error("Unauthorized custom task launcher");
+			validateCustomStart(toolCall.arguments);
+			validateCustomStart(args);
+			this.host.dispatch.checkCustomStart(assistantMessage, callId, original, script);
+		}
+		this.issues.set(args, { key, operation, original, call: toolCall, script });
 	}
 
 	private canLaunch(role: string) {
 		return (
 			this.host.callableNative(role) && Object.keys(schemas).every((control) => this.host.callableNative(control))
 		);
+	}
+
+	reserveManualCustom(assistant: Assistant, id: string, signal: AbortSignal) {
+		const { dispatch, hooks } = this.host;
+		const available = () => this.canLaunch("custom_agent");
+		if (!dispatch.reserveManualCustom || !available()) throw new Error("Background task controls unavailable.");
+		return dispatch.reserveManualCustom(assistant, id, hooks, signal, available);
 	}
 
 	reserveManualSidetask(task: string, id: string, signal: AbortSignal, contextMode: "explicit" | "fork") {
@@ -619,12 +683,43 @@ export class TaskTools {
 		signal?.throwIfAborted();
 		this.authorize(outer, name);
 		if (name === "task_start") {
-			const { role, request, required = true } = original as Static<typeof schemas.task_start>;
+			const envelope = original as Static<typeof schemas.task_start>;
+			const { role, request, required = true } = envelope;
 			this.authorize(outer, name, role);
 			if (required) this.requireDelivery(outer);
 			if (!required && role === "implementationsubagent") throw new Error("Implementation must be required");
 			if (this.launches >= 32) throw new Error("Task launch limit reached");
-			const ticket = dispatch.reserve(role, request, outer.assistant, callId, hooks, required, signal);
+			if (role === "custom_agent") {
+				if (!outer.nested && !this.host.directCustomStart?.()) throw new Error("Custom launcher unavailable");
+				validateCustomStart(issue.call.arguments);
+				validateCustomStart(args);
+				const { script, call } = issue;
+				operation.checkCustomCommit = (projected) => {
+					validateCustomStart(call.arguments);
+					validateCustomStart(args);
+					const issuer = dispatch.checkCustomStart?.(outer.assistant, callId, envelope, script, true);
+					if (
+						!issuer ||
+						!isDeepStrictEqual(issuer.call.arguments, projected) ||
+						call.name !== name ||
+						call.id !== callId ||
+						!isDeepStrictEqual(original, call.arguments) ||
+						!isDeepStrictEqual(original, args)
+					)
+						throw new Error("Changed custom task authorization");
+				};
+			}
+			const ticket = dispatch.reserve(
+				role,
+				request,
+				outer.assistant,
+				callId,
+				hooks,
+				required,
+				signal,
+				envelope,
+				issue.script,
+			);
 			const current = manager.status(ticket.id);
 			if (
 				!current ||
@@ -640,7 +735,7 @@ export class TaskTools {
 			operation.ticket = ticket;
 			if (current.goalId === outer.runId) this.goalRequests.set(ticket.id, goalDigest(request));
 			operation.ids = [ticket.id];
-			return response({ id: ticket.id, role, state: "reserved", required }, operation);
+			return response({ id: ticket.id, role, agent: current.agent, state: "reserved", required }, operation);
 		}
 		if (name === "task_wait") {
 			const { ids, mode, timeoutMs } = original as Static<typeof schemas.task_wait>;
@@ -648,8 +743,9 @@ export class TaskTools {
 			const tasks = await manager.wait(ids, mode, timeoutMs, signal);
 			signal?.throwIfAborted();
 			this.authorize(outer, name);
+			const visible = this.host.projectAgentsVisible?.() === true;
 			return response({
-				tasks: tasks.map(status),
+				tasks: tasks.map((task) => status(task, visible)),
 				pending: tasks.filter((t) => t.endedAt === undefined).map((t) => t.id),
 			});
 		}
@@ -660,18 +756,33 @@ export class TaskTools {
 				.sort(
 					(a, b) => Number(a.endedAt !== undefined) - Number(b.endedAt !== undefined) || b.createdAt - a.createdAt,
 				);
-			return response({ tasks: tasks.slice(0, 32).map(status), omitted: Math.max(0, tasks.length - 32) });
+			const visible = this.host.projectAgentsVisible?.() === true;
+			return response({
+				tasks: tasks.slice(0, 32).map((task) => status(task, visible)),
+				omitted: Math.max(0, tasks.length - 32),
+			});
 		}
 		operation.ids = [id];
 		const current = manager.status(id);
 		if (!current) throw new Error("Task expired or unavailable. Handles from an ended runtime cannot be resumed.");
+		// Retained reports remain retrievable by opaque ID, not a fresh discovery channel.
+		const visible = this.host.projectAgentsVisible?.() === true;
 		if (name === "task_result")
-			return response({ id, role: current.role, required: current.required, ...manager.result(id) }, operation);
+			return response(
+				{
+					id,
+					role: current.role,
+					agent: visibleAgent(current, visible),
+					required: current.required,
+					...manager.result(id),
+				},
+				operation,
+			);
 		if (name === "task_cancel") {
 			manager.cancel(id);
-			return response(status(manager.status(id) ?? { ...current, state: "cancelled" }));
+			return response(status(manager.status(id) ?? { ...current, state: "cancelled" }, visible));
 		}
-		return response(status(current));
+		return response(status(current, visible));
 	}
 
 	operations(key: object): TaskOperation[] {
@@ -687,13 +798,20 @@ export class TaskTools {
 		const outer = this.calls.get(key);
 		const op = outer?.operations.get(callId);
 		if (!outer || !op?.block) return;
-		if (op.filtered !== undefined || !intact(result, op.block.text)) {
+		if (
+			op.filtered !== undefined ||
+			!intact(result, op.block.text) ||
+			(op.checkCustomCommit && result.content.length !== 1)
+		) {
 			op.filtered = false;
 			op.ticket?.rollback();
 			return;
 		}
 		op.filtered = true;
-		if (!outer.nested) outer.selected = op;
+		if (!outer.nested) {
+			outer.selected = op;
+			if (op.checkCustomCommit) op.exportContent = structuredClone(result.content);
+		}
 	}
 
 	/** Only expose a copy of an intact, post-hook receipt to this script. */
@@ -715,6 +833,12 @@ export class TaskTools {
 		return { type: "text" as const, text: op.block.text };
 	}
 
+	/** A custom launch must retain the sole native export, including through outer result hooks. */
+	captureExport(key: object, content: Projection["content"]) {
+		const op = this.calls.get(key)?.selected;
+		if (op?.checkCustomCommit) op.exportContent = structuredClone(content);
+	}
+
 	/** Bind the post-message_end result before any boundary edit can replace it. */
 	persist(key: object, entryId: string, message: ToolResultMessage) {
 		const outer = this.calls.get(key);
@@ -725,7 +849,8 @@ export class TaskTools {
 			op?.block &&
 			message.toolCallId === outer.outerId &&
 			message.toolName === (outer.nested ? "codemode" : op.name) &&
-			intact(message, op.block.text)
+			intact(message, op.block.text) &&
+			(!op.checkCustomCommit || isDeepStrictEqual(message.content, op.exportContent))
 		) {
 			outer.persisted = { entryId, message };
 		}
@@ -753,14 +878,16 @@ export class TaskTools {
 		const assistant = assistantEntryId ? entries.get(assistantEntryId)?.[0] : undefined;
 		for (const [outerId, key] of batch) {
 			const outer = this.calls.get(key);
-			if (!outer) continue;
-			for (const { name, callId, ids } of outer.operations.values()) {
+			const operations = outer?.operations.values() ?? this.failedFilters.get(key) ?? [];
+			for (const { name, callId, ids } of operations) {
 				if (summary.operations.length >= 64) {
 					summary.truncated = true;
 					break;
 				}
 				summary.operations.push({ name, callId, ids: [...ids], outerId });
 			}
+			if (!outer || outer.operations.size) this.scriptEvidence.delete(key);
+			if (!outer) continue;
 			const persisted = outer.persisted;
 			const result = persisted && entries.get(persisted.entryId)?.[0];
 			if (
@@ -782,7 +909,13 @@ export class TaskTools {
 				continue;
 			}
 			try {
-				const { name, id, runId, callId, text } = this.commit(key, outerId, result);
+				const projected = assistant.content.find((block) => block.type === "toolCall" && block.id === outerId);
+				const { name, id, runId, callId, text } = this.commit(
+					key,
+					outerId,
+					result,
+					projected?.type === "toolCall" ? projected.arguments : undefined,
+				);
 				if (name === "task_start") summary.launched.push(id);
 				if (name === "task_result") {
 					if (summary.deliveries.length >= 32) {
@@ -810,6 +943,12 @@ export class TaskTools {
 		}
 	}
 
+	filterFailed(key: object) {
+		// Revoke execution immediately but keep attempted controls visible to the poll guard.
+		if (this.calls.has(key)) this.failedFilters.set(key, this.operations(key));
+		this.rollback(key);
+	}
+
 	rollback(key: object) {
 		const outer = this.calls.get(key);
 		this.calls.delete(key);
@@ -818,7 +957,7 @@ export class TaskTools {
 
 	/** Host calls only after successful nonterminating batch persistence and projection.
 	 * Returned correlation is NOT delivery acknowledgment. */
-	commit(key: object, outerId: string, result: Projection) {
+	commit(key: object, outerId: string, result: Projection, projected?: unknown) {
 		const outer = this.calls.get(key);
 		const op = outer?.selected;
 		try {
@@ -829,6 +968,10 @@ export class TaskTools {
 			if (!current) throw new Error("Task unavailable");
 			this.authorize(outer, op.name, op.ticket ? current.role : undefined);
 			if (op.ticket && current.required) this.requireDelivery(outer);
+			if (op.checkCustomCommit) {
+				if (!isDeepStrictEqual(result.content, op.exportContent)) throw new Error("Altered custom task export");
+				op.checkCustomCommit(projected);
+			}
 			op.ticket?.commit();
 			if (op.ticket && current.required && outer.runId === this.run) this.required.set(id, { reminded: false });
 			op.ticket = undefined;

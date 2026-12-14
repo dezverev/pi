@@ -453,7 +453,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					})
 					.catch((e) => {
 						if (manualReceipt) {
-							createExtensionUIContext().notify(`Sidetask ${manualReceipt} was not launched.`, "error");
+							const label = /^\s*\/agents\s/u.test(command.message) ? "Custom agent" : "Sidetask";
+							createExtensionUIContext().notify(`${label} ${manualReceipt} was not launched.`, "error");
 						} else if (!preflightSucceeded) {
 							output(error(id, "prompt", e.message));
 						}

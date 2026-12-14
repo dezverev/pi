@@ -150,6 +150,19 @@ If an extension canceled:
 {"type": "response", "command": "new_session", "success": true, "data": {"cancelled": true}}
 ```
 
+## Custom agents
+
+With [custom agents](subagents.md#custom-agents) enabled, use `prompt`, not `steer` or `follow_up`. Send each command separately; use direct values for clients without picker support.
+
+```jsonl
+{"id":"a","type":"prompt","message":"/agents"}
+{"id":"b","type":"prompt","message":"/agents show project:performance-auditor"}
+{"id":"c","type":"prompt","message":"/agents thinking project:performance-auditor low"}
+{"id":"d","type":"prompt","message":"/agents run project:performance-auditor Compare src/water.ts and src/hull.ts"}
+```
+
+Inspection and changes are local (`handled`) and use UI notifications. Run while idle. Without background execution, `started` precedes the foreground report notification and `agent_settled`. With background execution, `handled` and `data.taskId` precede dispatch of an optional task. Use the task commands below. Its `role` is `custom_agent` and `agent` is the source-qualified ID. The parent receives no new dialogue from a manual command. The built-in `/agents` command is not listed by `get_commands`.
+
 ## Subagent tasks
 
 These commands require a long-lived RPC root with effective `subagentExecutionMode: "managed"` and `subagentTasks.backgroundExecution: true`. They are user operations, independent of the model's enabled tools. Use `id` for request correlation and the opaque `taskId` for a task in the current generation. Invalid, expired or foreign handles return `success: false`. See [task events](rpc.md#run-lifecycle).

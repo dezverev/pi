@@ -90,7 +90,7 @@ describe("SettingsSelectorComponent", () => {
 	});
 
 	it.each(["legacy", "managed"] as const)(
-		"shows only shipped %s controls and keeps verified values on failure",
+		"shows only applicable %s controls and keeps verified values on failure",
 		async (mode) => {
 			const execution = {
 				mode,
@@ -98,6 +98,7 @@ describe("SettingsSelectorComponent", () => {
 				sidetask: mode === "managed" ? false : undefined,
 				backgroundExecution: mode === "managed" ? false : undefined,
 				contextForking: mode === "managed" ? false : undefined,
+				customAgents: mode === "managed" ? ("global" as const) : undefined,
 				message: "Saved; run /reload",
 			};
 			const config = {
@@ -124,8 +125,11 @@ describe("SettingsSelectorComponent", () => {
 			expect(render()).toContain("Saved; run /reload");
 			expect(render().includes("Background subagent tasks")).toBe(mode === "managed");
 			expect(render().includes("Use sidetask")).toBe(mode === "managed");
+			expect(render().includes("Custom agents")).toBe(mode === "managed");
 			expect(render().includes("Sidetask context forking")).toBe(mode === "managed");
+			list.selectItem("max-concurrent-tasks");
 			expect(render().includes("Max concurrent subagent tasks")).toBe(mode === "managed");
+			list.selectItem("subagent-execution-mode");
 			list.handleInput("\r");
 			await Promise.resolve();
 			expect(onSubagentExecutionChange).toHaveBeenCalledWith(mode === "legacy" ? "managed" : "legacy");
@@ -151,6 +155,23 @@ describe("SettingsSelectorComponent", () => {
 				await Promise.resolve();
 				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith({ contextForking: true });
 				expect(render()).toContain("Saved fork");
+				list.selectItem("custom-agents");
+				expect(render()).toMatch(/Custom agents\s+global\b/);
+				expect(render()).toContain("trusted project");
+				expect(render()).toContain("File reads are not confined to the cwd");
+				onSubagentExecutionChange.mockResolvedValueOnce(undefined);
+				list.handleInput("\r");
+				expect(render()).not.toContain("global-and-project");
+				await Promise.resolve();
+				expect(render()).not.toContain("global-and-project");
+				for (const customAgents of ["global-and-project", "off", "global"] as const) {
+					onSubagentExecutionChange.mockResolvedValueOnce({ ...execution, customAgents });
+					list.handleInput("\r");
+					await Promise.resolve();
+					expect(onSubagentExecutionChange).toHaveBeenLastCalledWith({ customAgents });
+					expect(render()).toMatch(new RegExp(`Custom agents\\s+${customAgents}\\b`));
+					expect(render()).toContain("trusted project");
+				}
 			}
 		},
 	);

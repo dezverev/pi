@@ -42,6 +42,7 @@ export const SETTINGS_DEFAULTS = {
 		backgroundExecution: false,
 		maxConcurrentTasks: 3,
 		contextForking: false,
+		customAgents: "off",
 	},
 	implementationGuidance: "medium",
 	allowImplementationDebugging: false,

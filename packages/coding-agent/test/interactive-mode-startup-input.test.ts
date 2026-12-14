@@ -1,3 +1,4 @@
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
@@ -37,6 +38,11 @@ type InteractiveModePrivate = {
 const interactiveModePrototype = InteractiveMode.prototype as unknown as InteractiveModePrivate;
 
 const controls = InteractiveMode.prototype as unknown as {
+	createBaseAutocompleteProvider(): AutocompleteProvider;
+	submitAgentsCommand(text: string): Promise<void>;
+	submitStreamingInput(text: string, behavior: "steer" | "followUp"): Promise<void>;
+	submitPendingInput(text: string): Promise<void>;
+	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	rejectBusySubmission(text: string): boolean;
 	handleFollowUp(this: SubmitContext): Promise<void>;
 };
@@ -58,6 +64,158 @@ function createSubmitContext(): SubmitContext {
 		pendingUserInputs: [],
 	};
 }
+
+describe("InteractiveMode /agents", () => {
+	const run = "/agents run global:reader @file";
+
+	function setup(enabled = true) {
+		const context = Object.assign(createSubmitContext(), {
+			showError: vi.fn(),
+			submitAgentsCommand: controls.submitAgentsCommand,
+			submitStreamingInput: controls.submitStreamingInput,
+			updatePendingMessagesDisplay: vi.fn(),
+			ui: { requestRender: vi.fn() },
+			compactionQueuedMessages: [] as { text: string; mode: "steer" | "followUp" }[],
+			rejectBusySubmission: controls.rejectBusySubmission,
+			isExtensionCommand: vi.fn((_text: string) => true),
+			queueCompactionMessage: vi.fn(),
+		});
+		Object.assign(context.session, {
+			classifySubagentCommand: (text: string) => (enabled && /^\/agents(?:\s|$)/u.test(text) ? "agents" : undefined),
+		});
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		return context;
+	}
+
+	it("rebuilds one native declaration with argument help and restores dormant commands", async () => {
+		let enabled = false;
+		const context = {
+			session: {
+				classifySubagentCommand: (text: string) => (enabled && text === "/agents" ? "agents" : undefined),
+				promptTemplates: [{ name: "agents", description: "template" }],
+				extensionRunner: {
+					getCommand: () => undefined,
+					getRegisteredCommands: () => [{ name: "alias", invocationName: "agents", description: "extension" }],
+				},
+			},
+			prefixAutocompleteDescription: (description: string) => description,
+			settingsManager: { getEnableSkillCommands: () => false },
+			skillCommands: new Map<string, string>(),
+			sessionManager: { getCwd: () => process.cwd() },
+			fdPath: null,
+		};
+		const suggestions = async () => {
+			const provider = controls.createBaseAutocompleteProvider.call(context);
+			const result = await provider.getSuggestions(["/agents"], 0, 7, { signal: new AbortController().signal });
+			return result?.items.filter((item) => item.value === "agents").map((item) => item.description);
+		};
+		expect(await suggestions()).toEqual(["template", "extension"]);
+		enabled = true;
+		expect(await suggestions()).toEqual([expect.stringMatching(/show .*run .*model .*thinking .*reset /)]);
+		enabled = false;
+		expect(await suggestions()).toEqual(["template", "extension"]);
+	});
+
+	it.each(["Enter", "followUp"])("dispatches directly and never queues via %s", async (key) => {
+		const context = setup();
+		const submit = async (text: string) => {
+			Object.assign(context.editor, { getText: () => ` ${text} ` });
+			if (key === "Enter") await context.defaultEditor.onSubmit?.(` ${text} `);
+			else await controls.handleFollowUp.call(context);
+		};
+		await submit(run);
+		expect(context.session.prompt).toHaveBeenCalledExactlyOnceWith(run);
+		for (const state of ["isCompacting", "isStreaming", "isBashRunning"] as const) {
+			context.session[state] = true;
+			await submit(run);
+			await submit("/agents reset global:reader");
+			context.session[state] = false;
+		}
+		Object.assign(context.session, { isManualSidetaskRunning: true, isStreaming: true });
+		await submit(run);
+		await submit("/sidetask status");
+		await submit("/agents");
+		await submit("/agents show global:reader");
+		expect(context.showError).toHaveBeenCalledTimes(8);
+		expect(vi.mocked(context.session.prompt).mock.calls).toEqual([
+			[run],
+			["/agents"],
+			["/agents show global:reader"],
+		]);
+		expect(context.editor.addToHistory).not.toHaveBeenCalled();
+		expect(context.isExtensionCommand).not.toHaveBeenCalled();
+		expect(context.queueCompactionMessage).not.toHaveBeenCalled();
+		expect(context.pendingUserInputs).toEqual([]);
+	});
+
+	it.each(["steer", "followUp"])("handles rejected %s expansion and accepts the next input", async (behavior) => {
+		const context = setup();
+		context.session.isStreaming = true;
+		vi.mocked(context.session.prompt).mockRejectedValueOnce(new Error("Cannot queue or expand /agents"));
+		for (const text of ["/alias", "ordinary"]) {
+			Object.assign(context.editor, { getText: () => text });
+			if (behavior === "steer") await context.defaultEditor.onSubmit?.(text);
+			else await controls.handleFollowUp.call(context);
+		}
+		expect(context.showError).toHaveBeenCalledExactlyOnceWith("Cannot queue or expand /agents");
+		expect(context.session.prompt).toHaveBeenCalledWith("/alias", { streamingBehavior: behavior });
+		expect(context.session.prompt).toHaveBeenCalledWith("ordinary", { streamingBehavior: behavior });
+		expect(context.editor.addToHistory).toHaveBeenCalledWith("/alias");
+		expect(context.pendingUserInputs).toEqual([]);
+	});
+
+	it("keeps stale pending and compaction input available for dequeue instead of executing it", async () => {
+		const context = setup();
+		context.compactionQueuedMessages.push({ text: "ordinary", mode: "followUp" });
+		await controls.submitPendingInput.call(context, run);
+		for (const willRetry of [true, false]) await controls.flushCompactionQueue.call(context, { willRetry });
+		expect(context.session.prompt).not.toHaveBeenCalled();
+		expect(context.showError).toHaveBeenCalledWith(expect.stringContaining("Dequeue"));
+		expect(context.compactionQueuedMessages).toEqual([
+			{ text: "ordinary", mode: "followUp" },
+			{ text: run, mode: "steer" },
+		]);
+	});
+
+	it.each([true, false])("stops at a newly native command during compaction drain (retry %s)", async (willRetry) => {
+		const context = setup(false);
+		const clearQueue = vi.fn();
+		Object.assign(context.session, { clearQueue });
+		context.isExtensionCommand.mockImplementation((text: string) => text === "/refresh");
+		vi.mocked(context.session.prompt).mockImplementationOnce(async () => {
+			Object.assign(context.session, {
+				classifySubagentCommand: (text: string) => (text === run ? "agents" : undefined),
+			});
+		});
+		context.compactionQueuedMessages.push(
+			{ text: "/refresh", mode: "steer" },
+			{ text: run, mode: "steer" },
+			{ text: "later", mode: "followUp" },
+		);
+		await controls.flushCompactionQueue.call(context, { willRetry });
+		expect(context.session.prompt).toHaveBeenCalledExactlyOnceWith("/refresh");
+		expect(clearQueue).not.toHaveBeenCalled();
+		expect(context.compactionQueuedMessages).toEqual([
+			{ text: run, mode: "steer" },
+			{ text: "later", mode: "followUp" },
+		]);
+	});
+
+	it("surfaces session conflicts without fallback and keeps disabled extension routing", async () => {
+		const native = setup();
+		vi.mocked(native.session.prompt).mockRejectedValueOnce(new Error("/agents conflicts"));
+		await native.defaultEditor.onSubmit?.(run);
+		expect(native.showError).toHaveBeenCalledWith("/agents conflicts");
+		expect(native.session.prompt).toHaveBeenCalledOnce();
+		expect(native.pendingUserInputs).toEqual([]);
+		const dormant = setup(false);
+		dormant.session.isCompacting = true;
+		await dormant.defaultEditor.onSubmit?.(run);
+		expect(dormant.isExtensionCommand).toHaveBeenCalledWith(run);
+		expect(dormant.session.prompt).toHaveBeenCalledExactlyOnceWith(run);
+		expect(dormant.editor.addToHistory).toHaveBeenCalledWith(run);
+	});
+});
 
 describe("InteractiveMode startup input", () => {
 	it("opens task commands locally even when streaming, compacting or manually busy", async () => {

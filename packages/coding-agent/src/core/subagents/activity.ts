@@ -1,8 +1,10 @@
+import { resolve } from "node:path";
 import { contentText } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "../agent-session.ts";
 import { estimateTokens } from "../compaction/index.ts";
 import type { AppendUsageHandler, UsageRecord } from "../extensions/index.ts";
 import type { SessionEntry } from "../session-manager.ts";
+import { resolveToCwd } from "../tools/path-utils.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals, getEntryUsage, type UsageTotals } from "../usage-totals.ts";
 import type { SubagentProfileName } from "./names.ts";
 
@@ -31,7 +33,7 @@ export interface ChildActivity {
 /** Pass the child's incurred usage to its immediate parent without adding it to model context. */
 export function recordChildUsage(
 	entries: SessionEntry[],
-	name: SubagentProfileName,
+	name: SubagentProfileName | "custom_agent",
 	appendUsage: AppendUsageHandler,
 	managed?: { totals?: UsageTotals; incomplete: boolean },
 ): void {
@@ -66,6 +68,61 @@ export function recordChildUsage(
 			managed.incomplete = true; // May already have committed. Never retry.
 		}
 	}
+}
+
+/** Private execution evidence, never reconstructed from mutable or bounded display history. */
+export function ledgerOnlyTrace(
+	cwd: string,
+	ledger: { path: string; absolute: string },
+	native: (name: string) => boolean,
+) {
+	// The artifact reader rechecks both spellings; the worker cwd itself may be an alias.
+	const targets = new Set([ledger.absolute, resolve(cwd, ledger.path)]);
+	const calls = new Map<string, { name: string; phase: "issued" | "running" | "done" }>();
+	let valid = true;
+	let wrote = false;
+	return {
+		record(event: AgentSessionEvent) {
+			if (!valid) return;
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				for (const block of event.message.content) {
+					if (block.type !== "toolCall") continue;
+					if (!block.id || calls.has(block.id)) valid = false;
+					calls.set(block.id, { name: block.name, phase: "issued" });
+				}
+				return;
+			}
+			if (event.type !== "tool_execution_start" && event.type !== "tool_execution_end") return;
+			const call = calls.get(event.toolCallId);
+			const name = event.toolName;
+			if (!call || call.name !== name || !native(name)) {
+				valid = false;
+				return;
+			}
+			if (event.type === "tool_execution_end") {
+				valid = call.phase === "running" && event.isError === false && event.durationMs !== undefined;
+				call.phase = "done";
+				return;
+			}
+			valid = call.phase === "issued";
+			call.phase = "running";
+			if (name === "write" || name === "edit") {
+				const args: unknown = event.args;
+				if (
+					!args ||
+					typeof args !== "object" ||
+					!("path" in args) ||
+					typeof args.path !== "string" ||
+					!targets.has(resolveToCwd(args.path, cwd))
+				)
+					valid = false;
+				wrote = true;
+			} else if (!["read", "grep", "find", "ls"].includes(name)) valid = false;
+		},
+		verified() {
+			return valid && wrote && [...calls.values()].every((call) => call.phase === "done");
+		},
+	};
 }
 
 /** Tracks child activity for progress and saved tool details, separately from the model-visible report. */

@@ -843,6 +843,14 @@ export class InteractiveMode {
 					: "[on|off|toggle|status|model|globalmodel|thinking|config|run <task>]",
 			});
 		}
+		const localAgents = this.session.classifySubagentCommand("/agents") === "agents";
+		if (localAgents) {
+			slashCommands.push({
+				name: "agents",
+				description: "List or manage custom agents",
+				argumentHint: "[show <id>|run <id> <task>|model <id>|thinking <id>|reset <id>]",
+			});
+		}
 		if (!this.session.extensionRunner.getCommand("subagents")) {
 			slashCommands.push({
 				name: "subagents",
@@ -853,7 +861,7 @@ export class InteractiveMode {
 
 		// Convert prompt templates to SlashCommand format for autocomplete
 		const templateCommands: SlashCommand[] = this.session.promptTemplates
-			.filter((cmd) => !localTasks || cmd.name !== "tasks")
+			.filter((cmd) => !(localTasks && cmd.name === "tasks") && !(localAgents && cmd.name === "agents"))
 			.map((cmd) => ({
 				name: cmd.name,
 				description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
@@ -864,7 +872,12 @@ export class InteractiveMode {
 		const builtinCommandNames = new Set(slashCommands.map((c) => c.name));
 		const extensionCommands: SlashCommand[] = this.session.extensionRunner
 			.getRegisteredCommands()
-			.filter((cmd) => !builtinCommandNames.has(cmd.name) && (!localTasks || cmd.invocationName !== "tasks"))
+			.filter(
+				(cmd) =>
+					!builtinCommandNames.has(cmd.name) &&
+					!(localTasks && cmd.invocationName === "tasks") &&
+					!(localAgents && cmd.invocationName === "agents"),
+			)
 			.map((cmd) => ({
 				name: cmd.invocationName,
 				description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
@@ -1342,7 +1355,7 @@ export class InteractiveMode {
 		while (true) {
 			const userInput = await this.getUserInput();
 			try {
-				await this.session.prompt(userInput);
+				await this.submitPendingInput(userInput);
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
@@ -3094,6 +3107,12 @@ export class InteractiveMode {
 			this.showError(message);
 		} else if (type === "warning") {
 			this.showWarning(message);
+		} else if (this.session.isManualSidetaskRunning) {
+			// Manual reports and launch receipts have no transcript copy. Keep them outside the mutable status line.
+			const text = message.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => (ch === "\n" ? ch : " "));
+			this.chatContainer.addChild(new Spacer(1));
+			this.chatContainer.addChild(new ThemedText(() => theme.fg("dim", text), 1, 0));
+			this.ui.requestRender();
 		} else {
 			this.showStatus(message);
 		}
@@ -3380,10 +3399,48 @@ export class InteractiveMode {
 		}
 	}
 
+	private async submitPendingInput(text: string): Promise<void> {
+		// Native commands bypass getUserInput. A queued one belongs to the previous runtime.
+		if (this.session.classifySubagentCommand(text) === "agents") {
+			this.compactionQueuedMessages.push({ text, mode: "steer" });
+			this.updatePendingMessagesDisplay();
+			this.showError("/agents became active. Dequeue the pending input and resubmit it directly.");
+			return;
+		}
+		await this.session.prompt(text);
+	}
+
+	private async submitStreamingInput(text: string, streamingBehavior: "steer" | "followUp"): Promise<void> {
+		this.editor.addToHistory?.(text);
+		this.editor.setText("");
+		try {
+			await this.session.prompt(text, { streamingBehavior });
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
+		this.updatePendingMessagesDisplay();
+		this.ui.requestRender();
+	}
+
+	private async submitAgentsCommand(text: string): Promise<void> {
+		const inspect = /^\/agents(?:\s+show\s+\S+)?$/u.test(text);
+		if (!inspect && (this.session.isStreaming || this.session.isCompacting || this.session.isBashRunning)) {
+			this.showError("Cannot queue /agents. Submit it when idle.");
+			return;
+		}
+		// Dispatch immediately, never through pending input or a streaming queue.
+		this.editor.setText("");
+		try {
+			await this.session.prompt(text);
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : "Unable to execute /agents.");
+		}
+	}
+
 	private rejectBusySubmission(text: string): boolean {
 		const command = this.session.classifySubagentCommand(text);
 		if (this.session.isManualSidetaskRunning && command !== "subagents") {
-			this.showError("Session busy with /sidetask. Wait for cleanup or abort.");
+			this.showError("Session busy with a manual subagent. Wait for cleanup or abort.");
 			return true;
 		}
 		if (command === "sidetask" && (this.session.isCompacting || this.session.isStreaming)) {
@@ -3402,7 +3459,14 @@ export class InteractiveMode {
 				this.openTasks(text);
 				return;
 			}
-			if (this.session.isManualSidetaskRunning && /^\/sidetask(?:\s+status)?$/u.test(text)) {
+			if (text.startsWith("/agents") && this.session.classifySubagentCommand(text) === "agents") {
+				return this.submitAgentsCommand(text);
+			}
+			if (
+				this.session.isManualSidetaskRunning &&
+				/^\/sidetask(?:\s+status)?$/u.test(text) &&
+				this.session.classifySubagentCommand(text) === "sidetask"
+			) {
 				this.editor.setText("");
 				await this.session.prompt(text);
 				return;
@@ -3574,12 +3638,7 @@ export class InteractiveMode {
 			// If streaming, use prompt() with steer behavior
 			// This handles extension commands (execute immediately), prompt template expansion, and queueing
 			if (this.session.isStreaming) {
-				this.editor.addToHistory?.(text);
-				this.editor.setText("");
-				await this.session.prompt(text, { streamingBehavior: "steer" });
-				this.updatePendingMessagesDisplay();
-				this.ui.requestRender();
-				return;
+				return this.submitStreamingInput(text, "steer");
 			}
 
 			// Normal message submission
@@ -4757,7 +4816,9 @@ export class InteractiveMode {
 
 	private async handleFollowUp(): Promise<void> {
 		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
-		if (this.session.classifySubagentCommand(text) === "tasks") {
+		const command = this.session.classifySubagentCommand(text);
+		if (command === "agents") return this.submitAgentsCommand(text);
+		if (command === "tasks") {
 			this.editor.setText("");
 			this.openTasks(text);
 			return;
@@ -4779,11 +4840,7 @@ export class InteractiveMode {
 		// Alt+Enter queues a follow-up message (waits until agent finishes)
 		// This handles extension commands (execute immediately), prompt template expansion, and queueing
 		if (this.session.isStreaming) {
-			this.editor.addToHistory?.(text);
-			this.editor.setText("");
-			await this.session.prompt(text, { streamingBehavior: "followUp" });
-			this.updatePendingMessagesDisplay();
-			this.ui.requestRender();
+			return this.submitStreamingInput(text, "followUp");
 		}
 		// If not streaming, Alt+Enter acts like regular Enter (trigger onSubmit)
 		else if (this.editor.onSubmit) {
@@ -5078,7 +5135,23 @@ export class InteractiveMode {
 			return;
 		}
 
+		const isNewCommand = ({ text }: CompactionQueuedMessage) =>
+			text.startsWith("/") && this.session.classifySubagentCommand(text) === "agents";
+		const advice = "/agents became active. Dequeue the pending input and resubmit it directly.";
+		if (this.compactionQueuedMessages.some(isNewCommand)) {
+			this.showError(advice);
+			return;
+		}
 		const queuedMessages = [...this.compactionQueuedMessages];
+		// An earlier extension command can reload the session during this drain. Preserve only
+		// the unsent suffix without clearing unrelated session input or replaying earlier commands.
+		const pauseForDequeue = (message: CompactionQueuedMessage) => {
+			if (!isNewCommand(message)) return false;
+			this.compactionQueuedMessages.unshift(...queuedMessages.slice(queuedMessages.indexOf(message)));
+			this.updatePendingMessagesDisplay();
+			this.showError(advice);
+			return true;
+		};
 		this.compactionQueuedMessages = [];
 		this.updatePendingMessagesDisplay();
 
@@ -5097,6 +5170,7 @@ export class InteractiveMode {
 			if (options?.willRetry) {
 				// When retry is pending, queue messages for the retry turn
 				for (const message of queuedMessages) {
+					if (pauseForDequeue(message)) return;
 					if (this.isExtensionCommand(message.text)) {
 						await this.session.prompt(message.text);
 					} else if (message.mode === "followUp") {
@@ -5114,6 +5188,7 @@ export class InteractiveMode {
 			if (firstPromptIndex === -1) {
 				// All extension commands - execute them all
 				for (const message of queuedMessages) {
+					if (pauseForDequeue(message)) return;
 					await this.session.prompt(message.text);
 				}
 				return;
@@ -5125,8 +5200,10 @@ export class InteractiveMode {
 			const rest = queuedMessages.slice(firstPromptIndex + 1);
 
 			for (const message of preCommands) {
+				if (pauseForDequeue(message)) return;
 				await this.session.prompt(message.text);
 			}
+			if (pauseForDequeue(firstPrompt)) return;
 
 			// Start a prompt when idle, or queue it into a run still finishing compaction.
 			const promptPromise = this.session
@@ -5137,6 +5214,7 @@ export class InteractiveMode {
 
 			// Queue remaining messages
 			for (const message of rest) {
+				if (pauseForDequeue(message)) return;
 				if (this.isExtensionCommand(message.text)) {
 					await this.session.prompt(message.text);
 				} else if (message.mode === "followUp") {
@@ -5631,7 +5709,7 @@ export class InteractiveMode {
 				this.autoTrustOnReloadCwd = undefined;
 				return false;
 			}
-			trustStore.set(cwd, true);
+			trustStore.setAutomatic(cwd, true);
 			this.autoTrustOnReloadCwd = undefined;
 			return true;
 		} catch (error) {

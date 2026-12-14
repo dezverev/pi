@@ -231,13 +231,13 @@ export async function loadSubagentProfile(
 }
 
 // Deliberately not DefaultResourceLoader: even a disabled extension list can involve package discovery.
-function sidetaskResources(agentDir: string, instructions?: string): ResourceLoader {
+export function researchResources(instructions?: string, sidetaskDir?: string): ResourceLoader {
 	const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
-	const system = join(agentDir, "SYSTEM.md");
-	const append = join(agentDir, "APPEND_SYSTEM.md");
-	const prompt = existsSync(system) ? readFileSync(system, "utf8") : undefined;
-	const extra = existsSync(append) ? [readFileSync(append, "utf8")] : [];
-	const agentsFiles = loadProfileContext(agentDir);
+	const system = join(sidetaskDir ?? "", "SYSTEM.md");
+	const append = join(sidetaskDir ?? "", "APPEND_SYSTEM.md");
+	const prompt = sidetaskDir && existsSync(system) ? readFileSync(system, "utf8") : undefined;
+	const extra = sidetaskDir && existsSync(append) ? [readFileSync(append, "utf8")] : [];
+	const agentsFiles = sidetaskDir ? loadProfileContext(sidetaskDir) : [];
 	return {
 		getExtensions: () => extensions,
 		getSkills: () => ({ skills: [], diagnostics: [] }),
@@ -267,7 +267,7 @@ async function loadSidetaskServices(options: SidetaskProfileOptions, settingsMan
 	options.signal?.throwIfAborted();
 	checkProfileErrors(settingsManager);
 	const agentDir = profileDir(options);
-	const resourceLoader = sidetaskResources(agentDir, options.instructions);
+	const resourceLoader = researchResources(options.instructions, agentDir);
 	const modelRuntime = options.issuingRuntime ?? (await createRoleRuntime(options));
 	options.signal?.throwIfAborted();
 	checkProfileErrors(settingsManager, [modelRuntime.getError()]);

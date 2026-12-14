@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -35,6 +35,14 @@ describe("implementation artifact paths", () => {
 		await expect(artifacts.ledger.read()).resolves.toBeUndefined();
 	});
 
+	test("refuses an implementation ledger sharing an inode with a workspace file", async () => {
+		const artifacts = await resolveImplementationArtifacts(cwd, doc);
+		mkdirSync(join(cwd, IMPLEMENTATION_DOC_ROOT, "ledgers", "nested"), { recursive: true });
+		writeFileSync(join(cwd, "source.ts"), "unrelated");
+		linkSync(join(cwd, "source.ts"), artifacts.ledger.absolute);
+		await expect(artifacts.ledger.read()).rejects.toThrow("hard links");
+	});
+
 	test("rejects absolute, non-Markdown, out-of-tree, and ledger paths", async () => {
 		for (const invalid of [join(cwd, doc), `${IMPLEMENTATION_DOC_ROOT}/design.txt`, "../other.md", ledger]) {
 			await expect(resolveImplementationArtifacts(cwd, invalid)).rejects.toThrow("repo-relative Markdown");
@@ -61,6 +69,17 @@ describe("implementation artifact paths", () => {
 		symlinkSync(unrelated, join(cwd, IMPLEMENTATION_DOC_ROOT, "ledgers"), "junction");
 		await expect(resolveImplementationArtifacts(cwd, doc)).rejects.toThrow("must not redirect");
 	});
+});
+
+test.each([false, true])("worker write scope follows the approved piece (debugging: %s)", (debugging) => {
+	const worker = getImplementationInstructions(debugging);
+	expect(worker).not.toContain("Never write outside the repository");
+	expect(worker).toContain("explicitly authorize edits in another repository or directory");
+	expect(worker).toContain("A path mentioned for reference is not write permission");
+	expect(worker).toContain("Keep the design read-only and the ledger in the launch repository");
+	expect(worker).toContain("temporary files and directories outside the repository without separate approval");
+	expect(worker).toContain("clean them up even on failure");
+	expect(worker).toContain("change machine/user config, or mutate Git");
 });
 
 describe("implementation debugging policy", () => {
@@ -161,6 +180,7 @@ describe("implementation confidence evidence", () => {
 
 	test.each([
 		["## Status\n\n## Confidence\n85%", "status-value-invalid"],
+		["## Status\nneeds-decomposition\n## Confidence\n85%\n20%", "confidence-value-format"],
 		["## Status\n\nDone\ncompleted\n## Confidence\n85%", "status-value-invalid"],
 		["## Status\n\ncompleted\nextra\n## Confidence\n85%", "status-extra-content"],
 		["## Status\n\ncompleted\n## Summary\nDone.\n## Confidence\n85%", "confidence-not-after-status"],

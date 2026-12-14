@@ -60,6 +60,8 @@ const DEFAULT_PROJECT_TRUST_BY_LABEL = new Map(
 	Object.entries(DEFAULT_PROJECT_TRUST_LABELS).map(([value, label]) => [label, value as DefaultProjectTrust]),
 );
 
+type CustomAgentScope = SubagentExecutionSnapshot["tasks"]["customAgents"];
+
 export interface SettingsConfig {
 	autoCompact: boolean;
 	defaultModel: string;
@@ -79,6 +81,7 @@ export interface SettingsConfig {
 		sidetask?: boolean;
 		backgroundExecution?: boolean;
 		contextForking?: boolean;
+		customAgents?: CustomAgentScope;
 		message: string;
 	};
 	implementationGuidance: ImplementationGuidance;
@@ -134,7 +137,8 @@ export interface SettingsCallbacks {
 			| number
 			| boolean
 			| { backgroundExecution: boolean }
-			| { contextForking: boolean },
+			| { contextForking: boolean }
+			| { customAgents: CustomAgentScope },
 	) => Promise<SettingsConfig["subagentExecution"]>;
 	onImplementationGuidanceChange: (guidance: ImplementationGuidance) => void;
 	onAllowImplementationDebuggingChange: (enabled: boolean) => void;
@@ -511,6 +515,7 @@ export class SettingsSelectorComponent extends Container {
 		const currentModelKey = config.currentModel ? modelSettingKey(config.currentModel) : undefined;
 
 		const executionItems: SettingItem[] = [];
+		const customNotice = "Project agents require a trusted project. File reads are not confined to the cwd.";
 		let execution = config.subagentExecution;
 		let savingExecution = false;
 		if (execution) {
@@ -521,6 +526,14 @@ export class SettingsSelectorComponent extends Container {
 				currentValue: execution.mode,
 				values: ["legacy", "managed"],
 			});
+			if (execution.customAgents !== undefined)
+				executionItems.push({
+					id: "custom-agents",
+					label: "Custom agents",
+					description: `${customNotice} ${execution.message}`,
+					currentValue: execution.customAgents,
+					values: ["off", "global", "global-and-project"],
+				});
 			if (execution.sidetask !== undefined)
 				executionItems.push({
 					id: "use-sidetask",
@@ -1010,6 +1023,7 @@ export class SettingsSelectorComponent extends Container {
 					case "skill-commands":
 						callbacks.onEnableSkillCommandsChange(newValue === "true");
 						break;
+					case "custom-agents":
 					case "context-forking":
 					case "background-execution":
 					case "use-sidetask":
@@ -1027,7 +1041,9 @@ export class SettingsSelectorComponent extends Container {
 										? String(execution.sidetask)
 										: id === "max-concurrent-tasks"
 											? String(execution.maxConcurrentTasks)
-											: execution.mode,
+											: id === "custom-agents"
+												? String(execution.customAgents)
+												: execution.mode,
 						);
 						if (savingExecution) break;
 						savingExecution = true;
@@ -1041,13 +1057,20 @@ export class SettingsSelectorComponent extends Container {
 											? newValue === "true"
 											: id === "max-concurrent-tasks"
 												? Number(newValue)
-												: (newValue as SubagentExecutionSnapshot["mode"]),
+												: id === "custom-agents"
+													? { customAgents: newValue as CustomAgentScope }
+													: (newValue as SubagentExecutionSnapshot["mode"]),
 							)
 							.then((saved) => {
 								savingExecution = false;
 								if (!saved) return;
 								execution = saved;
 								for (const item of executionItems) {
+									if (item.id === "custom-agents") {
+										item.currentValue = String(saved.customAgents);
+										item.description = `${customNotice} ${saved.message}`;
+										continue;
+									}
 									const limit = item.id === "max-concurrent-tasks";
 									item.currentValue =
 										item.id === "context-forking"

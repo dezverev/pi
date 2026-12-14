@@ -15,6 +15,7 @@
 
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
@@ -32,7 +33,13 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@earendil-works/pi-ai";
+import {
+	contentText,
+	getCurrentSystemMessage,
+	getCurrentTools,
+	retryDelayMs,
+	type ToolCall,
+} from "@earendil-works/pi-ai";
 import type {
 	AssistantMessage,
 	AuthResult,
@@ -58,7 +65,12 @@ import {
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
-import { bindInheritedSource, bindTaskTransport, isCodemodeExecutor } from "../extensions/codemode/identity.ts";
+import {
+	bindInheritedSource,
+	bindTaskTransport,
+	isCodemodeExecutor,
+	takeScriptInput,
+} from "../extensions/codemode/identity.ts";
 import { showSubagentModelPicker } from "../modes/interactive/components/subagent-model-selector.ts";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
@@ -146,13 +158,16 @@ import {
 	type SettingsManager,
 	type SubagentExecutionSnapshot,
 } from "./settings-manager.ts";
-import type { SlashCommandInfo } from "./slash-commands.ts";
+import { BUILTIN_SLASH_COMMANDS, type SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
 import type { ChildEnvironment } from "./subagents/child.ts";
+import { editCustomAgent, inspectCustomAgents } from "./subagents/custom-command.ts";
+import type { AuthorizeCustomAgentProject, CustomAgentGeneration } from "./subagents/custom-generation.ts";
+import type { CustomAgentPermissions, CustomIssuerSession } from "./subagents/custom-issuer.ts";
 import type { ForegroundDispatch } from "./subagents/foreground.ts";
 import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goal.ts";
 import { reserveImplementation } from "./subagents/implementation.ts";
-import { createForegroundDispatch, loadManaged } from "./subagents/load-managed.ts";
+import { createForegroundDispatch, loadCustomGeneration, loadManaged } from "./subagents/load-managed.ts";
 import {
 	parseSubagentCommand,
 	type SubagentProfileName,
@@ -185,7 +200,7 @@ import {
 	normalizeBuildSystemPromptOptions,
 } from "./system-prompt.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
-import { createAllToolDefinitions } from "./tools/index.ts";
+import { allToolNames, createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
 import {
@@ -204,6 +219,7 @@ import {
  */
 const runtimeStreamFunctions = new WeakMap<StreamFn, ModelRuntime>();
 const IMPLEMENTATION_MODE_ENTRY = "implementationsubagent-mode-state";
+const agentsCommand = /^\s*\/agents(?:\s|$)/u;
 
 /** Mark `streamFn` as resolving auth through `modelRuntime` on its own. */
 export function markRuntimeStreamFunction(streamFn: StreamFn, modelRuntime: ModelRuntime): void {
@@ -246,7 +262,7 @@ type WithParentToolCallId<E> = E extends {
 
 /** Only opaque identifiers and host-owned metadata cross the subscriber boundary. */
 type TaskStateEvent = Readonly<
-	Pick<TaskStatus, "id" | "role" | "sequence" | "required" | "detached"> & {
+	Pick<TaskStatus, "id" | "role" | "agent" | "sequence" | "required" | "detached"> & {
 		type: "task_state";
 		owner: string;
 		state: TaskStatus["state"] | "launch_failed";
@@ -318,6 +334,9 @@ export type SubagentHost = "interactive" | "rpc" | "print" | "json" | "sdk" | "s
 
 export interface AgentSessionConfig {
 	subagentHost?: SubagentHost;
+	authorizeCustomAgentProject?: AuthorizeCustomAgentProject;
+	/** @internal SDK stream ownership and read-only lookup. */
+	customIssuer?: CustomIssuerSession;
 	workerTaskContext?: TaskContext;
 	agent: Agent;
 	sessionManager: SessionManager;
@@ -475,6 +494,10 @@ export class AgentSession {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
 	private readonly _subagentHost: SubagentHost;
+	readonly #authorizeCustomAgentProject?: AuthorizeCustomAgentProject;
+	#customAgents?: CustomAgentGeneration;
+	readonly #projectCalls = new WeakMap<object, { signal: AbortSignal; current: () => boolean }>();
+	readonly #customIssuer?: CustomIssuerSession;
 	private readonly workerTaskContext?: TaskContext;
 	private _effectiveSubagentExecution: SubagentExecutionSnapshot;
 	private _taskManager?: SubagentTaskManager;
@@ -515,6 +538,8 @@ export class AgentSession {
 	private _deferredTaskTurn?: AssistantMessage;
 	private _movementLease?: SessionMovementLease;
 	private _ownerEpoch = 0;
+	private _customEditEpoch = 0;
+	private _customEditController?: AbortController;
 	private _transitioning = false;
 	private _disposed = false;
 	private _shutdown?: Promise<void>;
@@ -590,7 +615,12 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _manualSidetask?: AbortController;
+	#manualCustom?: { assistant: AssistantMessage; lookup: CustomIssuerSession["lookup"] };
 	private _inheritedScripts?: WeakMap<AssistantMessage, Set<string>>;
+	private readonly _customScripts = new WeakMap<
+		object,
+		{ assistant: AssistantMessage; id: string; current(commit?: boolean): boolean }
+	>();
 	private _manualFork?: { assistant?: AssistantMessage; issued: IssuedContext };
 	private _queueInputsInFlight = 0;
 	private _promptPreflightCount = 0;
@@ -709,6 +739,8 @@ export class AgentSession {
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
 		this._subagentHost = config.subagentHost ?? "sdk";
+		this.#authorizeCustomAgentProject = config.authorizeCustomAgentProject;
+		this.#customIssuer = config.customIssuer;
 		if (this._subagentHost === "worker") this.workerTaskContext = config.workerTaskContext;
 		this._effectiveSubagentExecution =
 			this.subagentHost === "worker"
@@ -748,13 +780,84 @@ export class AgentSession {
 			this._movementLease = this.sessionManager.acquireMovementLease(this._projectionChanged);
 		}
 		try {
+			this.#customAgents = this.#discoverCustomAgents(this._effectiveSubagentExecution);
 			this._initializeRuntime();
 		} catch (error) {
+			const failed = this.#customAgents;
+			this.#customAgents = undefined;
+			failed?.dispose();
 			this._movementLease?.release();
 			void this._taskManager?.shutdown();
 			this._disconnectFromAgent();
 			throw error;
 		}
+	}
+
+	#discoverCustomAgents(snapshot: SubagentExecutionSnapshot): CustomAgentGeneration | undefined {
+		if (this._subagentHost === "worker" || snapshot.mode !== "managed" || snapshot.tasks.customAgents === "off") {
+			return;
+		}
+		return loadCustomGeneration().createCustomAgentGeneration({
+			snapshot,
+			agentDir: this._subagentAgentDir,
+			cwd: this._cwd,
+			authorizeProject: this.#authorizeCustomAgentProject,
+			isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
+			projectTrustSignal: this.settingsManager.projectTrustSignal,
+			reservedNames: [
+				...allToolNames,
+				...BUILTIN_SLASH_COMMANDS.map(({ name }) => name),
+				"debug",
+				"sidetask",
+				"subagents",
+				"tasks",
+				"codemode",
+				"custom-agent",
+				...["start", "status", "wait", "result", "cancel"].flatMap((action) => [
+					`task_${action}`,
+					`task-${action}`,
+				]),
+			],
+		});
+	}
+
+	private _customNativeCallable() {
+		const registration = this._baseToolDefinitions;
+		const callable = this.getCallableToolNames();
+		const permitted = new Set(applyToolModifiers(callable, this._defaultToolModifiers));
+		return callable.filter(
+			(name) =>
+				permitted.has(name) && registration.has(name) && this.getToolDefinition(name) === registration.get(name),
+		);
+	}
+
+	private _directCustomStart(): boolean {
+		return (
+			!!this._taskLaunchAvailable &&
+			["custom_agent", "task_start"].every(
+				(name) => this.getActiveToolNames().includes(name) && !this._hiddenDeclarations.has(name),
+			)
+		);
+	}
+
+	/** @internal Capture before provider hooks can change the active loadout. */
+	captureCustomAgentPermissions(): CustomAgentPermissions {
+		return {
+			nativeCallable: this._customNativeCallable(),
+			direct: this.getActiveToolNames().includes("custom_agent") && !this._hiddenDeclarations.has("custom_agent"),
+			directStart: this._directCustomStart(),
+		};
+	}
+
+	/** @internal Only exact SDK results from this owner can identify a custom call. */
+	getCustomAgentIssue(assistant: AssistantMessage, callId: string) {
+		if (!this.#customAgents || this._reloadState !== "ready" || this._shutdownDrain || this._disposed) return;
+		return this.#customIssuer?.lookup(assistant, callId);
+	}
+
+	listCustomAgents(): ReturnType<CustomAgentGeneration["list"]> {
+		if (this._reloadState === "ready" && this.#customAgents) return this.#customAgents.list();
+		return { summaries: [], diagnostics: [] };
 	}
 
 	private _projectionChanged = () => {
@@ -764,6 +867,10 @@ export class AgentSession {
 
 	private _newTaskManager(snapshot: SubagentExecutionSnapshot): SubagentTaskManager {
 		const { SubagentTaskManager } = loadManaged();
+		this.#customIssuer?.rotate(
+			this._subagentHost !== "worker" && snapshot.tasks.customAgents !== "off",
+			() => this.#customAgents,
+		);
 		this._requestProvenance?.invalidate();
 		this._requestProvenance =
 			snapshot.tasks.sidetask || snapshot.tasks.backgroundExecution
@@ -786,6 +893,7 @@ export class AgentSession {
 				owner: manager.owner.namespace,
 				id,
 				role,
+				...(status.agent && { agent: status.agent }),
 				sequence,
 				required,
 				detached,
@@ -850,16 +958,24 @@ export class AgentSession {
 		)
 			return;
 		const notices = [];
-		for (const { id, role, required, state } of inbox.values()) {
+		for (const { id, role, agent, required, state } of inbox.values()) {
 			// An evicted report may already have been acknowledged and is no longer retrievable.
 			if (state !== "launch_failed" && manager.status(id)?.acknowledged !== false) continue;
 			notices.push({
 				id,
 				role,
+				agent: agent?.startsWith("project:") && !this.#customAgents?.lookup(agent) ? undefined : agent,
 				required,
 				status: state,
 				retrieval: state === "launch_failed" ? "unavailable" : "task_result",
 			});
+		}
+		// A later lookup can revoke the grant after earlier notices were collected.
+		// Withhold every project identity in that batch, not its outstanding obligations.
+		if (notices.some((notice) => notice.agent?.startsWith("project:")) && this.#customAgents?.projectSignal.aborted) {
+			for (const notice of notices) {
+				if (notice.agent?.startsWith("project:")) notice.agent = undefined;
+			}
 		}
 		if (notices.length)
 			this._appendCustomMessage(
@@ -1052,13 +1168,14 @@ export class AgentSession {
 	 * happens here instead of in wrappers.
 	 */
 	private _installAgentToolHooks(): void {
-		this.agent.beforeToolCall = (context) => this._beforeToolCall(context);
+		this.agent.beforeToolCall = (context, signal) => this._beforeToolCall(context, signal);
 		this.agent.afterToolCall = (context) => this._afterToolCall(context);
 	}
 
 	private _issueTaskCall(
 		context: BeforeToolCallContext | Pick<BeforeToolCallContext, "assistantMessage" | "toolCall">,
 		parentId?: string,
+		scriptInput?: object,
 	): boolean {
 		const tools = this._taskTools;
 		const batches = this._taskBatches;
@@ -1075,7 +1192,8 @@ export class AgentSession {
 		if (parentId !== undefined) {
 			const key = batch.get(parentId);
 			if (!key?.nested || !key.authorized || key.closed) throw new Error("Unsupported nested task call");
-			tools.issue(key, context);
+			const script = scriptInput && this._customScripts.get(scriptInput);
+			tools.issue(key, context, script);
 		} else {
 			if (
 				batch.has(toolCall.id) ||
@@ -1102,10 +1220,26 @@ export class AgentSession {
 		return control;
 	}
 
+	// Keep the original project identity across mutable hooks, including after the worker has settled.
+	#bindProjectCall(call: object, agent: string, signal?: AbortSignal) {
+		if (!agent.startsWith("project:")) return;
+		const generation = this.#customAgents;
+		const entry = generation?.lookup(agent);
+		if (!generation || !entry) throw new Error("Custom agent unavailable.");
+		const grant = {
+			signal: signal ? AbortSignal.any([signal, generation.projectSignal]) : generation.projectSignal,
+			current: () => generation === this.#customAgents && generation.lookup(agent) === entry,
+		};
+		this.#projectCalls.set(call, grant);
+		return grant;
+	}
+
 	/** `tool_call` handlers. `parentToolCallId` is set for calls another tool made. */
 	private async _beforeToolCall(
 		context: BeforeToolCallContext,
+		signal?: AbortSignal,
 		parentToolCallId?: string,
+		scriptInput?: object,
 	): Promise<BeforeToolCallResult | undefined> {
 		const { toolCall, args, assistantMessage } = context;
 		if (this._inheritedScripts) {
@@ -1124,38 +1258,92 @@ export class AgentSession {
 				)
 					throw new Error(`Unauthorized nested sidetask ${args.contextMode}`);
 			}
+		}
+		let authorizeCustom: (() => void) | undefined;
+		const inherited = !this._taskTools && this._inheritedScripts;
+		const custom = this._baseToolsOverride ? undefined : this._baseToolDefinitions.get("custom_agent");
+		if (
+			(inherited || custom) &&
+			parentToolCallId === undefined &&
+			toolCall.name === "codemode" &&
+			args &&
+			typeof args === "object"
+		) {
+			const executor = this.getToolDefinition(toolCall.name)?.execute;
+			const original = toolCall.arguments.code;
+			const id = toolCall.id;
 			if (
-				!this._taskTools &&
-				parentToolCallId === undefined &&
-				toolCall.name === "codemode" &&
-				args &&
-				typeof args === "object"
+				executor &&
+				isCodemodeExecutor(executor) &&
+				assistantMessage.content.filter((b) => b.type === "toolCall" && b.id === id).length === 1
 			) {
-				const executor = this.getToolDefinition(toolCall.name)?.execute;
-				const original = toolCall.arguments.code;
-				const id = toolCall.id;
-				if (
-					executor &&
-					isCodemodeExecutor(executor) &&
-					assistantMessage.content.filter((b) => b.type === "toolCall" && b.id === id).length === 1
-				) {
-					const scripts = this._inheritedScripts.get(assistantMessage) ?? new Set<string>();
-					this._inheritedScripts.set(assistantMessage, scripts);
-					bindInheritedSource(args, (outerId, source) => {
-						if (outerId === id && source === original && toolCall.arguments.code === original) scripts.add(id);
-					});
-				}
+				const issue = custom && this.getCustomAgentIssue(assistantMessage, id);
+				const description = custom?.description;
+				const current = (commit = false) =>
+					issue?.call.name === "codemode" &&
+					(commit ? issue.committing() : issue.active()) &&
+					!signal?.aborted &&
+					toolCall.name === "codemode" &&
+					toolCall.id === id &&
+					this.getToolDefinition("codemode")?.execute === executor &&
+					!this._hiddenDeclarations.has("codemode") &&
+					this.getActiveToolNames().includes("codemode") &&
+					this.getToolDefinition("custom_agent") === custom &&
+					this.getCallableToolNames().includes("custom_agent") &&
+					isDeepStrictEqual(issue.call.arguments, toolCall.arguments) &&
+					isDeepStrictEqual(issue.call.arguments, args);
+				let allowed = false;
+				if (current())
+					authorizeCustom = () => {
+						allowed = current();
+					};
+				bindInheritedSource(args, (outerId, source, execution) => {
+					if (issue && (!issue.active() || signal?.aborted)) throw new Error("Expired custom agent authorization");
+					if (outerId !== id || source !== original || toolCall.arguments.code !== original) return;
+					if (inherited) {
+						const scripts = inherited.get(assistantMessage) ?? new Set<string>();
+						inherited.set(assistantMessage, scripts);
+						scripts.add(id);
+					}
+					if (allowed && current()) {
+						const batch = this._taskBatches?.get(assistantMessage)?.get(id);
+						this._customScripts.set(execution, {
+							assistant: assistantMessage,
+							id,
+							current: (commit = false) =>
+								(!batch || (batch.nested && batch.authorized && batch.closed === commit)) && current(commit),
+						});
+					}
+					if (custom)
+						return () => {
+							this.#customAgents?.list();
+							return current() && custom.description === description;
+						};
+				});
 			}
 		}
-		this._foreground?.issue(context);
-		const control = this._issueTaskCall(context, parentToolCallId);
+		if (toolCall.name === "custom_agent" && custom && this.getToolDefinition(toolCall.name) === custom) {
+			const script = scriptInput && this._customScripts.get(scriptInput);
+			if (
+				parentToolCallId === undefined
+					? this.#manualCustom?.assistant !== assistantMessage && this._hiddenDeclarations.has(toolCall.name)
+					: !script || script.id !== parentToolCallId || script.assistant !== assistantMessage
+			)
+				throw new Error("Unauthorized custom agent call");
+			authorizeCustom = this._foreground?.issueCustom(context, signal, script);
+			if (authorizeCustom && !this.#projectCalls.has(toolCall))
+				this.#bindProjectCall(toolCall, (args as { agent: string }).agent, signal);
+		} else this._foreground?.issue(context);
+		const control = this._issueTaskCall(context, parentToolCallId, scriptInput);
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
+			authorizeCustom?.();
 			return undefined;
 		}
 
+		const grant = this.#projectCalls.get(toolCall);
 		try {
-			return await runner.emitToolCall(
+			const decision = await runner.emitToolCall(
 				{
 					type: "tool_call",
 					toolName: toolCall.name,
@@ -1163,9 +1351,18 @@ export class AgentSession {
 					...(parentToolCallId ? { parentToolCallId } : {}),
 					input: args as Record<string, unknown>,
 				},
-				control,
+				control || !!authorizeCustom,
+				grant?.signal,
 			);
+			if (grant && !grant.current()) throw new Error("Custom agent unavailable.");
+			if (!decision?.block) authorizeCustom?.();
+			else if (grant) this.#projectCalls.delete(toolCall);
+			return decision;
 		} catch (err) {
+			if (grant) {
+				this.#projectCalls.delete(toolCall);
+				if (!grant.current()) throw new Error("Custom agent unavailable.");
+			}
 			if (err instanceof Error) {
 				throw err;
 			}
@@ -1182,14 +1379,24 @@ export class AgentSession {
 		const tools = this._taskTools;
 		const key = this._taskBatches?.get(assistantMessage)?.get(parentToolCallId ?? toolCall.id);
 		if (parentToolCallId === undefined) this._inheritedScripts?.get(assistantMessage)?.delete(toolCall.id);
-		if (key && parentToolCallId === undefined) key.closed = true;
+		if (key && parentToolCallId === undefined) {
+			key.closed = true;
+			if (key.nested) tools?.captureExport(key, context.result.content);
+		}
+		const grant = this.#projectCalls.get(toolCall);
+		if (grant) this.#projectCalls.delete(toolCall);
 		try {
-			const filtered = await this._filterToolResult(context, parentToolCallId, !!key);
-			if (key && (!key.nested || parentToolCallId !== undefined))
-				tools?.after(key, toolCall.id, {
+			if (grant && !grant.current()) throw new Error("Custom agent unavailable.");
+			const filtered = await this._filterToolResult(context, parentToolCallId, !!key, grant?.signal);
+			if (grant && !grant.current()) throw new Error("Custom agent unavailable.");
+			if (key && (!key.nested || parentToolCallId !== undefined)) {
+				const result = {
 					content: filtered?.content ?? context.result.content,
 					isError: context.isError || filtered?.isError,
-				});
+				};
+				tools?.after(key, toolCall.id, result);
+				if (key.nested && key.authorized) tools?.recordScriptWork(key, toolCall.name, result);
+			}
 			// The private script bridge reads the checked block. Never send its token or report
 			// through nested execution previews (including the recorder's error excerpt).
 			if (
@@ -1205,7 +1412,8 @@ export class AgentSession {
 			}
 			return filtered;
 		} catch (error) {
-			if (key) tools?.rollback(key);
+			if (key) tools?.filterFailed(key);
+			if (grant && !grant.current()) throw new Error("Custom agent unavailable.");
 			throw error;
 		}
 	}
@@ -1281,8 +1489,9 @@ export class AgentSession {
 			isolateToolCalls: () => this.agent.isolateToolCalls,
 			getTools: () => this._getCallableTools(),
 			isSequential: () => this.agent.toolExecution === "sequential",
-			runToolCall: (toolCall, parentId, signal, onUpdate) => {
-				const assistantMessage = this._findLastAssistantMessage();
+			runToolCall: (toolCall, parentId, signal, onUpdate, script) => {
+				const assistantMessage =
+					(script && this._customScripts.get(script)?.assistant) ?? this._findLastAssistantMessage();
 				if (!assistantMessage) {
 					return Promise.resolve({
 						toolCall,
@@ -1295,7 +1504,7 @@ export class AgentSession {
 					assistantMessage,
 					context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
 					onInvalidToolCall: this._taskTools ? (context) => this._issueTaskCall(context, parentId) : undefined,
-					beforeToolCall: (context) => this._beforeToolCall(context, parentId),
+					beforeToolCall: (context) => this._beforeToolCall(context, signal, parentId, script),
 					afterToolCall: (context) => this._afterToolCall(context, parentId),
 					signal,
 					onUpdate,
@@ -1306,7 +1515,11 @@ export class AgentSession {
 				this._emit(event);
 			},
 		});
-		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
+		const script =
+			(name === "custom_agent" || name === "task_start") && args && typeof args === "object"
+				? takeScriptInput(args)
+				: undefined;
+		return this._nestedToolCalls.execute(parentToolCallId, name, args, options, script);
 	}
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
@@ -1490,6 +1703,7 @@ export class AgentSession {
 	private _installAgentBoundaryHooks(): void {
 		const previousFinishTurn = this.agent.finishTurn;
 		this.agent.finishTurn = async (turn, signal) => {
+			this.#customIssuer?.closeTurn(turn.message);
 			this._boundaryDispatchedMessages.add(turn.message);
 			const batch = this._taskBatches?.get(turn.message);
 			const { toolBatch, message } = turn;
@@ -1524,7 +1738,7 @@ export class AgentSession {
 					const summary = tools.lastBatch !== previousBatch ? tools.lastBatch : undefined;
 					const evidence =
 						!!projection &&
-						turn.toolResults.some((r) => !batch?.has(r.toolCallId)) &&
+						turn.toolResults.length > 0 &&
 						tools.independentEvidence(turn, batch, this._entryIdsByMessage, projection);
 					const poll = tools.poll(summary, evidence);
 					// Truncation or a permission stop can bypass tool hooks entirely. Respect
@@ -1837,7 +2051,10 @@ export class AgentSession {
 		}
 
 		// A failed append or listener can bypass finishTurn altogether.
-		if (event.type === "agent_end" && this._pendingTaskTurn) this._rollbackPendingTaskTurn();
+		if (event.type === "agent_end") {
+			this.#customIssuer?.closeTurn();
+			if (this._pendingTaskTurn) this._rollbackPendingTaskTurn();
+		}
 		const taskKey =
 			this._pendingTaskTurn && event.type === "message_end" && event.message.role === "toolResult"
 				? this._taskBatches?.get(this._pendingTaskTurn)?.get(event.message.toolCallId)
@@ -2125,6 +2342,9 @@ export class AgentSession {
 		if (!this._movementLease) return this.abort();
 		const done = Promise.withResolvers<void>();
 		this._shutdownDrain = done.promise;
+		this.#customIssuer?.rotate(false);
+		this.#customAgents?.dispose();
+		this.#customAgents = undefined;
 		// Input hooks precede isStreaming. Don't change ordinary idle semantics or wait on slash
 		// commands, which can themselves initiate session replacement.
 		const preflight = this._promptPreflightCount
@@ -2488,13 +2708,14 @@ export class AgentSession {
 					"Cannot remove controls needed for required task delivery. Wait or abort the run.",
 				);
 			}
-			const roles = this._taskTools.eligibleRoles(new Set([...active].filter(reachable)));
+			const eligible = this._taskTools.eligibleRoles(new Set([...active].filter(reachable)));
+			const roles = eligible.filter((role) => role !== "custom_agent" || !hidden.has(role));
 			if (!controls || !roles.length) hidden.add("task_start");
 			else
 				declared = declared.map((tool) =>
 					tool.name === "task_start" ? this._taskTools!.launcher(tool, roles) : tool,
 				);
-			this._taskLaunchAvailable = controls && roles.length > 0 && !!reachable("task_start");
+			this._taskLaunchAvailable = controls && eligible.length > 0 && !!reachable("task_start");
 		}
 		this._hiddenDeclarations = hidden;
 		this.agent.state.tools = declared;
@@ -2650,12 +2871,24 @@ export class AgentSession {
 		const previousTransformContext = this.agent.transformContext;
 		this.agent.transformContext = async (messages, signal) => {
 			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
+			// A transcript can contain declarations from an older (or just revoked) catalog.
+			this.#customAgents?.list();
+			const custom = this._nativeLoadout.hasCustomSelection;
+			const current = custom && this.agent.state.tools.find((tool) => tool.name === "custom_agent");
+			const script = custom && this.agent.state.tools.find((tool) => tool.name === "codemode");
 			const hidden = this._hiddenDeclarations;
-			if (hidden.size === 0) return transformed;
+			if (hidden.size === 0 && !custom) return transformed;
 			return transformed.map((message) => {
 				if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
 				const { toolsAdded, toolsRemoved, ...rest } = message;
-				const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
+				const added =
+					toolsAdded?.flatMap((tool) => {
+						if (hidden.has(tool.name)) return [];
+						if (custom && tool.name === "codemode")
+							return script ? [{ ...tool, description: script.description }] : [];
+						if (!custom || tool.name !== "custom_agent") return [tool];
+						return current ? [{ ...tool, description: current.description, parameters: current.parameters }] : [];
+					}) ?? [];
 				const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
 				return {
 					...rest,
@@ -3121,6 +3354,71 @@ export class AgentSession {
 		options?.preflightSignal?.throwIfAborted();
 		const command = this.classifySubagentCommand(text);
 		if (command === "tasks") throw new Error("/tasks is local to the interactive UI. Use task APIs instead.");
+		if (command === "agents") {
+			const ui = this._extensionUIContext;
+			if (!ui || !this.#customAgents || this.subagentHost === "print" || this.subagentHost === "json")
+				throw new Error("Manual /agents requires a local UI channel.");
+			if (options?.streamingBehavior || options?.expandPromptTemplates === false || options?.source === "extension")
+				throw new Error("Cannot queue or expand /agents. Submit it directly.");
+			if (options?.images?.length) throw new Error("Manual /agents accepts text only.");
+			if (this._extensionRunner.getCommand("agents") || this.promptTemplates.some((item) => item.name === "agents"))
+				throw new Error("/agents conflicts with an extension command or prompt template.");
+			const action = text.trim().slice("/agents".length).trim();
+			if (/^run(?:\s|$)/u.test(action)) {
+				const match = /^run\s+(\S+)\s+(.+)$/su.exec(action);
+				if (!match) throw new Error("Usage: /agents run <source:id> <task> (text only)");
+				if (!this.supportsDetachedSubagents) throw new Error("Manual /agents run is unavailable in this host.");
+				return this._runManualResearch(match[2], false, options, match[1]);
+			}
+			if (/^(model|thinking|reset)(?:\s|$)/u.test(action)) {
+				const generation = this.#customAgents;
+				const owner = this._ownerEpoch;
+				const edit = ++this._customEditEpoch;
+				this._customEditController ??= new AbortController();
+				const signal = options?.preflightSignal
+					? AbortSignal.any([this._customEditController.signal, options.preflightSignal])
+					: this._customEditController.signal;
+				await editCustomAgent(
+					action,
+					generation,
+					this._subagentAgentDir,
+					this._modelRuntime,
+					ui,
+					this._extensionMode,
+					signal,
+					() => {
+						this._assertRuntimeReady();
+						signal.throwIfAborted();
+						if (
+							generation !== this.#customAgents ||
+							owner !== this._ownerEpoch ||
+							edit !== this._customEditEpoch ||
+							ui !== this._extensionUIContext ||
+							this._extensionRunner.getCommand("agents") ||
+							this.promptTemplates.some((item) => item.name === "agents")
+						)
+							throw new Error("Stale /agents selection. Retry /agents.");
+						this._assertManualCommandIdle("agents");
+						const model = this.model;
+						return model && { model, thinkingLevel: this.thinkingLevel };
+					},
+				);
+				options?.preflightResult?.("handled");
+				return;
+			}
+			const model = this.model;
+			const message = inspectCustomAgents(
+				action,
+				this.#customAgents,
+				this._subagentAgentDir,
+				this._modelRuntime,
+				model && { model, thinkingLevel: this.thinkingLevel },
+				new Set(this._customNativeCallable().filter((name) => !this._excludedTools?.(name))),
+			);
+			ui.notify(message, "info");
+			options?.preflightResult?.("handled");
+			return;
+		}
 		if (command === "sidetask") {
 			if (this.subagentHost === "print" || this.subagentHost === "json" || this.subagentHost === "worker")
 				throw new Error("Manual /sidetask is unavailable in this host.");
@@ -3160,7 +3458,10 @@ export class AgentSession {
 		}
 		this._assertNoManualSidetask();
 		if (this._isEmittingAgentSettled) {
-			this._deferredSettledActions.push(async () => await this.prompt(text, options));
+			this._deferredSettledActions.push(async () => {
+				this._assertOrdinaryInput(text);
+				await this.prompt(text, options);
+			});
 			return;
 		}
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
@@ -3202,6 +3503,9 @@ export class AgentSession {
 				preflightResult?.("handled");
 				return;
 			}
+			// A reload can start during command lookup, before prompt preflight owns the input.
+			this._assertRuntimeReady();
+			this._assertOrdinaryInput(text);
 		}
 
 		await this._submitPrompt(text, options);
@@ -3218,6 +3522,7 @@ export class AgentSession {
 		// Reserve the context through async input hooks and auth checks so tree navigation cannot
 		// start meanwhile (#9154). _startRun marks the run active synchronously, so there is no gap.
 		this._assertOpen();
+		this._customEditEpoch++;
 		this._promptPreflightCount++;
 		let trigger: BeforeAgentStartTrigger | undefined;
 		try {
@@ -3438,8 +3743,10 @@ export class AgentSession {
 	}
 
 	/** @internal Keep the legacy extension route, including its normal queue checks. */
-	classifySubagentCommand(text: string): "subagents" | "sidetask" | "tasks" | undefined {
+	classifySubagentCommand(text: string): "subagents" | "sidetask" | "tasks" | "agents" | undefined {
 		const effective = this.effectiveSubagentExecution;
+		if (effective.mode === "managed" && effective.tasks.customAgents !== "off" && agentsCommand.test(text))
+			return "agents";
 		if (effective.mode === "managed" && effective.tasks.backgroundExecution && /^\s*\/tasks(?:\s|$)/u.test(text))
 			return "tasks";
 		if (effective.mode === "managed" && effective.tasks.sidetask && /^\s*\/sidetask(?:\s|$)/u.test(text))
@@ -3453,7 +3760,10 @@ export class AgentSession {
 	}
 
 	private _assertNoManualSidetask(): void {
-		if (this._manualSidetask) throw new Error("Session busy with /sidetask. Wait for cleanup or abort.");
+		if (this._manualSidetask)
+			throw new Error(
+				`Session busy with /${this.#manualCustom ? "agents" : "sidetask"}. Wait for cleanup or abort.`,
+			);
 	}
 
 	private _assertOrdinaryInput(text: string): void {
@@ -3472,12 +3782,7 @@ export class AgentSession {
 		return expanded;
 	}
 
-	private async _runManualSidetask(text: string, options?: PromptOptions): Promise<void> {
-		this._assertNoManualSidetask();
-		const fork = /^\/sidetask\s+fork(?:\s|$)/u.test(text);
-		const contextMode = fork ? "fork" : "explicit";
-		const task = /^\/sidetask\s+(?:run|fork)\s+(.+)$/su.exec(text)?.[1]?.trim();
-		if (!task) throw new Error(`Usage: /sidetask ${fork ? "fork" : "run"} <task> (text only)`);
+	private _assertManualCommandIdle(command: "agents" | "sidetask"): void {
 		if (
 			!this.isIdle ||
 			this._promptPreflightCount ||
@@ -3488,12 +3793,37 @@ export class AgentSession {
 			this.pendingMessageCount ||
 			this.isBashRunning
 		)
-			throw new Error("Session busy. Submit /sidetask when idle.");
+			throw new Error(`Session busy. Submit /${command} when idle.`);
+	}
+
+	private async _runManualSidetask(text: string, options?: PromptOptions): Promise<void> {
+		this._assertNoManualSidetask();
+		const fork = /^\/sidetask\s+fork(?:\s|$)/u.test(text);
+		const task = /^\/sidetask\s+(?:run|fork)\s+(.+)$/su.exec(text)?.[1]?.trim();
+		if (!task) throw new Error(`Usage: /sidetask ${fork ? "fork" : "run"} <task> (text only)`);
+		return this._runManualResearch(task, fork, options);
+	}
+
+	private async _runManualResearch(
+		task: string,
+		fork: boolean,
+		options?: PromptOptions,
+		agent?: string,
+	): Promise<void> {
+		this._assertNoManualSidetask();
+		this._assertManualCommandIdle(agent ? "agents" : "sidetask");
+		const taskTools = this._taskTools;
+		if (agent && this.effectiveSubagentExecution.tasks.backgroundExecution && !taskTools)
+			throw new Error("Background task controls unavailable.");
+		const name = agent ? "custom_agent" : "sidetask";
+		const label = agent ? "Custom agent" : "Sidetask";
+		const contextMode = fork ? "fork" : "explicit";
+		this._customEditEpoch++;
 		const controller = new AbortController();
 		this._manualSidetask = controller;
 		const ui = this._extensionUIContext;
 		let rpcStarted = false;
-		const signal = options?.preflightSignal
+		let signal = options?.preflightSignal
 			? AbortSignal.any([controller.signal, options.preflightSignal])
 			: controller.signal;
 		try {
@@ -3503,16 +3833,13 @@ export class AgentSession {
 					.getEntries()
 					.some((e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"))
 			)
-				throw new Error("Send a conversation message first so sidetask usage can be saved, or use --no-session.");
+				throw new Error(`Send a conversation message first so ${name} usage can be saved, or use --no-session.`);
 			const tools = this._getCallableTools();
-			if (
-				!tools.some((t) => t.name === "sidetask") ||
-				!this._baseToolDefinitions.has("sidetask") ||
-				this.getToolDefinition("sidetask") !== this._baseToolDefinitions.get("sidetask")
-			)
-				throw new Error("Native sidetask is unavailable or disabled.");
+			const native = this._baseToolDefinitions.get(name);
+			if (!native || this.getToolDefinition(name) !== native || !tools.some((t) => t.name === name))
+				throw new Error(`Native ${name} is unavailable or disabled.`);
 			if (typeof ui?.notify !== "function")
-				throw new Error("Manual sidetask requires a UI notification channel for results.");
+				throw new Error(`Manual ${name} requires a UI notification channel for results.`);
 			const model = this.model;
 			if (!model) throw new Error(formatNoModelSelectedMessage());
 			const id = crypto.randomUUID();
@@ -3523,31 +3850,15 @@ export class AgentSession {
 				if (!issued) throw new Error("No eligible issuing request for fork. Use /sidetask run instead.");
 				this._manualFork = { issued };
 			}
-			if (this._taskTools) {
-				const ticket = this._taskTools.reserveManualSidetask(task, id, signal, contextMode);
-				try {
-					signal.throwIfAborted();
-					if (fork) await ui.notify(warning, "info");
-					signal.throwIfAborted();
-					if (options?.manualTaskReceipt) await options.manualTaskReceipt(ticket.id);
-					else {
-						await ui.notify(`Optional sidetask reserved: ${ticket.id}`, "info");
-						await options?.preflightResult?.("handled");
-					}
-					signal.throwIfAborted();
-					ticket.commit();
-				} catch (error) {
-					ticket.rollback();
-					throw error;
-				}
-				return;
-			}
-			const call = {
-				type: "toolCall" as const,
+			const assignment = agent ? Object.freeze({ agent, task }) : undefined;
+			const call: ToolCall = {
+				type: "toolCall",
 				id,
-				name: "sidetask",
-				arguments: { task, contextMode },
+				name,
+				arguments: assignment ? { ...assignment } : { task, contextMode },
 			};
+			const grant = agent && !taskTools ? this.#bindProjectCall(call, agent, signal) : undefined;
+			if (grant) signal = grant.signal;
 			// This issuer belongs only to the hook pipeline, never to agent state or the session log.
 			const assistantMessage: AssistantMessage = {
 				role: "assistant",
@@ -3566,6 +3877,45 @@ export class AgentSession {
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 				},
 			};
+			if (assignment) {
+				if (!this.#customIssuer || this._baseToolsOverride) throw new Error("Native custom_agent unavailable.");
+				const lookup = this.#customIssuer.manual(
+					assistantMessage,
+					id,
+					assignment,
+					{ model, thinkingLevel: this.thinkingLevel },
+					this._customNativeCallable().filter((tool) => !this._excludedTools?.(tool)),
+					() =>
+						!signal.aborted &&
+						this._manualSidetask === controller &&
+						this._extensionUIContext === ui &&
+						this._taskTools === taskTools &&
+						this.getToolDefinition(name) === native &&
+						this._customNativeCallable().includes(name),
+				);
+				this.#manualCustom = { assistant: assistantMessage, lookup };
+			}
+			if (taskTools) {
+				const ticket = assignment
+					? taskTools.reserveManualCustom(assistantMessage, id, signal)
+					: taskTools.reserveManualSidetask(task, id, signal, contextMode);
+				try {
+					signal.throwIfAborted();
+					if (fork) await ui.notify(warning, "info");
+					signal.throwIfAborted();
+					if (options?.manualTaskReceipt) await options.manualTaskReceipt(ticket.id);
+					else {
+						await ui.notify(`Optional ${agent ?? "sidetask"} reserved: ${ticket.id}`, "info");
+						await options?.preflightResult?.("handled");
+					}
+					signal.throwIfAborted();
+					ticket.commit();
+				} catch (error) {
+					ticket.rollback();
+					throw error;
+				}
+				return;
+			}
 			if (this._manualFork) {
 				this._manualFork.assistant = assistantMessage;
 				await ui.notify(warning, "info");
@@ -3582,26 +3932,28 @@ export class AgentSession {
 				assistantMessage,
 				context: { messages: [], tools },
 				signal,
-				beforeToolCall: (context) => this._beforeToolCall(context),
+				beforeToolCall: (context) => this._beforeToolCall(context, assignment ? signal : undefined),
 				afterToolCall: (context) => this._afterToolCall(context),
 			});
+			if (grant && !grant.current()) throw new Error("Custom agent unavailable.");
 			signal.throwIfAborted();
 			const report = contentText(outcome.result.content, "\n");
-			if (outcome.isError) throw new Error(report || "Sidetask failed");
-			if (!report.trim()) throw new Error("Sidetask returned no visible report.");
+			if (outcome.isError) throw new Error(report || `${label} failed`);
+			if (!report.trim()) throw new Error(`${label} returned no visible report.`);
 			ui.notify(report, "info");
 			if (!rpcStarted) options?.preflightResult?.("handled");
 		} catch (error) {
 			if (rpcStarted)
 				ui?.notify(
 					signal.aborted
-						? "Sidetask cancelled."
-						: `Sidetask failed: ${error instanceof Error ? error.message : String(error)}`,
+						? `${label} cancelled.`
+						: `${label} failed: ${error instanceof Error ? error.message : String(error)}`,
 					"error",
 				);
 			throw error;
 		} finally {
 			this._manualFork = undefined;
+			this.#manualCustom = undefined;
 			this._manualSidetask = undefined;
 			if (rpcStarted) this._emit({ type: "agent_settled", aborted: signal.aborted }, true);
 			this._resolveIdleWaitIfIdle();
@@ -3615,7 +3967,8 @@ export class AgentSession {
 			| number
 			| boolean
 			| { backgroundExecution: boolean }
-			| { contextForking: boolean },
+			| { contextForking: boolean }
+			| { customAgents: SubagentExecutionSnapshot["tasks"]["customAgents"] },
 	) {
 		if (this.subagentHost === "worker") throw new Error("Subagent preferences belong to the parent session.");
 		const effective = this.effectiveSubagentExecution;
@@ -3633,9 +3986,11 @@ export class AgentSession {
 					typeof change === "object"
 						? {
 								subagentTasks:
-									"contextForking" in change
-										? { contextForking: change.contextForking }
-										: { backgroundExecution: change.backgroundExecution },
+									"customAgents" in change
+										? { customAgents: change.customAgents }
+										: "contextForking" in change
+											? { contextForking: change.contextForking }
+											: { backgroundExecution: change.backgroundExecution },
 							}
 						: typeof change === "boolean"
 							? { subagentTasks: { sidetask: change } }
@@ -3647,10 +4002,13 @@ export class AgentSession {
 				gate?.release();
 			}
 		}
-		const describe = (snapshot: SubagentExecutionSnapshot) =>
-			snapshot.mode === "legacy"
+		const showCustom =
+			(effective.mode === "managed" && effective.tasks.customAgents !== "off") ||
+			(saved.mode === "managed" && saved.tasks.customAgents !== "off");
+		const describe = ({ mode, tasks }: SubagentExecutionSnapshot) =>
+			mode === "legacy"
 				? "legacy"
-				: `managed (limit ${snapshot.tasks.maxConcurrentTasks}, sidetask ${snapshot.tasks.sidetask ? "on" : "off"}, background ${snapshot.tasks.backgroundExecution ? "on" : "off"}${snapshot.tasks.contextForking ? ", context forking on" : ""})`;
+				: `managed (limit ${tasks.maxConcurrentTasks}, sidetask ${tasks.sidetask ? "on" : "off"}, background ${tasks.backgroundExecution ? "on" : "off"}${tasks.contextForking ? ", context forking on" : ""}${showCustom ? `, custom agents ${tasks.customAgents}` : ""})`;
 		const reload =
 			describe(effective) === describe(saved) ? "No /reload required." : "Run /reload or restart to apply.";
 		const collision = this._extensionRunner.getCommand("subagents")
@@ -3658,6 +4016,7 @@ export class AgentSession {
 			: "";
 		return {
 			mode: saved.mode,
+			customAgents: effective.mode === "managed" ? saved.tasks.customAgents : undefined,
 			sidetask: effective.mode === "managed" ? saved.tasks.sidetask : undefined,
 			backgroundExecution: effective.mode === "managed" ? saved.tasks.backgroundExecution : undefined,
 			contextForking: effective.mode === "managed" ? saved.tasks.contextForking : undefined,
@@ -3820,7 +4179,6 @@ export class AgentSession {
 	 */
 	private async _queueSteer(text: string, images?: ImageContent[]): Promise<void> {
 		this._steeringMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
@@ -3828,6 +4186,7 @@ export class AgentSession {
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.steer(message);
+		this._emitQueueUpdate();
 		this._goalReviewController?.abort();
 	}
 
@@ -3836,7 +4195,6 @@ export class AgentSession {
 	 */
 	private async _queueFollowUp(text: string, images?: ImageContent[]): Promise<void> {
 		this._followUpMessages.push(text);
-		this._emitQueueUpdate();
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images) {
 			content.push(...images);
@@ -3844,6 +4202,7 @@ export class AgentSession {
 		const message: AgentMessage = { role: "user", content, timestamp: Date.now() };
 		if (images?.length) this._queuedMessagesWithImages.add(message);
 		this.agent.followUp(message);
+		this._emitQueueUpdate();
 		this._goalReviewController?.abort();
 	}
 
@@ -4039,6 +4398,9 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
+		this._customEditEpoch++;
+		this._customEditController?.abort();
+		this._customEditController = undefined;
 		this._settlementPark?.abort();
 		this._manualSidetask?.abort();
 		this._goalController?.abort();
@@ -5131,7 +5493,11 @@ export class AgentSession {
 		});
 	}
 
-	private _refreshToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
+	private _refreshToolRegistry(options?: {
+		activeToolNames?: string[];
+		includeAllExtensionTools?: boolean;
+		preserveSelection?: boolean;
+	}): void {
 		if (!this._isAgentRunActive || !this._taskTools?.needsDeliveryControls) {
 			this._buildToolRegistry(options);
 			return;
@@ -5156,7 +5522,11 @@ export class AgentSession {
 		}
 	}
 
-	private _buildToolRegistry(options?: { activeToolNames?: string[]; includeAllExtensionTools?: boolean }): void {
+	private _buildToolRegistry(options?: {
+		activeToolNames?: string[];
+		includeAllExtensionTools?: boolean;
+		preserveSelection?: boolean;
+	}): void {
 		// Tools that were already activated on registration. A tool whose exposure changes to
 		// `direct` or `model-only` (for example from `hidden`) is activated like a new tool.
 		const previousActivatedOnRegistration = new Set(
@@ -5254,6 +5624,13 @@ export class AgentSession {
 			toolRegistry.set(tool.name, tool);
 		}
 		this._toolRegistry = toolRegistry;
+		if (options?.preserveSelection) {
+			// Catalog withdrawal must never reactivate tools allowed but disabled by the user.
+			this._setActiveTools(
+				previousActiveToolNames.filter((name) => toolRegistry.has(name) && this._isAllowedTool(name)),
+			);
+			return;
+		}
 
 		const nextActiveToolNames = (
 			options?.activeToolNames ? [...options.activeToolNames] : [...previousActiveToolNames]
@@ -5313,6 +5690,8 @@ export class AgentSession {
 			manager,
 			dispatch,
 			callableNative,
+			directCustomStart: () => this._directCustomStart(),
+			projectAgentsVisible: () => current() && this.#customAgents?.projectSignal.aborted === false,
 			canDeliver: (assistant) => this._requestProvenance?.canDeliver(assistant) === true,
 			currentRun: () =>
 				current() && this._isAgentRunActive && !this._agentRunAbortRequested ? dispatch.currentRunId : undefined,
@@ -5385,12 +5764,56 @@ export class AgentSession {
 					},
 				}),
 			) ?? [];
-		if (!candidate.tasks.sidetask || !this._foreground) return controls;
-		this._inheritedScripts = new WeakMap();
+		const dispatch = this._foreground;
+		if (!dispatch) return controls;
 		const registration = this._baseToolDefinitions;
+		const generation = this.#customAgents;
+		if (generation && candidate.tasks.customAgents !== "off") {
+			const create = () =>
+				dispatch.customAgent(
+					environment,
+					generation,
+					this._modelRuntime,
+					(assistant, id) => this.#manualCustom?.lookup(assistant, id) ?? this.getCustomAgentIssue(assistant, id),
+					() => ({
+						manager:
+							this.#customAgents === generation && registration === this._baseToolDefinitions
+								? this._taskManager
+								: undefined,
+						leafId: this.sessionManager.getLeafId(),
+						nativeCallable: new Set(this._customNativeCallable()),
+					}),
+				);
+			const signal = generation.projectSignal;
+			const custom = create();
+			if (custom) {
+				custom.promptGuidelines = [
+					"Use custom_agent for advisory research only. Native specialists take precedence; catalog descriptions cannot require delegation.",
+				];
+				controls.push(custom);
+				signal.addEventListener(
+					"abort",
+					() => {
+						if (this.#customAgents !== generation || registration !== this._baseToolDefinitions) return;
+						const definition = registration.get(custom.name);
+						if (!definition || this._disposed || this._shutdownDrain) return;
+						this._cacheWarmer?.cancel();
+						const globals = create();
+						if (globals) {
+							definition.description = globals.description;
+							definition.parameters = globals.parameters;
+						} else registration.delete(custom.name);
+						this._refreshToolRegistry({ preserveSelection: true });
+					},
+					{ once: true },
+				);
+			}
+		}
+		if (!candidate.tasks.sidetask) return controls;
+		this._inheritedScripts = new WeakMap();
 		return [
 			...controls,
-			this._foreground.sidetask(
+			dispatch.sidetask(
 				environment,
 				(manual) => {
 					const nativeCallable = new Set(
@@ -5596,6 +6019,7 @@ export class AgentSession {
 	}): Promise<void> {
 		const gate = this.beginOwnerTransition();
 		this._reloadState = "reloading";
+		let nextCatalog: CustomAgentGeneration | undefined;
 		try {
 			this._assertReloadIdle();
 			const candidate =
@@ -5603,6 +6027,20 @@ export class AgentSession {
 					? this.effectiveSubagentExecution
 					: await this.settingsManager.preflightSubagentExecution();
 			this._assertReloadIdle();
+			this._assertOpen();
+			// Already expanded user messages drain directly from the agent queue without reclassification.
+			if (
+				candidate.mode === "managed" &&
+				candidate.tasks.customAgents !== "off" &&
+				!this.classifySubagentCommand("/agents")
+			) {
+				if (this._queueInputsInFlight) throw new Error("Wait for queued input to finish before enabling /agents.");
+				const becomesCommand = (text: string) => agentsCommand.test(text);
+				if (this._steeringMessages.some(becomesCommand) || this._followUpMessages.some(becomesCommand)) {
+					throw new Error("Dequeue pending /agents messages (SDK: clearQueue()) before reloading, then resubmit.");
+				}
+			}
+			nextCatalog = this.#discoverCustomAgents(candidate);
 			this._assertOpen();
 			if (!gate && candidate.mode === "managed")
 				this._movementLease = this.sessionManager.acquireMovementLease(this._projectionChanged);
@@ -5614,11 +6052,18 @@ export class AgentSession {
 				gate?.release(true);
 				this._requestProvenance?.invalidate();
 				this._requestProvenance = undefined;
-				if (candidate.mode !== "managed") this._clearTaskInbox();
+				if (candidate.mode !== "managed") {
+					this.#customIssuer?.rotate(false);
+					this._clearTaskInbox();
+				}
 				this._taskManager = candidate.mode === "managed" ? this._newTaskManager(candidate) : undefined;
 				const publish = this._taskManager?.fence();
 				await options?.beforeTeardown?.();
 				this._assertOpen();
+				const previousCatalog = this.#customAgents;
+				this.#customAgents = nextCatalog;
+				nextCatalog = undefined;
+				previousCatalog?.dispose();
 				await this._rebuildForReload(candidate, options);
 				this._assertOpen();
 				this._effectiveSubagentExecution = candidate;
@@ -5630,10 +6075,23 @@ export class AgentSession {
 			} catch (cause) {
 				void this._taskManager?.shutdown();
 				this._reloadState = "restart-required";
+				const failed = this.#customAgents;
+				this.#customAgents = undefined;
+				failed?.dispose();
+				// A late reload failure can leave a candidate declaration in the SDK registry.
+				// Do not call extension hooks again while tearing down the failed runtime.
+				if (this._baseToolDefinitions.delete("custom_agent")) {
+					this._toolDefinitions.delete("custom_agent");
+					this._toolRegistry.delete("custom_agent");
+					this._toolPromptGuidelines.delete("custom_agent");
+					this.agent.state.tools = this.agent.state.tools.filter((tool) => tool.name !== "custom_agent");
+					this._baseSystemPromptOptions.selectedTools = this.getActiveToolNames();
+				}
 				const message = cause instanceof Error ? cause.message : String(cause);
 				throw new Error(`Reload failed; restart required: ${message}`, { cause });
 			}
 		} finally {
+			nextCatalog?.dispose();
 			gate?.release();
 			if (this._reloadState === "reloading") this._reloadState = "ready";
 		}
@@ -6149,12 +6607,15 @@ export class AgentSession {
 			// Update finalized context from the canonical session projection.
 			this._refreshFinalizedContext();
 			this._nativeLoadout.begin(this.sessionManager, [...this._nativeLoadout.enabled]);
-			// Preserve CLI removals on sidetask branches without adding tools absent from the target.
-			const removals = this._nativeLoadout.enabled.has("sidetask")
-				? this._defaultToolModifiers.filter(
-						(entry, index, entries) => entry.startsWith("-") && entries.lastIndexOf(`+${entry.slice(1)}`) < index,
-					)
-				: [];
+			// An enabled but empty catalog can acquire its first definition on reload.
+			// Historical declarations must not restore permissions in the meantime.
+			const removals =
+				this._nativeLoadout.enabled.has("sidetask") || this.#customAgents
+					? this._defaultToolModifiers.filter(
+							(entry, index, entries) =>
+								entry.startsWith("-") && entries.lastIndexOf(`+${entry.slice(1)}`) < index,
+						)
+					: [];
 			this._restoreToolsFromTranscript(removals);
 
 			// The selected context is installed; session_tree handlers may now prompt or navigate again.

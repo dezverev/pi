@@ -1,6 +1,6 @@
 # Built-in subagents
 
-Pi has five built-in specialists and an optional [sidetask](#sidetask). Ask Pi to use one or let it pick the right tool for the task. Each specialist starts a fresh Pi session with the tool request, not the parent conversation.
+Pi has five built-in specialists, an optional [sidetask](#sidetask), and opt-in [custom agents](#custom-agents). Ask Pi to use one or let it pick the right tool for the task. Each specialist starts a fresh Pi session with the tool request, not the parent conversation.
 
 | Tool | Use it for | Default child tools |
 |---|---|---|
@@ -20,6 +20,10 @@ When implementation mode is on, the parent is instructed to delegate each eligib
 
 Use an existing approved design or write it in a non-empty Markdown file under `docs/artifacts/implementationdocs/`, outside `ledgers/`. Cover the problem, constraints, touchpoints, stages, acceptance criteria, risks, and verification. Call `implementationsubagent` with the repo-relative `implementationDoc`, one bounded `task`, `acceptanceCriteria`, and `focusedValidation`. Include `context` or `relevantPaths` only when useful. The child reads the document from disk and maintains its matching ledger; for example, `exports/csv.md` maps to `ledgers/exports/csv.ledger.md` under the document directory.
 
+The worker starts in the parent’s working directory, but the approved design or assignment can authorize edits elsewhere. For example, set `context` to `Edit ../client/src/parser.ts and ../client/test/parser.test.ts only. Run validation from ../client.` The worker follows the target project’s instructions. Listing a repository for reference does not authorize edits. The design and ledger stay in the launch repository.
+
+Focused tests can create temporary files and directories outside the repository without separate approval. The worker must use fresh paths and clean up its own fixtures even on failure.
+
 Set **Implementation guidance** in `/settings`, then run `/reload`. You can also set `implementationGuidance` in the parent agent directory’s `settings.json`, not in the worker profile or project settings. It controls how much the parent decides before handing off work, independently of the worker model and thinking level:
 
 | Level | What the parent provides | When to use it |
@@ -33,6 +37,8 @@ Every level requires an approved design, a bounded piece, observable acceptance 
 Pi applies the setting through the implementation tool’s guidelines in its default system prompt. A replacement `SYSTEM.md` must supply its own guidance. In `codemode.mode: "only"`, the guidance is available through the tool catalog and may not be shown up front, depending on `codemode.inlineBudget`. External MCP clients prepare their own designs.
 
 The child checks its confidence before edits, after significant milestones or unexpected results, and before returning. It records machine-readable checkpoints in the ledger, stops below 80%, and reports the lowest score. Pi accepts a handoff only when the child and piece completed, the ledger changed, the design stayed unchanged, and the report matches a valid checkpoint sequence at or above 80%. The parent must still inspect the report, diff, checks, and cumulative ledger before moving on: Pi checks that the ledger changed, not that earlier progress was preserved. Split a `needs-decomposition` result; resolve blockers or clarify the design before redispatching a `blocked` piece. Use vetting when the stakes warrant it.
+
+A managed foreground `needs-decomposition` result is **not** an accepted handoff. After reviewing the report, ledger and changes, the parent can submit a smaller piece in the same run if the original worker completed cleanly, the design stayed unchanged, the confidence evidence is valid and the only observed writes were to its own ledger. Shell use, uncertain effects, other failures or a detached rejection still require a new run. Pi never retries the assignment automatically.
 
 By default, the worker stops when a failure needs diagnosis. To let it continue, turn on **Allow implementation agent to debug** in `/settings` and run `/reload`, or set `"allowImplementationDebugging": true` in the parent agent directory’s `settings.json`. The worker handles routine errors itself and calls `debuggersubagent` for substantial unexplained failures. It checks the diagnosis, applies an in-scope fix and reruns the failing check in the same piece. A first failure alone no longer forces a stop. The worker still stops if it cannot resolve or verify the fix, needs work outside the piece, or falls below 80% confidence.
 
@@ -109,7 +115,51 @@ Background implementation is always required. Avoid conflicting edits, Git opera
 
 ### Host limits
 
-Print and JSON one-shot modes support foreground role calls only, not manual task commands or detached IDs. In long-lived RPC use [typed task commands](rpc-commands.md#subagent-tasks), not `/tasks` as a prompt. Submit manual `/sidetask run` or `/sidetask fork` via idle `prompt`, never `steer` or `follow_up`. Watch `task_state` and `task_run_outcome` before `agent_settled`; parent idle doesn't imply optional work has ended. Embedded SDK sessions default to foreground; background hosting requires `subagentHost: "sdk-long-lived"` and awaited `session.shutdown()`. `subagents-mcp` stays direct with no task tools or sidetask export. Workers can't launch background tasks.
+Print and JSON one-shot modes support foreground role calls only, not manual task commands or detached IDs. In long-lived RPC use [typed task commands](rpc-commands.md#subagent-tasks), not `/tasks` as a prompt. Submit manual `/agents run`, `/sidetask run` or `/sidetask fork` via idle `prompt`, never `steer` or `follow_up`. Watch `task_state` and `task_run_outcome` before `agent_settled`; parent idle doesn't imply optional work has ended. Embedded SDK sessions default to foreground; background hosting requires `subagentHost: "sdk-long-lived"` and awaited `session.shutdown()`. `subagents-mcp` stays direct with no task tools or sidetask export. Workers can't launch background tasks.
+
+## Custom agents
+
+Enable managed execution and set **Custom agents** in `/settings` to `global` or `global-and-project`. The default is `off`. Run `/reload` after saving preferences or editing definitions. You can also set the scope in the **parent agent directory's** `settings.json`:
+
+```json
+{
+  "subagentExecutionMode": "managed",
+  "subagentTasks": { "customAgents": "global-and-project" }
+}
+```
+
+Put one Markdown file per role directly under `<agent-dir>/custom-agents/` (normally `~/.pi/agent/custom-agents/`) or, with project discovery enabled, `<checkout>/.zzpi/agents/`. Project roles reuse [project trust](security.md#custom-agent-discovery). No other agent directories are imported.
+
+For example, save `.zzpi/agents/performance-auditor.md`:
+
+```markdown
+---
+name: performance-auditor
+description: Compare rendering and simulation costs using existing source and measurements.
+tools: [read, grep, find, ls]
+---
+Cite file and line evidence, distinguish measured costs from estimates, and recommend the next measurement. Do not run a benchmark.
+```
+
+Ask Pi to use `project:performance-auditor` on a specific question. The model calls `custom_agent` with the source-qualified ID in `agent`, a `task` and optionally `title`, `context`, `relevantPaths` or `expectedOutcome`. For a global file the ID is `global:performance-auditor`. There is no bare-name lookup or fallback between scopes. With [background execution](#background-tasks) enabled, `task_start` accepts `role: "custom_agent"` and the same assignment in `request`. Neither path requires sidetask.
+
+To use this example directly, run these commands in the interactive editor:
+
+```text
+/agents
+/agents show project:performance-auditor
+/agents run project:performance-auditor Compare the hot paths in src/water.ts and src/hull.ts
+```
+
+List and show are local operations. Run requires an idle session, a callable native `custom_agent` and a result channel. In a saved session, send one conversation message first so usage can be recorded. With `--no-session` usage stays in memory. If background tasks are enabled the command returns an optional task ID before launch. Use `/tasks` to inspect or cancel it. Otherwise wait for the report or press Escape to abort. The command text is not added to parent dialogue.
+
+Use `/agents model <id>` or `/agents thinking <id>` for a picker. Append a configured `provider/model` or thinking level to set it directly. Append `default` to clear one field, or use `/agents reset <id>` to clear both. Overrides are stored in `<agent-dir>/custom-agent-profiles/`, not in the definition. They apply only to that source, root, name and definition digest. A changed definition requires a new selection. Thinking is clamped to the selected model. For manual runs select a physical parent model, not an unresolved virtual route. Custom dispatch refuses a changed provider or endpoint, model-level headers and URLs containing credentials, a query or a fragment. A reset clears the selections but can leave an empty profile record so an older open picker cannot undo the reset.
+
+Custom agents receive the explicit assignment and their role instructions, not conversation history. File paths are hints, not attachments. Workers run in memory and return advisory reports, not specialist reviews or approvals. They inherit the issuing physical model and thinking level unless the user has selected an override. Files may specify only `model: inherit`, `thinking: inherit` and `context: explicit` for these optional fields.
+
+`tools` defaults to `[read]`. `[]` means reasoning only. An agent can use only listed native tools that the parent can call; no commands, writes, delegation or images. **Reads are not confined to the checkout.** Read trusted definitions carefully before granting access. A role cannot authorize its own tools or override exclusions.
+
+Use a lowercase ASCII name starting with a letter, with letters, digits and single separating hyphens, at most 48 characters, matching the filename stem. Native names are reserved. Provide a one-line description (up to 240 characters) and nonempty body (up to 16,000 characters). Keep each catalog directory to 32 entries and each Markdown file to 32 KiB of UTF-8. Links, conflicting spellings and unknown or duplicate YAML fields are rejected. Overflow disables the affected catalog rather than publishing a subset. The combined tool declaration must fit 32 KiB. A catalog that exceeds this budget is not advertised; shorten descriptions or reduce the number of definitions.
 
 ## Sidetask
 

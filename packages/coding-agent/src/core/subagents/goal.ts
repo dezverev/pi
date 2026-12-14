@@ -135,8 +135,9 @@ function newWorkerResults(
 			const background = tasks?.reports.get(entry.id);
 			if (background?.hasReport && !seenResults.has(background.signature)) {
 				seenResults.add(background.signature);
-				const { role, state } = background.gate;
-				newToolResults.add(state === "completed" ? role : `${role} (${state})`);
+				const { role, state, agent, advisory } = background.gate;
+				const label = advisory ? `${role}${agent ? ` ${agent}` : ""} (advisory)` : role;
+				newToolResults.add(state === "completed" ? label : `${label} (${state})`);
 			}
 			if (tasks?.controls.has(entry.id) || tasks?.names.has(message.toolName)) continue;
 			const args = calls.get(message.toolCallId);
@@ -149,7 +150,15 @@ function newWorkerResults(
 			const signature = hash.digest("hex");
 			if (seenResults.has(signature)) continue;
 			seenResults.add(signature);
-			newToolResults.add(`${message.toolName}${message.isError ? " (failed)" : ""}`);
+			let label = message.toolName;
+			if (label === "custom_agent") {
+				// Only the scoped ID from the returned report, never the assignment or activity history.
+				const details = message.details;
+				const agent = details && typeof details === "object" && "agent" in details && details.agent;
+				const scoped = typeof agent === "string" && /^(global|project):[a-z][a-z0-9-]{0,47}$/.test(agent);
+				label = `custom_agent${scoped ? ` ${agent}` : ""} (advisory)`;
+			}
+			newToolResults.add(`${label}${message.isError ? " (failed)" : ""}`);
 		}
 	}
 	return { seenResults, newToolResults: [...newToolResults] };
@@ -210,7 +219,7 @@ export async function reviewGoal(
 		for (const message of entry.messages) {
 			if (message.role === "toolResult" && terminalCalls.has(message.toolCallId)) {
 				stoppedOnToolError ||= message.isError;
-				if (!tasks?.controls.has(id) && !tasks?.names.has(message.toolName))
+				if (message.toolName !== "custom_agent" && !tasks?.controls.has(id) && !tasks?.names.has(message.toolName))
 					progress.push(`${message.toolName}: ${contentText(message.content)}`);
 			} else if (message.role === "assistant" || message.role === "user") {
 				const text = contentText(message.content);

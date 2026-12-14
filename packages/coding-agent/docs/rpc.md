@@ -70,7 +70,7 @@ Continue consuming [events](json.md) after that response. `agent_end` marks the 
 
 For [managed background tasks](rpc-commands.md#subagent-tasks), parent settlement does not imply all children finished. `RpcClient.onEvent()` receives these typed events on the same channel:
 
-- `task_state`: `owner` (runtime namespace), `id`, per-task `sequence`, `role`, `detached`, `required`, and `state` (`reserved`, `queued`, `running`, `draining`, `completed`, `blocked`, `failed`, `cancelled`, or `launch_failed`). Progress can repeat a state. No reports or local tool history. A reservation may precede the prompt response; it is not a launch guarantee.
+- `task_state`: `owner` (runtime namespace), `id`, per-task `sequence`, `role`, optional source-qualified `agent` for [custom agents](rpc-commands.md#custom-agents), `detached`, `required`, and `state` (`reserved`, `queued`, `running`, `draining`, `completed`, `blocked`, `failed`, `cancelled`, or `launch_failed`). Progress can repeat a state. No reports or local tool history. A reservation may precede the prompt response; it is not a launch guarantee.
 - `task_run_outcome`: `runId`, `outcome` (`verified`, `not_verified`, or `aborted`), required task `ids` and `reasons`, before `agent_settled` on task-enabled parent runs. Check this even if `agent_settled.aborted` is false. Verification covers task obligations, not project approval.
 - `task_reports_discarding`: `owner`, `ids` and a warning `message` before uncollected reports are discarded. Handles do not survive owner changes or process exit.
 

@@ -1,9 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME } from "../config.ts";
-import { canonicalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
+import { canonicalizePath, getPathComparisonKey, isPathWithin, pathsEqual, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
+import type { AuthorizeCustomAgentProject } from "./subagents/custom-generation.ts";
 
 export type ProjectTrustDecision = boolean | null;
 
@@ -102,14 +103,28 @@ export function getProjectTrustOptions(cwd: string, options?: { includeSessionOn
 	return trustOptions;
 }
 
-function readTrustFile(path: string): TrustFile {
-	if (!existsSync(path)) {
+function readTrustFile(path: string, mode: "read" | "save" | "grant" = "read"): TrustFile {
+	const strict = mode === "grant";
+	if (!strict && !existsSync(path)) {
 		return {};
 	}
 
 	let parsed: unknown;
+	let rawKeyCount = 0;
 	try {
-		parsed = JSON.parse(stripBom(readFileSync(path, "utf-8")));
+		if (strict) {
+			const file = lstatSync(path, { throwIfNoEntry: false });
+			if (!file) return {};
+			if (!file.isFile()) throw new Error("Expected a regular file");
+		}
+		const text = strict
+			? new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path))
+			: readFileSync(path, "utf-8");
+		parsed = JSON.parse(stripBom(text));
+		// Valid trust files are flat and all values are boolean or null. Every JSON string
+		// is therefore a key. JSON.parse alone silently drops duplicate keys, including escapes.
+		// Check before rewriting too: an unrelated save must not normalize a conflict into an allow.
+		if (mode !== "read") rawKeyCount = text.match(/"(?:[^"\\]|\\.)*"/g)?.length ?? 0;
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		throw new Error(`Failed to read trust store ${path}: ${message}`);
@@ -119,8 +134,15 @@ function readTrustFile(path: string): TrustFile {
 		throw new Error(`Invalid trust store ${path}: expected an object`);
 	}
 
+	if (mode !== "read" && rawKeyCount !== Object.keys(parsed).length) throw new Error("Ambiguous trust file");
 	const data: TrustFile = {};
+	const seen = strict ? new Set<string>() : undefined;
 	for (const [key, value] of Object.entries(parsed)) {
+		if (seen) {
+			const identity = getPathComparisonKey(key);
+			if (!isAbsolute(key) || key.includes("\0") || seen.has(identity)) throw new Error("Invalid trust path");
+			seen.add(identity);
+		}
 		if (value !== true && value !== false && value !== null) {
 			throw new Error(`Invalid trust store ${path}: value for ${JSON.stringify(key)} must be true, false, or null`);
 		}
@@ -188,8 +210,27 @@ export function hasTrustRequiringProjectResources(cwd: string): boolean {
 	return TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES.some((entry) => existsSync(join(configDir, entry)));
 }
 
+// /trust can use a separate store instance for the same profile.
+const trustListeners = new Map<string, Set<() => void>>();
+// Keep the previous denial or absence for automatic allows only until this process exits.
+const automaticAllows = new Map<string, Map<string, false | null>>();
+
+// Mask automatic allows before ancestor lookup. A remembered child must not keep
+// inherited access after its parent approval is withdrawn.
+function customTrustSnapshot(path: string, profile: string): TrustFile {
+	const data = readTrustFile(path, "grant");
+	const exclusions = automaticAllows.get(profile);
+	if (exclusions) {
+		for (const key of Object.keys(data)) {
+			const prior = exclusions.get(getPathComparisonKey(key));
+			if (data[key] === true && prior !== undefined) data[key] = prior;
+		}
+	}
+	return data;
+}
+
 export class ProjectTrustStore {
-	private trustPath: string;
+	private readonly trustPath: string;
 
 	constructor(agentDir: string) {
 		this.trustPath = join(resolvePath(agentDir), "trust.json");
@@ -211,10 +252,36 @@ export class ProjectTrustStore {
 	}
 
 	setMany(decisions: ProjectTrustUpdate[]): void {
+		this.save(decisions, false);
+	}
+
+	setAutomatic(cwd: string, decision: boolean): void {
+		this.save([{ path: cwd, decision }], true);
+	}
+
+	private save(decisions: ProjectTrustUpdate[], automatic: boolean): void {
 		withTrustFileLock(this.trustPath, () => {
-			const data = readTrustFile(this.trustPath);
+			const profile = this.profileKey();
+			const exclusions = new Map(automaticAllows.get(profile));
+			const data = readTrustFile(this.trustPath, "save");
 			for (const { path, decision } of decisions) {
 				const key = normalizeCwd(path);
+				const identity = getPathComparisonKey(key);
+				if (automatic && decision) {
+					let prior: ProjectTrustDecision;
+					try {
+						const snapshot = customTrustSnapshot(this.trustPath, profile);
+						const existing = findTrustFileKeys(snapshot, key)[0];
+						prior = existing ? (snapshot[existing] ?? null) : null;
+					} catch {
+						// Invalid custom authority must not prevent an ordinary trust save.
+						prior = false;
+					}
+					if (prior !== true) exclusions.set(identity, prior);
+					else exclusions.delete(identity);
+				} else {
+					exclusions.delete(identity);
+				}
 				for (const existingKey of findTrustFileKeys(data, key)) {
 					delete data[existingKey];
 				}
@@ -223,6 +290,86 @@ export class ProjectTrustStore {
 				}
 			}
 			writeTrustFile(this.trustPath, data);
+			if (exclusions.size) automaticAllows.set(profile, exclusions);
+			else automaticAllows.delete(profile);
 		});
+		if (trustListeners.size) {
+			const listeners = trustListeners.get(this.profileKey());
+			if (listeners) {
+				for (const notify of [...listeners]) notify();
+			}
+		}
 	}
+
+	private profileKey(): string {
+		return getPathComparisonKey(canonicalizePath(dirname(this.trustPath)));
+	}
+
+	onChange(notify: () => void): () => void {
+		const key = this.profileKey();
+		const listeners = trustListeners.get(key) ?? new Set<() => void>();
+		trustListeners.set(key, listeners);
+		listeners.add(notify);
+		return () => {
+			if (listeners.delete(notify) && !listeners.size) trustListeners.delete(key);
+		};
+	}
+
+	/** No lock: creating trust.json.lock changes the profile directory during catalog discovery. */
+	allowsCustomAgentProject(root: string, cwd: string, sessionAllow: boolean): boolean {
+		const data = customTrustSnapshot(this.trustPath, this.profileKey());
+		const rootDecision = findNearestTrustEntry(data, root)?.decision;
+		if (!pathsEqual(root, cwd)) return rootDecision === true && findNearestTrustEntry(data, cwd)?.decision === true;
+		if (rootDecision !== undefined) return rootDecision;
+		if (sessionAllow) return true;
+		// Catalog preflight precedes SettingsManager.reload(). Never retain a stale "always"
+		// from the previous generation or treat the ordinary no-resources fallback as a grant.
+		const settingsPath = join(dirname(this.trustPath), "settings.json");
+		if (!lstatSync(settingsPath, { throwIfNoEntry: false })?.isFile()) return false;
+		const settings: unknown = JSON.parse(stripBom(readFileSync(settingsPath, "utf8")));
+		return (
+			settings !== null &&
+			typeof settings === "object" &&
+			"defaultProjectTrust" in settings &&
+			settings.defaultProjectTrust === "always"
+		);
+	}
+}
+
+export function createCustomAgentProjectAuthorizer({
+	trustStore,
+	cwd,
+	projectTrustOverride,
+	sessionOnlyAllow = false,
+}: {
+	trustStore: ProjectTrustStore;
+	cwd: string;
+	projectTrustOverride?: boolean;
+	sessionOnlyAllow?: boolean;
+}): AuthorizeCustomAgentProject {
+	const sessionCwd = normalizeCwd(cwd);
+	return (root) => {
+		if (projectTrustOverride === false || !isPathWithin(root, sessionCwd)) return;
+		const isTrusted = () => {
+			try {
+				return (
+					pathsEqual(realpathSync.native(cwd), sessionCwd) &&
+					pathsEqual(realpathSync.native(root), root) &&
+					trustStore.allowsCustomAgentProject(root, sessionCwd, projectTrustOverride === true || sessionOnlyAllow)
+				);
+			} catch {
+				return false;
+			}
+		};
+		if (!isTrusted()) return;
+		const controller = new AbortController();
+		return {
+			signal: controller.signal,
+			isTrusted,
+			subscribe: () =>
+				trustStore.onChange(() => {
+					if (!isTrusted()) controller.abort();
+				}),
+		};
+	};
 }

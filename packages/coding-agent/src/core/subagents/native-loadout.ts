@@ -3,7 +3,15 @@ import type { SessionManager } from "../session-manager.ts";
 import { applyToolModifiers, DEFAULT_TOOL_NAMES, type SettingsManager } from "../settings-manager.ts";
 
 const ENTRY = "native-task-tool-selection";
-const controls = new Set(["sidetask", "task_start", "task_status", "task_wait", "task_result", "task_cancel"]);
+const controls = new Set([
+	"sidetask",
+	"custom_agent",
+	"task_start",
+	"task_status",
+	"task_wait",
+	"task_result",
+	"task_cancel",
+]);
 
 export class TaskLoadoutError extends Error {}
 
@@ -51,6 +59,10 @@ export class NativeLoadout {
 				);
 			this.save(manager, { name, extension: active ?? declared?.has(name) ?? false });
 		}
+	}
+
+	get hasCustomSelection(): boolean {
+		return this.selections.has("custom_agent");
 	}
 
 	private save(manager: SessionManager, selection: Selection): void {

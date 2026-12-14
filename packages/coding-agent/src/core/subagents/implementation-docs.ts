@@ -33,6 +33,7 @@ async function readArtifact(path: string, ledger: boolean): Promise<Buffer | und
 	try {
 		const file = await stat(path);
 		if (!file.isFile()) throw new Error(`${label} must be a regular file`);
+		if (ledger && file.nlink !== 1) throw new Error("implementation ledger must not have hard links");
 		if (file.size > maxChars * 4) throw new Error(`${label} exceeds ${maxChars} characters`);
 		const content = await readFile(path);
 		const text = content.toString("utf8");

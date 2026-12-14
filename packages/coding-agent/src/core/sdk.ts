@@ -30,6 +30,8 @@ import {
 	isToolModifier,
 	SettingsManager,
 } from "./settings-manager.ts";
+import type { AuthorizeCustomAgentProject } from "./subagents/custom-generation.ts";
+import { createCustomIssuer } from "./subagents/custom-issuer.ts";
 import type { RustSymbols } from "./subagents/rust-symbols.ts";
 import type { TaskContext } from "./subagents/task-manager.ts";
 import { time } from "./timings.ts";
@@ -117,11 +119,15 @@ export interface CreateAgentSessionOptions {
 	settingsManager?: SettingsManager;
 	/** Defaults to foreground SDK. Use sdk-long-lived only with awaited host teardown. */
 	subagentHost?: SubagentHost;
+	/** Grant this generation access to the exact canonical project root. Defaults to no project discovery. */
+	authorizeCustomAgentProject?: AuthorizeCustomAgentProject;
 	workerTaskContext?: TaskContext;
 	/** @internal Limit registration itself to native text-only research tools. */
 	sidetaskWorker?: boolean;
 	/** @internal Restricted worker only; never enter ordinary routing or cache warming. */
 	inheritedStream?: StreamFn;
+	/** @internal Explicit research only. Check at execution, after tool start notifications. */
+	explicitWorker?: { stream: StreamFn; beforeTool(name: string): void };
 	/** Session start event metadata for extension runtime startup. */
 	sessionStartEvent?: SessionStartEvent;
 }
@@ -426,11 +432,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 	};
 
+	const explicit = options.explicitWorker;
+	if (explicit && (options.subagentHost !== "worker" || !options.sidetaskWorker || options.inheritedStream))
+		throw new Error("Explicit research requires a restricted worker");
 	const inheritedStream = options.inheritedStream;
 	if (inheritedStream && (options.subagentHost !== "worker" || !options.sidetaskWorker))
 		throw new Error("Inherited context requires a sidetask worker");
 	// The loop passes the same signal through context projection and dispatch. Capture before
 	// asynchronous handlers so a drain in between cannot revive the old prefix.
+	const customIssuer = createCustomIssuer(modelRuntime, options.subagentAgentDir ?? agentDir);
 	const pendingWarmStarts = new WeakMap<AbortSignal, ReturnType<CacheWarmer["captureStart"]>>();
 	const agent = new Agent({
 		initialState: {
@@ -447,11 +457,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				session._assertOpen();
 				signal?.throwIfAborted();
 			}
+			if (explicit) {
+				if (options?.sessionId !== sessionManager.getSessionId()) throw new Error("Worker summaries are disabled");
+				return explicit.stream(model, context, options);
+			}
 			if (inheritedStream) {
 				if (options?.sessionId !== sessionManager.getSessionId())
 					throw new Error("Inherited summaries are disabled");
 				return inheritedStream(model, context, options);
 			}
+			const issue =
+				options?.sessionId === sessionManager.getSessionId()
+					? customIssuer.begin(
+							model,
+							options?.reasoning ?? "off",
+							() => session.captureCustomAgentPermissions(),
+							signal,
+						)
+					: undefined;
 			const requestOptions = buildRequestOptions(options);
 			// Compaction and summaries use their own routing ids; only session requests
 			// replace the cache entry, so warming restarts from them. Keep warming while
@@ -470,7 +493,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const provenance = session.requestProvenance;
 			const pending =
 				options?.sessionId === sessionManager.getSessionId() ? provenance?.prepareSend(auditable) : undefined;
-			if (!pending) return modelRuntime.streamSimple(model, context, requestOptions);
+			if (!pending) {
+				const response = modelRuntime.streamSimple(model, context, requestOptions, undefined, issue?.prepared);
+				if (issue)
+					void response
+						.result()
+						.then(issue.bind)
+						.catch(() => {});
+				return response;
+			}
 			const transformHeaders = requestOptions.transformHeaders;
 			let transformedHeaders = false;
 			if (transformHeaders)
@@ -478,21 +509,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					transformedHeaders = !!extensionRunnerRef.current?.hasHandlers("before_provider_headers");
 					return transformHeaders(headers);
 				};
-			const response = modelRuntime.streamSimple(model, context, requestOptions, (messages, prepared, dispatch) => {
-				if (
-					!modelRuntime.isTrustedTextDispatch(dispatch) ||
-					!auditable() ||
-					prepared.onPayload !== transformProviderPayload
-				)
-					return;
-				// Preserve late payload handlers but revoke issuance before any such transformation.
-				prepared.onPayload = (payload) => {
-					if (extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();
-					return transformProviderPayload(payload);
-				};
-				const snapshot = pending.send(messages);
-				return transformedHeaders ? undefined : snapshot;
-			});
+			const response = modelRuntime.streamSimple(
+				model,
+				context,
+				requestOptions,
+				(messages, prepared, dispatch) => {
+					if (
+						!modelRuntime.isTrustedTextDispatch(dispatch) ||
+						!auditable() ||
+						prepared.onPayload !== transformProviderPayload
+					)
+						return;
+					// Preserve late payload handlers but revoke issuance before any such transformation.
+					prepared.onPayload = (payload) => {
+						if (extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();
+						return transformProviderPayload(payload);
+					};
+					const snapshot = pending.send(messages);
+					return transformedHeaders ? undefined : snapshot;
+				},
+				issue?.prepared,
+			);
+			if (issue)
+				void response
+					.result()
+					.then(issue.bind)
+					.catch(() => {});
 			void response.result().then((message) => {
 				if (signal?.aborted || extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();
 				else pending.bind(message);
@@ -556,11 +598,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		extensionRunnerRef,
 		sessionStartEvent: options.sessionStartEvent,
 		subagentHost: options.subagentHost,
+		customIssuer: customIssuer.session,
+		authorizeCustomAgentProject: options.authorizeCustomAgentProject,
 		workerTaskContext: options.workerTaskContext,
 		baseToolsOverride:
 			options.subagentHost === "worker" && options.sidetaskWorker
 				? Object.fromEntries(
-						createReadOnlyTools(cwd, { read: { textOnly: true } }).map((tool) => [tool.name, tool]),
+						createReadOnlyTools(cwd, { read: { textOnly: true } }).map((tool) => {
+							if (explicit) {
+								const execute = tool.execute.bind(tool);
+								tool.execute = (...args) => {
+									explicit.beforeTool(tool.name);
+									return execute(...args);
+								};
+							}
+							return [tool.name, tool];
+						}),
 					)
 				: undefined,
 	});

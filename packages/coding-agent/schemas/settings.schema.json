@@ -549,6 +549,24 @@
         "contextForking": {
           "type": "boolean",
           "default": false
+        },
+        "customAgents": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "off"
+            },
+            {
+              "type": "string",
+              "const": "global"
+            },
+            {
+              "type": "string",
+              "const": "global-and-project"
+            }
+          ],
+          "description": "Custom agent discovery scope in managed mode. Project discovery also requires trust.",
+          "default": "off"
         }
       },
       "description": "Managed task preferences. Agent-directory setting only.",

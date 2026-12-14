@@ -20,6 +20,8 @@ export interface ResolveProjectTrustedOptions {
 	extensionsResult?: LoadExtensionsResult;
 	projectTrustContext: ProjectTrustContext;
 	onExtensionError?: (message: string) => void;
+	/** Only the user's positive, non-persistent prompt selection. */
+	onSessionOnlyAllow?: () => void;
 }
 
 function formatProjectTrustPrompt(cwd: string): string {
@@ -64,7 +66,7 @@ export async function resolveProjectTrusted(options: ResolveProjectTrustedOption
 		if (result) {
 			const trusted = result.trusted === "yes";
 			if (result.remember === true) {
-				options.trustStore.set(options.cwd, trusted);
+				options.trustStore.setAutomatic(options.cwd, trusted);
 			}
 			return trusted;
 		}
@@ -91,6 +93,7 @@ export async function resolveProjectTrusted(options: ResolveProjectTrustedOption
 	const selected = await selectProjectTrustOption(options.cwd, options.projectTrustContext);
 	if (selected !== undefined) {
 		saveProjectTrustPromptResult(options.trustStore, selected);
+		if (selected.trusted && selected.updates.length === 0) options.onSessionOnlyAllow?.();
 		return selected.trusted;
 	}
 	return false;

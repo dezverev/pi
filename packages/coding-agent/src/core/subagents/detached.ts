@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
 import { Value } from "typebox/value";
 import type { ToolDef } from "../tools/index.ts";
+import { validateCustomAgent } from "./custom-agent.ts";
+import type { CustomIssuerSession } from "./custom-issuer.ts";
 import type { ImplementationPreflightError } from "./implementation.ts";
 import { type NormalizedImplementationPiece, normalizeImplementationPiece } from "./implementation-piece.ts";
 import { validateSidetask } from "./sidetask.ts";
@@ -10,6 +12,7 @@ import type { SubagentTaskManager, TaskContext, TaskRequest, TaskResult } from "
 export type Assistant = BeforeToolCallContext["assistantMessage"];
 type Execution = Parameters<ToolDef["execute"]>;
 type Result = Awaited<ReturnType<ToolDef["execute"]>>;
+export type CustomIssue = NonNullable<ReturnType<CustomIssuerSession["lookup"]>>;
 export type NativeTarget = {
 	tool: ToolDef;
 	contextForking?: boolean;
@@ -20,6 +23,7 @@ export type NativeTarget = {
 		turnId: string,
 		assistant?: Assistant,
 		detached?: boolean,
+		customIssue?: CustomIssue,
 	): {
 		manager: SubagentTaskManager;
 		request: Omit<TaskRequest<Result>, "execute" | "recheck"> & { recheck(): void };
@@ -82,6 +86,8 @@ export function reserveTarget(
 	{ authorize, filter }: DetachedHooks,
 	required: boolean,
 	signal?: AbortSignal,
+	customIssue?: CustomIssue,
+	checkManualCommit?: () => void,
 ) {
 	const role = tool.name;
 	const input = structuredClone(args);
@@ -93,6 +99,7 @@ export function reserveTarget(
 			Object.keys(value).some((key) => !Object.hasOwn(tool.parameters.properties, key))
 		)
 			throw new Error(`Invalid ${role} input`);
+		if (role === "custom_agent") validateCustomAgent(value);
 		if (role === "sidetask") validateSidetask(value, contextForking);
 		if (role === "implementationsubagent") {
 			const { task, acceptanceCriteria, focusedValidation } = value as NormalizedImplementationPiece;
@@ -103,14 +110,16 @@ export function reserveTarget(
 	freezeInput(input);
 	let prepared: ReturnType<NativeTarget["prepare"]>;
 	try {
-		prepared = prepare(callId, input, turnId, assistant, true);
+		prepared = prepare(callId, input, turnId, assistant, true, customIssue);
 	} catch {
 		throw new Error("preflight_failed: check callable role, profile and issuing parent context");
 	}
 	const { manager, request, execute } = prepared;
-	return manager.reserve(
+	const ticket = manager.reserve(
 		{
 			...request,
+			// A manual reservation is independent of the last parent run and its goal.
+			...(checkManualCommit ? { runId: turnId, goalId: undefined } : {}),
 			signal,
 			execute: async (context, token) => {
 				const candidate = structuredClone(input);
@@ -147,6 +156,8 @@ export function reserveTarget(
 						structuredClone(native.value),
 						context.signal,
 					);
+					// Filtering may await an extension while the host withdraws project trust.
+					if (request.revocationSignal) request.recheck();
 					return canonicalResult(native, filtered);
 				} catch {
 					// A failed filter grants no permission to retain its input or error.
@@ -156,4 +167,13 @@ export function reserveTarget(
 		},
 		required,
 	);
+	if (!checkManualCommit) return ticket;
+	return {
+		...ticket,
+		commit() {
+			request.recheck();
+			checkManualCommit();
+			ticket.commit();
+		},
+	};
 }

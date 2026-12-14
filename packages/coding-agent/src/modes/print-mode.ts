@@ -138,7 +138,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		// Check the whole batch before spending or printing an unrelated previous answer.
 		for (const text of [initialMessage, ...messages]) {
 			const command = text && session.classifySubagentCommand(text);
-			if (command === "sidetask" || command === "tasks")
+			if (command === "sidetask" || command === "tasks" || command === "agents")
 				throw new Error(`Manual /${command} is unavailable in print and JSON modes.`);
 		}
 		if (initialMessage) {

@@ -22,7 +22,7 @@ function describe(task: TaskSummary): string {
 	const elapsed = Math.max(0, (task.endedAt ?? Date.now()) - task.createdAt);
 	const model = workers.find((c) => c.progress?.model)?.progress?.model ?? task.progress?.model ?? task.model;
 	return [
-		`${task.role} · ${task.state} · ${task.title}`,
+		`${task.role}${task.agent ? ` ${task.agent}` : ""} · ${task.state} · ${task.title}`,
 		`${task.id} · ${model} · ${(elapsed / 1000).toFixed(1)}s · ${calls} calls · cost ${cost}`,
 	]
 		.map(taskText)

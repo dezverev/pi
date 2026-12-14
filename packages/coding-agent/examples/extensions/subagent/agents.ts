@@ -80,7 +80,17 @@ function loadAgentsFromDir(dir: string, source: "user" | "project"): AgentConfig
 		const filePath = path.join(dir, entry.name);
 		let content: string;
 		try {
-			content = fs.readFileSync(filePath, "utf-8");
+			// A profile override or a file/directory symlink can alias the native catalog.
+			// Never reinterpret its reasoning-only `tools: []` as this extension's default tools.
+			const resolved = fs.realpathSync.native(filePath);
+			const parent = path.dirname(resolved);
+			const folder = path.basename(parent).toLowerCase();
+			if (
+				folder === "custom-agents" ||
+				(folder === "agents" && path.basename(path.dirname(parent)).toLowerCase() === ".zzpi")
+			)
+				continue;
+			content = fs.readFileSync(resolved, "utf-8");
 		} catch {
 			continue;
 		}

@@ -53,6 +53,7 @@ export interface CreateAgentSessionServicesOptions {
  */
 export interface CreateAgentSessionFromServicesOptions {
 	subagentHost?: CreateAgentSessionOptions["subagentHost"];
+	authorizeCustomAgentProject?: CreateAgentSessionOptions["authorizeCustomAgentProject"];
 	services: AgentSessionServices;
 	sessionManager: SessionManager;
 	sessionStartEvent?: SessionStartEvent;
@@ -231,5 +232,6 @@ export async function createAgentSessionFromServices(
 		customTools: options.customTools,
 		sessionStartEvent: options.sessionStartEvent,
 		subagentHost: options.subagentHost,
+		authorizeCustomAgentProject: options.authorizeCustomAgentProject,
 	});
 }

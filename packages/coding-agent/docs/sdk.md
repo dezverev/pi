@@ -65,6 +65,23 @@ SDK sessions use foreground calls by default. To host [background tasks](subagen
 
 Use `session.listSubagentTasks()`, `session.inspectSubagentTask(id)` and `session.cancelSubagentTask(id)` for user controls. Inspection does not acknowledge model delivery. `task_state` reports progress; check `task_run_outcome` before `agent_settled` for the disposition of task obligations, not project approval. Optional work can outlive `waitForIdle()`. Wait or cancel and drain before navigating or replacing the session. IDs and retained reports do not survive the change.
 
+### Custom agent discovery
+
+With [custom agents](subagents.md#custom-agents) enabled, `session.listCustomAgents()` returns `{ summaries, diagnostics }` for the current generation. Summaries contain `id` and `description`, not role bodies. The SDK does not infer project authority from `SettingsManager` defaults. To permit project discovery, enable `global-and-project` and supply `authorizeCustomAgentProject` to `createAgentSession()` or `createAgentSessionFromServices()`:
+
+```typescript
+const grant = new AbortController();
+const { session } = await createAgentSession({
+  cwd: approvedRoot, // Canonical path previously authorized by the host
+  authorizeCustomAgentProject(root) {
+    if (root !== approvedRoot) return undefined;
+    return { signal: grant.signal, isTrusted: () => !grant.signal.aborted };
+  },
+});
+```
+
+The callback receives the canonical Git checkout root, or the canonical session directory outside Git. Return `undefined` for unauthorized roots. `isTrusted` must return a synchronous boolean. Abort the grant to withdraw project entries and cancel pending work. Reauthorization needs a fresh grant and generation. Bind a UI notification channel for local inspection and use `subagentHost: "sdk-long-lived"` for manual `/agents run`. Plain SDK model calls can use `custom_agent` in the foreground. Always await `session.shutdown()`.
+
 ## Prompting
 
 `prompt()` handles extension commands and expands file-based prompt templates before ordinary user messages enter the agent. For an accepted agent run, it resolves after the run finishes, including automatic retries.

@@ -22,6 +22,11 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 |---|---|
 | `/goal <prompt>` or `/goal @path/to/design.md` | Start [goal mode](subagents.md#goal-mode); `/goal off` stops automatic review and continuation |
 | `/subagents mode [legacy\|managed\|status]` | Show effective and saved [execution mode](subagents.md#execution-mode) or save a choice for `/reload`. Use `/settings` if an extension owns the command. |
+| `/agents` or `/agents show <id>` | List [custom agents](subagents.md#custom-agents) or inspect one locally by its `global:name` or `project:name` ID. Requires managed mode and custom agent discovery. |
+| `/agents run <id> <task>` | Submit a literal text assignment when idle. Runs in the foreground or as an optional background task when enabled. |
+| `/agents model <id> [provider/model\|default]` | Pick, set or clear this definition’s model override. |
+| `/agents thinking <id> [level\|default]` | Pick, set or clear the thinking level. |
+| `/agents reset <id>` | Clear both custom agent overrides. |
 | `/sidetask [on\|off\|toggle\|status\|config]` | Change active selection, show status or inspect the restricted profile. Requires [managed sidetask](subagents.md#sidetask). |
 | `/sidetask model\|globalmodel\|thinking` | Pick a project model, global model or thinking level. Append a value to set directly or `default` to reset that scope. |
 | `/sidetask run <task>` | Run an explicit-text assignment when idle. Optional background work when enabled, otherwise foreground. No conversation history copied. |

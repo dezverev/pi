@@ -1,0 +1,179 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { contentText, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { expect, test } from "vitest";
+import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
+import { createAgentSession } from "../../src/core/sdk.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
+import { SettingsManager } from "../../src/core/settings-manager.ts";
+import { ledgerOnlyTrace } from "../../src/core/subagents/activity.ts";
+import { IMPLEMENTATION_DOC_ROOT } from "../../src/core/subagents/implementation-docs.ts";
+import { SubagentTaskManager, type TaskContext } from "../../src/core/subagents/task-manager.ts";
+import { createHarness } from "./harness.ts";
+
+const role = "implementationsubagent";
+const ledger = `${IMPLEMENTATION_DOC_ROOT}/ledgers/export.ledger.md`;
+const request = {
+	implementationDoc: `${IMPLEMENTATION_DOC_ROOT}/export.md`,
+	task: "Write the empty export fixture and reader",
+	acceptanceCriteria: ["The fixture contains the expected export header"],
+	focusedValidation: ["Read the export fixture and check its header"],
+};
+const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
+	fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
+const report = `## Status
+needs-decomposition
+## Confidence
+70%
+## Low-confidence reason
+The fixture and reader require independent validation.
+## Clarifications needed
+Please assign the fixture separately from the reader.`;
+
+test.each(["clean", "mixed", "shell", "failed read", "mismatch", "blocked", "malformed"])(
+	"managed decomposition: %s",
+	async (scenario) => {
+		const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+		try {
+			const cwd = harness.tempDir;
+			const agentDir = join(cwd, "agent");
+			const profile = join(agentDir, "subagents", role);
+			mkdirSync(profile, { recursive: true });
+			mkdirSync(join(cwd, ".git"));
+			mkdirSync(join(cwd, IMPLEMENTATION_DOC_ROOT), { recursive: true });
+			writeFileSync(join(cwd, request.implementationDoc), "Approved design");
+			const model = harness.getModel();
+			const provider = { baseUrl: model.baseUrl, api: harness.faux.api, apiKey: "faux-key", models: harness.models };
+			writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { [model.provider]: provider } }));
+			writeFileSync(
+				join(profile, "settings.json"),
+				JSON.stringify({ defaultProvider: model.provider, defaultModel: model.id }),
+			);
+			const settingsManager = SettingsManager.inMemory({ subagentExecutionMode: "managed" });
+			const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true });
+			await resourceLoader.reload();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader,
+				sessionManager: SessionManager.inMemory(cwd),
+				model,
+				modelRuntime: harness.session.modelRuntime,
+				tools: [role, "read"],
+			});
+			try {
+				const clean = scenario === "clean";
+				const reply = scenario === "blocked" ? report.replace("needs-decomposition", "blocked") : report;
+				harness.setResponses([
+					call(role, request),
+					(ctx) => {
+						const user = ctx.messages.find((message) => message.role === "user");
+						const markers =
+							user &&
+							contentText(user.content).match(/<!-- implementationsubagent-confidence:[\w-]+:[\w-]+:85% -->/g);
+						const content =
+							markers?.join("\n").replace("final:85%", scenario === "mismatch" ? "final:71%" : "final:70%") ??
+							"";
+						return call("write", { path: ledger, content });
+					},
+					scenario === "mixed"
+						? call("write", { path: "outside.txt", content: "partial" })
+						: scenario === "shell"
+							? call("bash", { command: "echo test" })
+							: call("read", { path: scenario === "failed read" ? "missing.txt" : request.implementationDoc }),
+					fauxAssistantMessage(scenario === "malformed" ? "needs-decomposition" : reply),
+					call("read", { path: ledger }),
+					call(role, { ...request, task: "Write only the empty export fixture" }),
+					...(clean ? [fauxAssistantMessage("second worker reached")] : []),
+					fauxAssistantMessage("done"),
+				]);
+				await session.prompt("Delegate, inspect, and split the export work.");
+				const results = session.messages.filter((m) => m.role === "toolResult").filter((m) => m.toolName === role);
+				expect(results).toHaveLength(2);
+				expect(results[0]).toMatchObject({
+					details: {
+						handoffAccepted: false,
+						status: "blocked",
+						confidenceEvidenceValid: !["malformed", "mismatch"].includes(scenario),
+					},
+				});
+				const jobs = session.subagentTaskManager!.list();
+				expect(jobs[0].state).toBe(scenario === "malformed" ? "failed" : "blocked");
+				expect(contentText(results[1].content)).toContain(clean ? "second worker reached" : "busy or fenced");
+				expect(jobs).toHaveLength(clean ? 2 : 1);
+				if (clean) expect(jobs[1].runId).toBe(jobs[0].runId);
+			} finally {
+				session.dispose();
+			}
+		} finally {
+			harness.cleanup();
+		}
+	},
+);
+
+test.each(["duplicate", "missing end", "indirect", "override", "mutated", "skipped"])(
+	"rejects uncertain execution: %s",
+	(mode) => {
+		const trace = ledgerOnlyTrace("/repo", { path: ledger, absolute: `/repo/${ledger}` }, () => mode !== "override");
+		const args = { path: mode === "mutated" ? "other.md" : ledger };
+		const toolName = mode === "indirect" ? "codemode" : "edit";
+		const message = fauxAssistantMessage([fauxToolCall(toolName, args, { id: "one" })]);
+		trace.record({ type: "message_end", message });
+		trace.record({ type: "tool_execution_start", toolName, toolCallId: "one", args });
+		args.path = ledger;
+		if (mode !== "missing end")
+			trace.record({
+				type: "tool_execution_end",
+				toolName,
+				toolCallId: "one",
+				result: {},
+				isError: false,
+				durationMs: mode === "skipped" ? undefined : 1,
+			});
+		if (mode === "duplicate") {
+			expect(trace.verified()).toBe(true);
+			trace.record({ type: "message_end", message });
+		}
+		expect(trace.verified()).toBe(false);
+	},
+);
+
+test.each(["accounting", "cancelled", "detached", "nested", "failed"])("%s overrides decomposition", async (mode) => {
+	const manager = new SubagentTaskManager("session", 1, 1, () => ({ transfer: () => Symbol(), release() {} }));
+	const job = {
+		owner: manager.owner,
+		role: "implementationsubagent" as const,
+		turnId: "turn",
+		callId: "first",
+		runId: "run",
+		model: "model",
+		thinking: "off",
+		title: "piece",
+		cwd: ".",
+		recheck() {},
+		async execute(context: TaskContext) {
+			await context.child(role, async (child) => {
+				if (mode === "nested") await child.child("readsubagent", async () => {});
+				child.finishChild(false, { incomplete: mode === "accounting" }, "completed");
+			});
+			if (mode === "cancelled") manager.cancel(context.id);
+			return {
+				state: mode === "failed" ? ("failed" as const) : ("blocked" as const),
+				reason: "clean_decomposition",
+				value: null,
+			};
+		},
+	};
+	if (mode === "detached") {
+		const ticket = manager.reserve(job);
+		ticket.commit();
+		await manager.drain();
+		manager.acknowledge(ticket.id);
+	} else {
+		const { completion } = manager.foreground(job);
+		if (mode === "cancelled") await expect(completion).rejects.toThrow("cancelled");
+		else await completion;
+	}
+	expect(() => manager.foreground({ ...job, callId: "second" })).toThrow("busy or fenced");
+});

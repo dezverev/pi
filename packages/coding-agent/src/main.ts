@@ -62,7 +62,11 @@ import { assertValidSessionId, SessionManager } from "./core/session-manager.ts"
 import { collectSettingsDiagnostics, deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
-import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
+import {
+	createCustomAgentProjectAuthorizer,
+	hasTrustRequiringProjectResources,
+	ProjectTrustStore,
+} from "./core/trust-manager.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { loadMcpCommand } from "./extensions/mcp/cli.lazy.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
@@ -764,6 +768,8 @@ export async function main(args: string[], options?: MainOptions) {
 			: undefined;
 	const trustPromptMode: AppMode = parsed.help || parsed.listModels !== undefined ? "print" : appMode;
 	const projectTrustByCwd = new Map<string, boolean>();
+	// Ordinary trust also includes implicit and extension decisions. Only retain an explicit session choice.
+	const sessionOnlyAllows = new Map<string, ReturnType<typeof createCustomAgentProjectAuthorizer>>();
 
 	const resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
 	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
@@ -787,6 +793,13 @@ export async function main(args: string[], options?: MainOptions) {
 			? false
 			: (cachedProjectTrust ?? parsed.projectTrustOverride ?? trustStore.get(cwd) ?? !hasTrustRequiringResources);
 		const runtimeSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
+		const projectAuthorizer = (sessionOnlyAllow: boolean) =>
+			createCustomAgentProjectAuthorizer({
+				trustStore,
+				cwd,
+				projectTrustOverride: parsed.projectTrustOverride,
+				sessionOnlyAllow,
+			});
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
@@ -811,6 +824,7 @@ export async function main(args: string[], options?: MainOptions) {
 										hasUI: isInitialRuntime && trustPromptMode === "interactive",
 									}),
 								onExtensionError: (message) => projectTrustDiagnostics.push({ type: "warning", message }),
+								onSessionOnlyAllow: () => sessionOnlyAllows.set(cwd, projectAuthorizer(true)),
 							});
 							projectTrustByCwd.set(cwd, trusted);
 							return trusted;
@@ -877,11 +891,14 @@ export async function main(args: string[], options?: MainOptions) {
 			}
 		}
 
+		// Reuse only a user-selected session grant, never an implicit trust boolean.
+		const authorizeCustomAgentProject = sessionOnlyAllows.get(cwd) ?? projectAuthorizer(false);
 		const created = await createAgentSessionFromServices({
 			services,
 			sessionManager,
 			sessionStartEvent,
 			subagentHost,
+			authorizeCustomAgentProject,
 			model: sessionOptions.model,
 			thinkingLevel: sessionOptions.thinkingLevel,
 			scopedModels: sessionOptions.scopedModels,

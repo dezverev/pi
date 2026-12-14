@@ -3,7 +3,7 @@ import type { UsageTotals } from "../usage-totals.ts";
 import type { ChildToolCall, ChildUsage } from "./activity.ts";
 import type { SubagentName } from "./names.ts";
 
-type Role = SubagentName | "sidetask";
+type Role = SubagentName | "sidetask" | "custom_agent";
 type Terminal = "completed" | "blocked" | "failed" | "cancelled";
 type State = "reserved" | "queued" | "running" | "draining" | Terminal;
 const implementation = "implementationsubagent";
@@ -25,6 +25,7 @@ export interface TaskIdentity {
 	goalId?: string;
 	leafId?: string;
 	role: Role;
+	agent?: string;
 	title: string;
 	model: string;
 	thinking: string;
@@ -124,6 +125,7 @@ function summary(s: TaskStatus) {
 		id,
 		label,
 		role,
+		...(s.agent && { agent: s.agent }),
 		state,
 		sequence,
 		detached,
@@ -253,6 +255,8 @@ export interface ImplementationLease {
 
 export interface TaskRequest<T> extends TaskIdentity {
 	signal?: AbortSignal;
+	/** Unlike the launcher signal, authority must remain valid through descendant cleanup. */
+	revocationSignal?: AbortSignal;
 	/** Resolve ambiguous worker defaults on admission when dispatch must wait. */
 	bindQueuedProfile?(signal: AbortSignal): Promise<{ model: string; thinking: string }>;
 	/** Compare the frozen binding with current permissions/profile; throw on drift. */
@@ -272,6 +276,7 @@ interface Live {
 	timer?: ReturnType<typeof setTimeout>;
 	expires: number;
 	unlink?: () => void;
+	revocation?: { signal: AbortSignal; unlink(): void };
 	start(): Promise<TaskResult<unknown>>;
 	resolve?: (result: TaskCompletion<unknown>) => void;
 	reject?: (error: unknown) => void;
@@ -525,7 +530,7 @@ export class SubagentTaskManager {
 			commit: () => {
 				const job = this.live.get(id);
 				if (job?.status.state !== "reserved") throw new Error("Reservation unavailable");
-				if (Date.now() >= job.expires || this.closed) {
+				if (Date.now() >= job.expires || this.closed || job.revocation?.signal.aborted) {
 					this.rollback(job);
 					throw new Error("Reservation expired");
 				}
@@ -550,7 +555,8 @@ export class SubagentTaskManager {
 	private admit<T>(request: TaskRequest<T>, detached: boolean, required: boolean): Live {
 		if (this.admitting || this.closed || this.fenced || request.owner !== this.owner)
 			throw new Error("Inactive task owner");
-		if (request.signal?.aborted) throw new Error("Task cancelled");
+		const { signal, revocationSignal } = request;
+		if (signal?.aborted || revocationSignal?.aborted) throw new Error("Task cancelled");
 		const { owner, turnId, callId, runId, goalId, leafId, role, model, thinking, cwd } = request;
 		if (!turnId || !callId || !runId) throw new Error("Missing task identity");
 		const key = createHash("sha256")
@@ -576,6 +582,7 @@ export class SubagentTaskManager {
 			goalId,
 			leafId,
 			role,
+			...(role === "custom_agent" && request.agent ? { agent: request.agent.slice(0, 56) } : {}),
 			model: displayModel(model),
 			thinking,
 			title: request.title.slice(0, 120),
@@ -604,8 +611,9 @@ export class SubagentTaskManager {
 			thinking,
 			cwd,
 			title: status.title,
+			agent: status.agent,
 		});
-		const { execute, recheck, signal } = request;
+		const { execute, recheck } = request;
 		const job: Live = {
 			status,
 			controller: new AbortController(),
@@ -647,7 +655,7 @@ export class SubagentTaskManager {
 				this.admitting = false;
 			}
 			if (!job.lease) throw new Error("Implementation busy");
-			if (signal?.aborted || this.closed) {
+			if (signal?.aborted || revocationSignal?.aborted || this.closed) {
 				try {
 					job.lease.release();
 				} catch (error) {
@@ -665,6 +673,14 @@ export class SubagentTaskManager {
 			signal.addEventListener("abort", abort, { once: true });
 			job.unlink = () => signal.removeEventListener("abort", abort);
 		}
+		if (revocationSignal) {
+			const revoke = () => this.stop(job, "cancelled");
+			revocationSignal.addEventListener("abort", revoke, { once: true });
+			job.revocation = {
+				signal: revocationSignal,
+				unlink: () => revocationSignal.removeEventListener("abort", revoke),
+			};
+		}
 		return job;
 	}
 
@@ -678,6 +694,7 @@ export class SubagentTaskManager {
 		if (job.status.state !== "reserved" || !this.live.has(job.status.id)) return;
 		clearTimeout(job.timer);
 		job.unlink?.();
+		job.revocation?.unlink();
 		job.status.state = "cancelled";
 		job.status.launchFailed = true;
 		job.status.endedAt = Date.now();
@@ -710,7 +727,8 @@ export class SubagentTaskManager {
 	private pump(): void {
 		while (!this.closed && this.queue.length && this.free > 0) {
 			const next = this.queue.shift()!;
-			if (Date.now() >= next.expires) this.stop(next, "timeout");
+			if (next.revocation?.signal.aborted) this.stop(next, "cancelled");
+			else if (Date.now() >= next.expires) this.stop(next, "timeout");
 			else this.dispatch(next);
 		}
 		for (const notify of [...this.wake]) notify();
@@ -850,6 +868,9 @@ export class SubagentTaskManager {
 		const { status } = job;
 		clearTimeout(job.timer);
 		job.unlink?.();
+		job.revocation?.unlink();
+		// A late report may still contain affirmative text and structured fields after revocation.
+		if (job.revocation?.signal.aborted) result = { state: "failed", value: null };
 		if (!job.stop && Date.now() >= job.expires) job.stop = "timeout";
 		status.endedAt = Date.now();
 		const possibleEffects = !!job.executing && !result.beforeEffects;
@@ -910,7 +931,19 @@ export class SubagentTaskManager {
 			}
 			if (status.role === implementation && status.state !== "completed") {
 				status.possiblePartialEdits = status.detached ? possibleEffects : status.startedAt !== undefined;
-				this.rejectedRuns.add(status.runId);
+				// Only a native foreground decomposition survives as blocked without fencing the run.
+				const worker = status.children[0];
+				if (
+					status.detached ||
+					status.state !== "blocked" ||
+					status.reason !== "clean_decomposition" ||
+					result.reportLost ||
+					status.childCount !== 1 ||
+					worker?.role !== implementation ||
+					worker.failed ||
+					worker.status !== "completed"
+				)
+					this.rejectedRuns.add(status.runId);
 			}
 			this.publish(status);
 			if (job.stop && !thrown && result.state === "failed" && result.retainFailureOnStop)

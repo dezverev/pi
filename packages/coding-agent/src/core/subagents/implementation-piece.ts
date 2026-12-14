@@ -206,6 +206,13 @@ function parseConfidenceStage(markdown: string): StageResult<ParsedConfidenceSta
 	}
 	const confidenceIndex = skipBlankLines(lines, confidenceHeading + 1);
 	const match = /^(0|[1-9]\d?|100)%?$/.exec(lines[confidenceIndex]?.trim() ?? "");
+	for (let i = confidenceIndex + 1; i < lines.length; i++) {
+		const line = lines[i]!;
+		if (normalizeLevelTwoHeading(line)) break;
+		if (/^\d+%?$/.test(line.trim())) {
+			return parseFailure("format", "confidence-value-format", "Confidence must contain only one score.");
+		}
+	}
 	if (!match) {
 		return parseFailure(
 			"format",

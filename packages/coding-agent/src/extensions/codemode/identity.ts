@@ -10,10 +10,11 @@ interface TaskTransport {
 
 // Validated arguments are unique to the invocation; never index by a model-provided ID alone.
 const transports = new WeakMap<object, TaskTransport>();
-// Foreground-only inherited context needs source authorization without task token transport.
-const inheritedSources = new WeakMap<object, (outerId: string, source: string) => void>();
+// Foreground calls need source authorization independently of task token transport.
+type SourceBinding = (outerId: string, source: string, execution: object) => (() => boolean) | undefined;
+const inheritedSources = new WeakMap<object, SourceBinding>();
 
-export function bindInheritedSource(input: object, bind: (outerId: string, source: string) => void): void {
+export function bindInheritedSource(input: object, bind: SourceBinding): void {
 	inheritedSources.set(input, bind);
 }
 
@@ -21,12 +22,30 @@ export function bindTaskTransport(input: object, transport: TaskTransport): void
 	transports.set(input, transport);
 }
 
-export function takeTaskTransport(input: object, outerId: string, source: string): TaskTransport | undefined {
-	inheritedSources.get(input)?.(outerId, source);
+// A caller ID alone cannot distinguish a sandbox call from an extension using ctx.executeTool.
+const scriptInputs = new WeakMap<object, object>();
+
+export function takeTaskTransport(input: object, outerId: string, source: string) {
+	const bind = inheritedSources.get(input);
 	inheritedSources.delete(input);
 	const transport = transports.get(input);
 	transports.delete(input);
-	return transport?.outerId === outerId ? transport : undefined;
+	// Never key execution authority by the hook-visible input, which a handler could retain.
+	const execution = {};
+	const catalogCurrent = bind?.(outerId, source, execution);
+	return {
+		catalogCurrent,
+		transport: transport?.outerId === outerId ? transport : undefined,
+		bindScriptInput(args: object) {
+			if (bind) scriptInputs.set(args, execution);
+		},
+	};
+}
+
+export function takeScriptInput(args: object): object | undefined {
+	const script = scriptInputs.get(args);
+	scriptInputs.delete(args);
+	return script;
 }
 
 export function registerCodemodeExecutor(execute: object): void {

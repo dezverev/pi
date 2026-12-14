@@ -394,6 +394,13 @@ export const SettingsSchema = Type.Object(
 						}),
 					),
 					contextForking: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.subagentTasks.contextForking })),
+					customAgents: Type.Optional(
+						Type.Union([Type.Literal("off"), Type.Literal("global"), Type.Literal("global-and-project")], {
+							description:
+								"Custom agent discovery scope in managed mode. Project discovery also requires trust.",
+							default: SETTINGS_DEFAULTS.subagentTasks.customAgents,
+						}),
+					),
 				},
 				{ description: "Managed task preferences. Agent-directory setting only.", additionalProperties: false },
 			),

@@ -56,13 +56,18 @@ async function setup(mode: "legacy" | "managed" = "managed", backgroundExecution
 		showError: vi.fn(),
 	});
 	Object.defineProperty(host, "session", { value: session });
-	function launch(execute: TaskRequest<unknown>["execute"], role: TaskRequest<unknown>["role"] = "readsubagent") {
+	function launch(
+		execute: TaskRequest<unknown>["execute"],
+		role: TaskRequest<unknown>["role"] = "readsubagent",
+		agent?: string,
+	) {
 		const ticket = manager.reserve({
 			owner: manager.owner,
 			callId: crypto.randomUUID(),
 			turnId: "turn",
 			runId: "run",
 			role,
+			agent,
 			title: "inspect\x1b[2J\u202etest",
 			model: "fixture/model",
 			thinking: "off",
@@ -100,6 +105,19 @@ it.each([
 	expect(session.classifySubagentCommand("/tasks")).toBeUndefined();
 	await session.prompt("/tasks");
 	expect(extension).toHaveBeenCalledOnce();
+});
+
+it("keeps same-stem custom agents distinct in list and detail", async () => {
+	const { launch, manager, open } = await setup();
+	const agents = ["global:audit", "project:audit"];
+	const ids = agents.map((agent) => launch(async () => ({ state: "completed", value: null }), "custom_agent", agent));
+	await manager.drain();
+	const list = await open("/tasks");
+	for (const agent of agents) expect(list.render(120).join(" ")).toContain(`custom_agent ${agent}`);
+	list.handleInput("z");
+	const detail = await open(`/tasks ${ids[1]}`);
+	expect(detail.render(120).join(" ")).toContain("custom_agent project:audit");
+	expect(detail.render(120).join(" ")).not.toContain("global:audit");
 });
 
 it("renders live shared history, coalesces completions and releases a closed overlay", async () => {

@@ -87,6 +87,10 @@ function subagentSnapshot(settings: SubagentPreferences): SubagentExecutionSnaps
 			if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 16) {
 				throw new Error("Invalid subagentTasks.maxConcurrentTasks: expected an integer from 1 to 16");
 			}
+		} else if (key === "customAgents") {
+			if (value !== "off" && value !== "global" && value !== "global-and-project") {
+				throw new Error("Invalid subagentTasks.customAgents: expected off, global or global-and-project");
+			}
 		} else if (!Object.hasOwn(SETTINGS_DEFAULTS.subagentTasks, key) || typeof value !== "boolean") {
 			throw new Error(`Invalid subagentTasks.${key}: expected a supported boolean preference`);
 		}
@@ -316,6 +320,7 @@ export class SettingsManager {
 	private projectSettings: Settings;
 	private settings: Settings;
 	private projectTrusted: boolean;
+	private projectTrustController?: AbortController;
 	private modifiedFields = new Set<keyof Settings>(); // Track global fields modified during session
 	private modifiedNestedFields = new Map<keyof Settings, Set<string>>(); // Track global nested field modifications
 	private modifiedProjectFields = new Set<keyof Settings>(); // Track project fields modified during session
@@ -519,6 +524,13 @@ export class SettingsManager {
 		return this.projectTrusted;
 	}
 
+	/** Revocation only: a live signal is not itself a project grant. */
+	get projectTrustSignal(): AbortSignal {
+		if (!this.projectTrusted) return AbortSignal.abort();
+		this.projectTrustController ??= new AbortController();
+		return this.projectTrustController.signal;
+	}
+
 	setProjectTrusted(trusted: boolean): void {
 		if (this.projectTrusted === trusted) {
 			return;
@@ -532,6 +544,9 @@ export class SettingsManager {
 			this.projectSettings = {};
 			this.projectSettingsLoadError = null;
 			this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+			const previous = this.projectTrustController;
+			this.projectTrustController = undefined;
+			previous?.abort();
 			return;
 		}
 

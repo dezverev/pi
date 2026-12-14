@@ -1,7 +1,8 @@
 import { createRequire } from "node:module";
 import { isBunBinary, isBundledNode } from "../../config.ts";
 import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
-import { admitSidetask, selectModel, workerThinking } from "./child.ts";
+import { admitCustomAgent, admitSidetask, selectModel, workerThinking } from "./child.ts";
+import type * as CustomGeneration from "./custom-generation.ts";
 import type * as Managed from "./foreground.ts";
 import { ImplementationPreflightError } from "./implementation.ts";
 import { subagentName } from "./names.ts";
@@ -18,11 +19,18 @@ export function loadManaged(): typeof Managed {
 	return load(import.meta.url.endsWith(".ts") ? "./foreground.ts" : "./foreground.js");
 }
 
+export function loadCustomGeneration(): typeof CustomGeneration {
+	if (isBundledNode || isBunBinary) return require("./custom-generation.js");
+	const load = createRequire(import.meta.url);
+	return load(import.meta.url.endsWith(".ts") ? "./custom-generation.ts" : "./custom-generation.js");
+}
+
 // Always run roles through the host graph, even when a source loader and native
 // require use different module caches. In particular there is only one role lock.
 function foregroundServices() {
 	return {
 		DEFAULT_THINKING_LEVEL,
+		admitCustomAgent,
 		admitSidetask,
 		selectModel,
 		workerThinking,

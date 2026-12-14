@@ -142,7 +142,7 @@ function projectSubagentPaths(
 	return { configDirectory, rolesDirectory, modelFile: join(rolesDirectory, `${name}.json`) };
 }
 
-function findProjectRoot(cwd: string): string {
+export function findProjectRoot(cwd: string): string {
 	let current = cwd;
 	while (true) {
 		const marker = lstatIfPresent(join(current, ".git"));

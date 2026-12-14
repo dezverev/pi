@@ -1,7 +1,15 @@
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
-import { type Api, type AssistantMessage, contentText, type ImageContent, type Model } from "@earendil-works/pi-ai";
+import { isDeepStrictEqual } from "node:util";
+import {
+	type Api,
+	type AssistantMessage,
+	contentText,
+	type ImageContent,
+	type Model,
+	type Provider,
+} from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/compat";
 import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
 import type { AppendUsageHandler } from "../extensions/index.ts";
@@ -15,8 +23,11 @@ import {
 import type { ModelRuntime } from "../model-runtime.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
-import type { SettingsManager } from "../settings-manager.ts";
-import { type ChildActivity, createChildActivity, recordChildUsage } from "./activity.ts";
+import { SettingsManager } from "../settings-manager.ts";
+import { type ChildActivity, createChildActivity, ledgerOnlyTrace, recordChildUsage } from "./activity.ts";
+import type { CustomAgentRunner } from "./custom-agent.ts";
+import type { CustomAgentEntry } from "./custom-catalog.ts";
+import { type CustomAgentRoute, selectCustomAgentModel } from "./custom-model.ts";
 import { getImplementationInstructions } from "./implementation-prompt.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
 import {
@@ -24,6 +35,7 @@ import {
 	getSubagentModels,
 	loadSidetaskProfile,
 	loadSubagentProfile,
+	researchResources,
 	sidetaskSelection,
 } from "./profile.ts";
 import { readProjectSubagentModel } from "./project-model.ts";
@@ -34,6 +46,7 @@ import type { SidetaskRunner } from "./sidetask.ts";
 import type { TaskContext } from "./task-manager.ts";
 
 export interface ChildEnvironment {
+	onCleanDecomposition?: () => void;
 	taskContext?: TaskContext;
 	checkProfile?: (model: string, thinking: string) => void;
 	takeQueuedRuntime?: () => ModelRuntime | undefined;
@@ -57,6 +70,7 @@ export type ChildModelResolutionFailure =
 	| "no-available-model";
 
 export type ChildResult = ChildActivity & {
+	ledgerOnly?: true;
 	sessionFile?: string;
 	isolated: boolean;
 	durationMs: number;
@@ -83,7 +97,7 @@ type ChildTask = {
 	cwd?: string;
 	images?: ImageContent[];
 } & (
-	| { name: "implementationsubagent" }
+	| { name: "implementationsubagent"; ledger?: { path: string; absolute: string } }
 	| { name: Exclude<SubagentName, "implementationsubagent">; instructions: string }
 );
 
@@ -101,17 +115,18 @@ type SidetaskAuthority = Pick<Parameters<typeof loadSidetaskProfile>[0], "parent
 	nativeCallable: ReadonlySet<string>;
 };
 
-type ResearchTask = {
-	name: "sidetask";
+type ResearchTask = (
+	| { name: "sidetask"; selected?: ReturnType<typeof selectedContext> }
+	| { name: "custom_agent"; selected?: never; check(tools: string[], model: Model<Api>, prepared?: Provider): void }
+) & {
 	prompt: string;
-	selected?: ReturnType<typeof selectedContext>;
 	cwd?: never;
 	images?: never;
 	load: (
 		signal: AbortSignal,
 		onRuntimeCreated: (runtime: ModelRuntime) => void,
 	) => Promise<{
-		services: Awaited<ReturnType<typeof loadSidetaskProfile>>;
+		services: Omit<Awaited<ReturnType<typeof loadSidetaskProfile>>, "source">;
 		tools: string[];
 		canDebug: false;
 		rustTool: undefined;
@@ -217,6 +232,132 @@ export function admitSidetask(
 	});
 }
 
+// Only detached, bounded activity is safe to pass to observers or persist in parent details.
+function customActivity(activity: ChildActivity): ChildActivity {
+	const offset = Math.max(0, activity.toolCalls.length - 32);
+	return {
+		...activity,
+		toolCalls: activity.toolCalls.slice(offset).map(({ name, status, isError }, index) => ({
+			id: String(offset + index + 1),
+			name: ["read", "grep", "find", "ls"].includes(name) ? name : "unavailable",
+			args: {},
+			status,
+			isError,
+		})),
+	};
+}
+
+export function admitCustomAgent(
+	environment: ChildEnvironment,
+	binding: {
+		entry: CustomAgentEntry;
+		runtime: ModelRuntime;
+		parent: CustomAgentRoute;
+		allows?: (id: string, model: Model<Api>) => boolean;
+		signal?: AbortSignal;
+		authority: () => { enabled: boolean; nativeCallable: ReadonlySet<string> };
+	},
+) {
+	if (environment.taskContext) throw new Error("Nested custom agent is not allowed");
+	const { entry, runtime, signal: revoked, authority, allows } = binding;
+	const root = { ...environment, persist: false, blockImages: true, blockToolImages: true, allowReadSubagent: false };
+	const parent = structuredClone(binding.parent);
+	const current = () => {
+		revoked?.throwIfAborted();
+		const { enabled, nativeCallable } = authority();
+		revoked?.throwIfAborted();
+		if (!enabled) throw new Error("Custom agent is disabled or not callable");
+		return nativeCallable;
+	};
+	const first = current();
+	const excluded = createToolNameMatcher(root.excludedTools ?? []);
+	const ceiling = entry.definition.tools.filter((name) => first.has(name) && !excluded(name));
+	const select = () => selectCustomAgentModel(root.agentDir, entry, runtime, parent);
+	// Keep the snapshot private: even the worker session receives a separate copy.
+	const pinned = structuredClone(select());
+	const { model, thinkingLevel } = pinned;
+	const provider = runtime.getProvider(model.provider);
+	if (!provider || (allows && !allows(entry.id, model))) throw new Error("Custom agent provider unavailable");
+	const stream = provider.streamSimple;
+	const revalidate = () => {
+		const callable = current();
+		if (
+			!isDeepStrictEqual(select(), pinned) ||
+			!isDeepStrictEqual(runtime.getModel(model.provider, model.id), model) ||
+			(allows && !allows(entry.id, model)) ||
+			runtime.getProvider(model.provider) !== provider ||
+			provider.streamSimple !== stream
+		)
+			throw new Error("Custom agent profile changed after admission");
+		return callable;
+	};
+	const bind =
+		(context: TaskContext): CustomAgentRunner =>
+		async ({ agent, instructions, prompt }, signal, onProgress) => {
+			if (agent !== entry.id) throw new Error("Custom agent identity changed");
+			const task: ResearchTask = {
+				name: "custom_agent",
+				prompt: JSON.stringify({ role: entry.definition.body, assignment: JSON.parse(prompt) }),
+				check(tools, request, prepared) {
+					const callable = revalidate();
+					if (prepared && prepared !== provider) throw new Error("Custom agent provider changed");
+					if (!isDeepStrictEqual(request, model) || tools.some((name) => !callable.has(name)))
+						throw new Error("Custom agent authority changed");
+				},
+				async load(workerSignal) {
+					const allowed = revalidate();
+					workerSignal.throwIfAborted();
+					const tools = ceiling.filter((name) => allowed.has(name));
+					const settingsManager = SettingsManager.inMemory(
+						{
+							images: { blockImages: true },
+							compaction: { enabled: false },
+							retry: { enabled: false },
+							cacheWarming: "off",
+							defaultTools: tools,
+						},
+						{ projectTrusted: false },
+					);
+					return {
+						services: {
+							cwd: root.cwd,
+							agentDir: root.agentDir,
+							model: structuredClone(model),
+							thinkingLevel,
+							modelRuntime: runtime,
+							resourceLoader: researchResources(instructions),
+							settingsManager,
+							diagnostics: [],
+						},
+						tools,
+						canDebug: false,
+						rustTool: undefined,
+					};
+				},
+			};
+			const result = await runWorker(
+				task,
+				{
+					...root,
+					taskContext: context,
+					checkProfile: (model, thinking) => context.selectProfile?.(model, thinking),
+				},
+				signal && revoked ? AbortSignal.any([signal, revoked]) : (signal ?? revoked),
+				(snapshot) => onProgress(customActivity(snapshot)),
+			);
+			// Cleanup can deliver a usage receipt to a listener that revokes the project.
+			revoked?.throwIfAborted();
+			return { ...result, ...customActivity(result) };
+		};
+	return Object.assign(bind, {
+		model: `${model.provider}/${model.id}`,
+		thinking: thinkingLevel,
+		recheck() {
+			revalidate();
+		},
+	});
+}
+
 export async function runChildAgent(
 	task: ChildTask,
 	environment: ChildEnvironment,
@@ -234,6 +375,7 @@ async function runWorker(
 ): Promise<ChildResult> {
 	if (!environment.taskContext) {
 		if (task.name === "sidetask") throw new Error("Sidetask requires managed execution");
+		if (task.name === "custom_agent") throw new Error("Custom agent requires managed execution");
 		return executeChild(task, environment, parentSignal, onProgress);
 	}
 	return environment.taskContext.child(
@@ -380,7 +522,7 @@ async function executeChild(
 			if (cleanup) cleanup.flush = () => runtime.settleCredentialWrites();
 		};
 		const isImplementation = task.name === "implementationsubagent";
-		const research = task.name === "sidetask";
+		const research = "load" in task;
 		const { services, tools, canDebug, rustTool } = research
 			? await task.load(signal, track)
 			: await loadSpecialist(task, environment, cwd, signal, cleanup ? track : undefined);
@@ -436,9 +578,54 @@ async function executeChild(
 			signal.throwIfAborted();
 		}
 		const { provider, id } = model;
+		// Tool exceptions can become ordinary tool results. Never resume after a failed authority check.
+		let denied = false;
+		const checkCustom = (request: Model<Api>, prepared?: Provider) => {
+			if (denied) throw new Error("Custom agent authority withdrawn");
+			denied = true;
+			signal.throwIfAborted();
+			checkSession();
+			if (task.name === "custom_agent") task.check(tools, request, prepared);
+			signal.throwIfAborted();
+			denied = false;
+		};
 		const { session } = await createAgentSession({
 			subagentHost: "worker",
 			sidetaskWorker: research,
+			explicitWorker:
+				task.name === "custom_agent"
+					? {
+							beforeTool(name) {
+								checkCustom(model);
+								if (!tools.includes(name)) throw new Error("Custom agent tool unavailable");
+							},
+							stream(request, context, options) {
+								const check = (actual = request, prepared?: Provider) => {
+									options?.signal?.throwIfAborted();
+									checkCustom(actual, prepared);
+									if ((options?.reasoning ?? "off") !== expected)
+										throw new Error("Custom agent effort changed");
+								};
+								check();
+								return modelRuntime.streamSimple(
+									request,
+									context,
+									{
+										...options,
+										sessionId: undefined,
+										cacheRetention: "none",
+										maxRetries: 0,
+										onPayload(payload) {
+											check();
+											return payload;
+										},
+									},
+									undefined,
+									check,
+								);
+							},
+						}
+					: undefined,
 			inheritedStream:
 				research && task.selected
 					? (model, context, options) => {
@@ -465,7 +652,7 @@ async function executeChild(
 				throw new Error(`${task.name} worker profile changed after admission`);
 		};
 		if (cleanup) {
-			if (!research || !task.selected)
+			if (!research || (task.name === "sidetask" && !task.selected))
 				modelRuntime.guardWorkerRequests((request, thinking) => {
 					signal.throwIfAborted();
 					checkSession();
@@ -486,8 +673,18 @@ async function executeChild(
 		let final: AssistantMessage | undefined;
 		let interrupted: { status: "failed" | "loop_detected"; text: string } | undefined;
 		const repeated = createLoopCheck();
+		const trace =
+			isImplementation && task.ledger
+				? ledgerOnlyTrace(cwd, task.ledger, (name) =>
+						session.captureCustomAgentPermissions().nativeCallable.includes(name),
+					)
+				: undefined;
 		const unsubscribe = session.subscribe((event) => {
-			if (activity.record(event)) onProgress?.(activity.snapshot());
+			trace?.record(event);
+			if (activity.record(event)) {
+				const snapshot = activity.snapshot();
+				onProgress?.(trace ? structuredClone(snapshot) : snapshot);
+			}
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				final = event.message;
 				if (repeated(final)) {
@@ -533,6 +730,10 @@ async function executeChild(
 				isolated,
 				durationMs: performance.now() - startedAt,
 				stopReason: final?.stopReason,
+				...(trace?.verified() &&
+					loader.getExtensions().extensions.every((extension) => extension.path.startsWith("builtin:")) && {
+						ledgerOnly: true as const,
+					}),
 			};
 			if (signal.aborted) return { ...details, ...abortResult(timeout) };
 			if (interrupted) return { ...details, ...interrupted };

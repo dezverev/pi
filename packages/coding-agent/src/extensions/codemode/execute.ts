@@ -519,7 +519,7 @@ export async function executeCodemode(
 	// Show the script as running before its first nested call, so the row's timer starts.
 	publish();
 
-	const transport = takeTaskTransport(input, toolCallId, source);
+	const { transport, bindScriptInput, catalogCurrent } = takeTaskTransport(input, toolCallId, source);
 	transport?.bindSource(source);
 	let touchedTask = false;
 	let ambiguousExport = false;
@@ -552,6 +552,8 @@ export async function executeCodemode(
 			const callStartedAt = performance.now();
 			// Only tools from ctx.tools are callable, so ctx is set here.
 			if (!ctx) throw new Error("Tool calls need a session");
+			if ((tool.name === "custom_agent" || tool.name === "task_start") && args && typeof args === "object")
+				bindScriptInput(args);
 			const outcome = await ctx.executeTool(tool.name, args, { signal: callSignal });
 			record.id = outcome.toolCall.id;
 			record.durationMs = performance.now() - callStartedAt;
@@ -605,7 +607,7 @@ export async function executeCodemode(
 		sandbox = new CodemodeSandbox({
 			tools: sandboxTools,
 			globals: [
-				...createDiscoveryGlobals(callable, samples, options),
+				...createDiscoveryGlobals(callable, samples, options, catalogCurrent),
 				...(options.models && ctx
 					? createModelGlobals(ctx.modelRegistry, toolCallId, calls, publish, addModelUsage, addGeneratedImages)
 					: []),
@@ -722,7 +724,9 @@ function createDiscoveryGlobals(
 	tools: readonly AgentTool<any>[],
 	samples: ReadonlyMap<string, string>,
 	options: CodemodeToolOptions,
+	catalogCurrent?: () => boolean,
 ): CodemodeTool[] {
+	const available = (name: string) => name !== "custom_agent" || !catalogCurrent || catalogCurrent();
 	const ranker = new Bm25Ranker();
 	const entry = (name: string) => ({ name: toCodemodeIdentifier(name), description: samples.get(name) ?? "" });
 	return [
@@ -741,6 +745,7 @@ function createDiscoveryGlobals(
 					throw new Error("searchTools() namespace must be a string");
 				}
 				const documents = tools.flatMap((tool) => {
+					if (!available(tool.name)) return [];
 					const toolNamespace = options.getToolNamespace?.(tool.name);
 					if (namespace && (!toolNamespace || !isNamespaceName(toolNamespace, namespace))) return [];
 					return [createToolSearchDocument(tool, toolNamespace)];
@@ -757,7 +762,7 @@ function createDiscoveryGlobals(
 				const tool = tools.find(
 					(candidate) => candidate.name === name || toCodemodeIdentifier(candidate.name) === name,
 				);
-				return tool ? samples.get(tool.name) : undefined;
+				return tool && available(tool.name) ? samples.get(tool.name) : undefined;
 			},
 		},
 		{
@@ -769,6 +774,7 @@ function createDiscoveryGlobals(
 				let namespace: ToolNamespace | undefined;
 				const names: string[] = [];
 				for (const tool of tools) {
+					if (!available(tool.name)) continue;
 					const toolNamespace = options.getToolNamespace?.(tool.name);
 					if (!toolNamespace || !isNamespaceName(toolNamespace, name)) continue;
 					namespace ??= toolNamespace;

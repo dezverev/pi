@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Native custom agents](docs/subagents.md#custom-agents):** Define read-only advisers in Markdown, run them with explicit context, and monitor independent background work from `/tasks` or RPC.
+
+### Breaking Changes
+
+- SDK consumers with explicitly typed `SettingsCallbacks.onSubagentExecutionChange` handlers must accept `{ customAgents: "off" | "global" | "global-and-project" }`. SDK and RPC clients that match task roles exhaustively must handle `custom_agent`.
+
+### Added
+
+- Use `/agents` to inspect and run global or trusted project roles and set per-agent model and thinking preferences. [Custom agents](docs/subagents.md#custom-agents) require managed execution and are off by default.
+
+### Changed
+
+- Implementation workers can edit explicitly approved files in other repositories and use isolated temporary test fixtures outside the launch repository.
+- Managed foreground implementation can accept a smaller assignment after a verified ledger-only `needs-decomposition` report, without treating the original handoff as successful.
+
+### Fixed
+
+- Fixed the task polling guard stopping required retrieval after a successful wait, missing failed result filters, and overlooking independent work done through codemode.
+
 ## [1.9.2] - 2026-12-13
 
 ### New Features

@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { reserveImplementation } from "../src/core/subagents/implementation.ts";
 import {
@@ -607,6 +608,69 @@ describe("queue and execution", () => {
 		await expect(first.completion).rejects.toThrow(/cancelled/);
 		expect(release).toHaveBeenCalledOnce();
 		expect(manager.status(first.id)).toMatchObject({ state: "cancelled", possiblePartialEdits: true });
+	});
+
+	it("unlinks authority on rollback, expiry, queued cancellation and completion", async () => {
+		const grant = new AbortController();
+		const project = { role: "custom_agent", agent: "project:audit", revocationSignal: grant.signal } as const;
+		const listeners = () => getEventListeners(grant.signal, "abort");
+		const first = manager.reserve(request(project));
+		expect(listeners()).toHaveLength(1);
+		first.rollback();
+		expect(listeners()).toHaveLength(0);
+		manager.reserve(request(project));
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(listeners()).toHaveLength(0);
+		const normal = launch(project);
+		const queued = launch(project);
+		expect(listeners()).toHaveLength(2);
+		manager.cancel(queued);
+		expect(listeners()).toHaveLength(1);
+		await manager.drain();
+		expect(listeners()).toHaveLength(0);
+		const pending = manager.reserve(request(project));
+		grant.abort();
+		expect(() => pending.commit()).toThrow(/unavailable/);
+		expect(() => manager.reserve(request(project))).toThrow(/cancelled/);
+		expect(manager.busy).toBe(false);
+		expect(manager.result(normal)).toEqual(ok);
+	});
+
+	it("keeps a committed grant through descendant cleanup and discards late success", async () => {
+		const launcher = new AbortController();
+		const grant = new AbortController();
+		const held = gate();
+		let descendant!: TaskContext;
+		const id = launch({
+			role: "custom_agent",
+			agent: "project:audit",
+			signal: launcher.signal,
+			revocationSignal: grant.signal,
+			async execute(root) {
+				void root.child("custom_agent", async (child) => {
+					descendant = child;
+					await held.wait;
+					child.finishChild(true, {
+						incomplete: false,
+						totals: { input: 10, output: 4, cost: 5, cacheRead: 0, cacheWrite: 0 },
+					});
+				});
+				return { state: "completed", value: { structuredContent: { status: "completed" } } };
+			},
+		});
+		launcher.abort();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(descendant.signal.aborted).toBe(false);
+		grant.abort();
+		expect(descendant.signal.aborted).toBe(true);
+		expect(manager.status(id)).toMatchObject({ state: "draining", activeChildren: 1 });
+		const next = launch();
+		expect(manager.status(next)?.state).toBe("queued");
+		held.release();
+		await manager.drain();
+		expect(manager.result(id)).toEqual({ state: "cancelled", reason: "cancelled", value: null });
+		expect(manager.inspect(id)?.children).toMatchObject([{ hasReceipt: true, usage: { cost: 5 } }]);
+		expect(manager.result(next)).toEqual(ok);
 	});
 
 	it("transfers signal ownership at commit, isolates run cancellation and fences shutdown", async () => {

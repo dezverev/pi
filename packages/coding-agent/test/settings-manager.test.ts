@@ -415,11 +415,23 @@ describe("SettingsManager", () => {
 		const path = join(agentDir, "settings.json");
 		const defaults = {
 			mode: "legacy",
-			tasks: { sidetask: false, backgroundExecution: false, maxConcurrentTasks: 3, contextForking: false },
+			tasks: {
+				sidetask: false,
+				backgroundExecution: false,
+				maxConcurrentTasks: 3,
+				contextForking: false,
+				customAgents: "off",
+			},
 		};
 		const managed = {
 			subagentExecutionMode: "managed",
-			subagentTasks: { sidetask: true, backgroundExecution: true, maxConcurrentTasks: 16, contextForking: true },
+			subagentTasks: {
+				sidetask: true,
+				backgroundExecution: true,
+				maxConcurrentTasks: 16,
+				contextForking: true,
+				customAgents: "global-and-project",
+			},
 		} as const;
 
 		it("ignores trusted project and override preferences without writing defaults during upgrades", async () => {
@@ -468,6 +480,39 @@ describe("SettingsManager", () => {
 			expect(manager.getGlobalSettings().subagentExecutionMode).toBe("legacy");
 		});
 
+		it("saves custom scope independently of execution mode and all other task preferences", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			const tasks = { ...defaults.tasks, customAgents: "global" };
+			const patch = { subagentTasks: { customAgents: "global" } } as const;
+			expect(await manager.saveSubagentExecution(patch)).toEqual({ mode: "legacy", tasks });
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(patch);
+			const expected = { mode: "managed", tasks };
+			expect(await manager.saveSubagentExecution({ subagentExecutionMode: "managed" })).toEqual(expected);
+			expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ ...patch, subagentExecutionMode: "managed" });
+			const cold = SettingsManager.create(projectDir, agentDir);
+			cold.applyOverrides(managed);
+			expect(cold.getSettings().subagentTasks).toEqual(patch.subagentTasks);
+			expect(cold.startupSubagentExecution).toEqual(expected);
+			expect(await manager.preflightSubagentExecution()).toEqual(expected);
+			expect(manager.startupSubagentExecution).toEqual(defaults);
+			await manager.saveSubagentExecution({ subagentTasks: { customAgents: "off" } });
+			expect(await cold.preflightSubagentExecution()).toEqual({ ...defaults, mode: "managed" });
+			expect(cold.startupSubagentExecution).toEqual(expected);
+		});
+
+		const invalidScopes = [true, false, null, 1, {}, ["global"], "project", "GLOBAL", "global "];
+
+		it("rejects invalid custom scope patches before writing", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			for (const customAgents of invalidScopes) {
+				// @ts-expect-error Simulate invalid runtime input from an untyped caller.
+				await expect(manager.saveSubagentExecution({ subagentTasks: { customAgents } })).rejects.toThrow(
+					"Invalid subagentTasks.customAgents",
+				);
+			}
+			expect(existsSync(path)).toBe(false);
+		});
+
 		it("diagnoses invalid cold settings and never reuses cached values on failed preflight", async () => {
 			writeFileSync(path, JSON.stringify(managed));
 			const live = SettingsManager.create(projectDir, agentDir);
@@ -478,6 +523,7 @@ describe("SettingsManager", () => {
 				{ sidetask: 1 },
 				{ backgroundExecution: "yes" },
 				{ contextForking: null },
+				...invalidScopes.map((customAgents) => ({ customAgents })),
 				{ unknown: true },
 				...[0, 17, 1.5, "3", null].map((maxConcurrentTasks) => ({ maxConcurrentTasks })),
 			];
@@ -514,8 +560,11 @@ describe("SettingsManager", () => {
 			await expect(manager.saveSubagentExecution(managed)).rejects.toThrow("write failed");
 			failure = "drop";
 			await expect(manager.saveSubagentExecution({ subagentExecutionMode: "legacy" })).rejects.toThrow(/verified/);
+			await expect(manager.saveSubagentExecution({ subagentTasks: { customAgents: "off" } })).rejects.toThrow(
+				/verified/,
+			);
 			expect(manager.getGlobalSettings()).toEqual({});
-			expect(manager.drainErrors()).toHaveLength(4);
+			expect(manager.drainErrors()).toHaveLength(5);
 		});
 	});
 

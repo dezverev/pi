@@ -71,6 +71,14 @@ Saved decisions use canonical directory paths and live in:
 
 Use `/trust` to save a decision for future Pi processes.
 
+### Custom agent discovery
+
+In managed mode, `subagentTasks.customAgents: "global-and-project"` in the agent directory's `settings.json` opts into project definitions under `.zzpi/agents/`. The CLI and RPC reuse existing trust without another prompt. A saved approval must cover both the nearest Git checkout root and the current directory. Outside Git, the current directory is the root. For example, trusting only `repo/src` does not authorize `repo/.zzpi/agents/`.
+
+A saved denial or `--no-approve` blocks project discovery. With no saved decision, `--approve`, a session-only user approval, or the global `defaultProjectTrust: "always"` can authorize the current directory, not a higher checkout root. The absence of `.pi` resources is not an approval. Automatic or extension-only approvals don't unlock new catalogs in the process that records them. Removing trust withdraws project entries; restoring them requires a successful reload or restart.
+
+The default scope is `"off"`. The `"global"` scope reads only `<agent-dir>/custom-agents/`. Neither scope reads project definitions. SDK hosts must authorize the canonical project root explicitly.
+
 ### Project trust without an interactive prompt
 
 Print, JSON, and RPC modes cannot show the built-in trust prompt. If no command-line override, extension, or saved decision applies:

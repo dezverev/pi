@@ -46,6 +46,17 @@ describe("generated configuration schemas", () => {
 		}
 	});
 
+	it("limits custom agent scope to the three supported values and defaults to off", () => {
+		const schema = JSON.parse(renderConfigSchemas().get("schemas/settings.schema.json") ?? "");
+		const scope = schema.properties.subagentTasks.properties.customAgents;
+		expect(scope.default).toBe("off");
+		const validator = Compile(scope);
+		for (const value of ["off", "global", "global-and-project"]) expect(validator.Check(value)).toBe(true);
+		for (const value of [true, null, 1, {}, ["global"], "project", "GLOBAL"]) {
+			expect(validator.Check(value)).toBe(false);
+		}
+	});
+
 	it("preserves editor guidance in the generated theme schema", () => {
 		const schema = JSON.parse(renderConfigSchemas().get("schemas/theme.schema.json") ?? "");
 		const accent = schema.properties.colors.properties.accent;

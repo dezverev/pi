@@ -964,6 +964,7 @@ export class ModelRuntime implements Models {
 			options: SimpleStreamOptions,
 			dispatch: Provider["streamSimple"],
 		) => RequestSnapshot | undefined,
+		afterPrepare?: (model: Model<Api>, provider: Provider) => void,
 	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
 		if (isVirtualModel(model)) {
@@ -985,7 +986,13 @@ export class ModelRuntime implements Models {
 					// resolves its own, so they are not sent to the wrong vendor.
 					const { apiKey, headers, env, ...rest } = options ?? {};
 					const auth = route.model.provider === model.provider ? { apiKey, headers, env } : {};
-					return this.streamSimple(route.model, context, { ...rest, ...auth, maxTokens, reasoning });
+					return this.streamSimple(
+						route.model,
+						context,
+						{ ...rest, ...auth, maxTokens, reasoning },
+						undefined,
+						afterPrepare,
+					);
 				},
 				undefined,
 				options?.signal,
@@ -1009,6 +1016,7 @@ export class ModelRuntime implements Models {
 							return payload;
 						};
 				}
+				afterPrepare?.(prepared.model, prepared.provider);
 				if (!beforeSend || request.fetch)
 					return prepared.provider.streamSimple(prepared.model, transcript, request);
 				const observe = (dispatch: Provider["streamSimple"]) => {

@@ -1,13 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import { Value } from "typebox/value";
 import { defineTool } from "../extensions/types.ts";
 import type { ModelRuntime } from "../model-runtime.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
 import type { ToolDef } from "../tools/index.ts";
 import type { ChildEnvironment } from "./child.ts";
-import { type Assistant, type DetachedHooks, type NativeTarget, reserveTarget } from "./detached.ts";
+import { createCustomAgentTool, validateCustomAgent } from "./custom-agent.ts";
+import type { CustomAgentGeneration } from "./custom-generation.ts";
+import type { CustomIssuerSession } from "./custom-issuer.ts";
+import { type Assistant, type CustomIssue, type DetachedHooks, type NativeTarget, reserveTarget } from "./detached.ts";
 import type { ForegroundServices } from "./load-managed.ts";
 import type { SubagentName } from "./names.ts";
 import type { IssuedContext } from "./selected-context.ts";
@@ -16,6 +21,12 @@ import type { SubagentTaskManager } from "./task-manager.ts";
 
 export { SubagentTaskManager } from "./task-manager.ts";
 export { TaskTools } from "./task-tools.ts";
+
+export interface CustomStartScript {
+	assistant: Assistant;
+	id: string;
+	current(commit?: boolean): boolean;
+}
 
 // Bind selection inputs synchronously: admission (including the implementation lock) must
 // precede async profile loading. Don't create another runtime or retain credentials.
@@ -73,9 +84,11 @@ function selection(services: ForegroundServices, role: SubagentName, cwd: string
 export class ForegroundDispatch {
 	private readonly targets = new Map<string, NativeTarget>();
 	private readonly turns = new WeakMap<object, string>();
+	private readonly customCalls = new WeakMap<Assistant, Set<string>>();
+	private customIssuer?: CustomIssuerSession["lookup"];
 	private readonly calls = new WeakMap<
 		object,
-		{ turnId: string; digest: string; assistant?: BeforeToolCallContext["assistantMessage"]; callId: string }
+		{ turnId: string; digest: string; assistant?: Assistant; callId: string; customIssue?: () => CustomIssue }
 	>();
 	private runId: string = randomUUID();
 	private goalId?: string;
@@ -106,10 +119,89 @@ export class ForegroundDispatch {
 		});
 	}
 
+	// Do not make the argument object executable until all tool_call handlers have allowed it.
+	issueCustom(
+		{ assistantMessage, toolCall, args }: BeforeToolCallContext,
+		signal?: AbortSignal,
+		script?: { id: string; current(): boolean },
+	): () => void {
+		const callId = toolCall.id;
+		validateCustomAgent(args);
+		const assignment = structuredClone(args);
+		const check = () => {
+			const issue = this.customIssuer?.(assistantMessage, script?.id ?? callId);
+			if (
+				!issue?.active() ||
+				signal?.aborted ||
+				(script
+					? issue.call.name !== "codemode" || !script.current()
+					: !issue.permissions.direct ||
+						issue.call.name !== "custom_agent" ||
+						!isDeepStrictEqual(issue.call.arguments, assignment)) ||
+				toolCall.name !== "custom_agent" ||
+				toolCall.id !== callId ||
+				!isDeepStrictEqual(assignment, toolCall.arguments) ||
+				!isDeepStrictEqual(assignment, args)
+			)
+				throw new Error("Invalid custom agent call authorization");
+			return issue;
+		};
+		check();
+		const used = this.customCalls.get(assistantMessage) ?? new Set<string>();
+		if (used.has(callId)) throw new Error("Repeated custom agent call");
+		used.add(callId);
+		this.customCalls.set(assistantMessage, used);
+		return () => {
+			validateCustomAgent(args);
+			check();
+			this.calls.set(args, {
+				turnId: this.turn(assistantMessage),
+				callId,
+				assistant: assistantMessage,
+				customIssue: check,
+				digest: createHash("sha256").update(JSON.stringify(args)).digest("hex"),
+			});
+		};
+	}
+
 	private turn(assistant: Assistant) {
 		const id = this.turns.get(assistant) ?? randomUUID();
 		this.turns.set(assistant, id);
 		return id;
+	}
+
+	checkCustomStart(
+		assistant: Assistant,
+		callId: string,
+		envelope: unknown,
+		script?: CustomStartScript,
+		commit = false,
+	): CustomIssue {
+		const issue = this.customIssuer?.(assistant, script?.id ?? callId);
+		if (
+			!issue ||
+			!(commit ? issue.committing() : issue.active()) ||
+			(script
+				? issue.call.name !== "codemode" ||
+					script.assistant !== assistant ||
+					!script.current(commit) ||
+					!issue.permissions.nativeCallable.includes("task_start") ||
+					!issue.permissions.nativeCallable.includes("custom_agent")
+				: !issue.permissions.directStart ||
+					issue.call.name !== "task_start" ||
+					!isDeepStrictEqual(issue.call.arguments, envelope)) ||
+			!envelope ||
+			typeof envelope !== "object" ||
+			!("role" in envelope) ||
+			envelope.role !== "custom_agent" ||
+			!("request" in envelope)
+		)
+			throw new Error("Invalid custom task authorization");
+		validateCustomAgent(envelope.request);
+		const target = this.targets.get("custom_agent");
+		if (!target || !Value.Check(target.tool.parameters, envelope.request))
+			throw new Error("Custom agent unavailable");
+		return issue;
 	}
 
 	reserve(
@@ -120,10 +212,34 @@ export class ForegroundDispatch {
 		hooks: DetachedHooks,
 		required = true,
 		signal?: AbortSignal,
+		envelope?: { request: unknown; required?: boolean },
+		script?: CustomStartScript,
 	) {
 		const target = this.targets.get(role);
 		if (!target || typeof required !== "boolean") throw new Error("Invalid native task target");
-		return reserveTarget(target, args, assistant, this.turn(assistant), callId, hooks, required, signal);
+		let issue: CustomIssue | undefined;
+		if (role === "custom_agent") {
+			issue = this.checkCustomStart(assistant, callId, envelope, script);
+			if (!envelope || !isDeepStrictEqual(envelope.request, args) || (envelope.required ?? true) !== required)
+				throw new Error("Changed custom task request");
+		}
+		return reserveTarget(target, args, assistant, this.turn(assistant), callId, hooks, required, signal, issue);
+	}
+
+	reserveManualCustom(
+		assistant: Assistant,
+		id: string,
+		hooks: DetachedHooks,
+		signal: AbortSignal,
+		available: () => boolean,
+	) {
+		const target = this.targets.get("custom_agent");
+		const issue = this.customIssuer?.(assistant, id);
+		if (!target || issue?.call.name !== "custom_agent" || !issue.active())
+			throw new Error("Custom agent unavailable");
+		return reserveTarget(target, issue.call.arguments, assistant, id, id, hooks, false, signal, issue, () => {
+			if (!issue.active() || !available()) throw new Error("Manual custom agent authorization withdrawn");
+		});
 	}
 
 	reserveManualSidetask(
@@ -138,7 +254,18 @@ export class ForegroundDispatch {
 		return reserveTarget(target, { task, contextMode }, undefined, id, id, hooks, false, signal);
 	}
 
-	private register(tool: ToolDef, prepare: NativeTarget["prepare"], contextForking = false): ToolDef {
+	private register(
+		tool: ToolDef,
+		prepare: (
+			callId: string,
+			input: object,
+			turnId: string,
+			assistant?: Assistant,
+			detached?: boolean,
+			customIssue?: CustomIssue,
+		) => ReturnType<NativeTarget["prepare"]>,
+		contextForking = false,
+	): ToolDef {
 		this.targets.set(tool.name, {
 			tool,
 			prepare,
@@ -153,12 +280,25 @@ export class ForegroundDispatch {
 				const role = tool.name;
 				if (!args || typeof args !== "object") throw new Error(`Invalid ${role} input`);
 				const issue = this.calls.get(args);
+				if (role === "custom_agent") {
+					this.calls.delete(args);
+					signal?.throwIfAborted();
+					if (!issue?.assistant || issue.callId !== callId) throw new Error("Missing custom agent authorization");
+					validateCustomAgent(args);
+				}
 				if (role === "sidetask" && (!issue?.assistant || issue.callId !== callId))
 					throw new Error("Missing sidetask call authorization");
 				const input = structuredClone(args);
 				if (issue && issue.digest !== createHash("sha256").update(JSON.stringify(input)).digest("hex"))
 					throw new Error(`Changed ${role} input after validation`);
-				const { manager, request, execute } = prepare(callId, input, issue?.turnId ?? this.runId, issue?.assistant);
+				const { manager, request, execute } = prepare(
+					callId,
+					input,
+					issue?.turnId ?? this.runId,
+					issue?.assistant,
+					undefined,
+					issue?.customIssue?.(),
+				);
 				const { completion } = manager.foreground({
 					...request,
 					signal,
@@ -170,6 +310,87 @@ export class ForegroundDispatch {
 				return result.value;
 			},
 		};
+	}
+
+	customAgent(
+		environment: () => ChildEnvironment,
+		generation: CustomAgentGeneration,
+		runtime: ModelRuntime,
+		issuer: CustomIssuerSession["lookup"],
+		current: () => { manager?: SubagentTaskManager; leafId: string | null; nativeCallable: Set<string> },
+	): ToolDef | undefined {
+		const summaries = generation.summaries;
+		if (!summaries.length) return;
+		let definition: ReturnType<typeof createCustomAgentTool>;
+		try {
+			definition = createCustomAgentTool(async () => {
+				throw new Error("Custom agent requires admission");
+			}, summaries);
+		} catch {
+			// Never publish a subset of an oversized catalog.
+			return;
+		}
+		this.customIssuer = issuer;
+		return this.register(defineTool(definition), (callId, input, turnId, _assistant, _detached, issue) => {
+			validateCustomAgent(input);
+			if (!issue) throw new Error("Invalid custom agent call authorization");
+			const { manager, leafId } = current();
+			const entry = generation.lookup(input.agent);
+			if (!manager || !entry) throw new Error("Custom agent unavailable");
+			const env = environment();
+			const ceiling = issue.permissions.nativeCallable;
+			const revocationSignal = entry.source === "project" ? generation.projectSignal : undefined;
+			const bind = this.services.admitCustomAgent(env, {
+				entry,
+				runtime,
+				parent: issue.route,
+				allows: issue.allows,
+				signal: revocationSignal,
+				authority: () => {
+					const live = generation.lookup(entry.id) === entry;
+					const { manager: owner, nativeCallable: callable } = current();
+					const nativeCallable = new Set(ceiling.filter((name) => callable.has(name)));
+					return { enabled: live && owner === manager && nativeCallable.has(definition.name), nativeCallable };
+				},
+			});
+			return {
+				manager,
+				request: {
+					owner: manager.owner,
+					runId: this.runId,
+					goalId: this.goalId,
+					leafId: leafId ?? undefined,
+					turnId,
+					callId,
+					role: "custom_agent",
+					agent: entry.id,
+					revocationSignal,
+					title: definition.label,
+					model: bind.model,
+					thinking: bind.thinking,
+					cwd: env.cwd,
+					recheck: bind.recheck,
+				},
+				execute: async (context, _token, _ctx, onUpdate) => {
+					const value = await createCustomAgentTool(bind(context), generation.summaries).execute(
+						callId,
+						input,
+						context.signal,
+						(update) => {
+							try {
+								onUpdate?.(update);
+							} catch {
+								/* Observers cannot interrupt research. */
+							}
+						},
+					);
+					if (generation.lookup(entry.id) !== entry) throw new Error("Custom agent authorization withdrawn");
+					return value.details.status === "blocked"
+						? { state: "blocked", reason: "custom_agent_blocked", value }
+						: { state: "completed", value };
+				},
+			};
+		});
 	}
 
 	sidetask(
@@ -334,8 +555,15 @@ export class ForegroundDispatch {
 							: undefined,
 				},
 				execute: async (taskContext, token, ctx, onUpdate) => {
+					let cleanDecomposition = false;
 					const invocation: ChildEnvironment = {
 						...env,
+						onCleanDecomposition:
+							role === "implementationsubagent" && !detached
+								? () => {
+										cleanDecomposition = true;
+									}
+								: undefined,
 						taskContext,
 						takeQueuedRuntime() {
 							const runtime = queuedRuntime;
@@ -377,7 +605,11 @@ export class ForegroundDispatch {
 							value,
 						};
 					if (role === "implementationsubagent" && value.details?.handoffAccepted !== true)
-						return { state: "blocked", reason: "handoff_rejected", value };
+						return {
+							state: "blocked",
+							reason: cleanDecomposition ? "clean_decomposition" : "handoff_rejected",
+							value,
+						};
 					return { state: "completed", value };
 				},
 			};
