@@ -2,7 +2,7 @@ import { mkdir as fsMkdir, writeFile as fsWriteFile } from "fs/promises";
 import { dirname } from "path";
 import { type Static, Type } from "typebox";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { withFileMutationQueue } from "./file-mutation-queue.ts";
+import { mutationGuard, withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { writeRenderers } from "./renderers/write.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -74,10 +74,12 @@ export function createWriteToolDefinition(
 
 				throwIfAborted();
 				// Create parent directories if needed.
+				mutationGuard.getStore()?.();
 				await ops.mkdir(dir);
 				throwIfAborted();
 
 				// Write the file contents.
+				mutationGuard.getStore()?.();
 				await ops.writeFile(absolutePath, content);
 				throwIfAborted();
 

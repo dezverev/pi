@@ -515,7 +515,8 @@ export class SettingsSelectorComponent extends Container {
 		const currentModelKey = config.currentModel ? modelSettingKey(config.currentModel) : undefined;
 
 		const executionItems: SettingItem[] = [];
-		const customNotice = "Project agents require a trusted project. File reads are not confined to the cwd.";
+		const customNotice =
+			"Project agents require a trusted project. Selected tools can read or change files outside the project and run commands with your permissions.";
 		let execution = config.subagentExecution;
 		let savingExecution = false;
 		if (execution) {

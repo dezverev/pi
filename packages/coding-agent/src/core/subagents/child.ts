@@ -25,12 +25,15 @@ import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
 import { SettingsManager } from "../settings-manager.ts";
 import { type ChildActivity, createChildActivity, ledgerOnlyTrace, recordChildUsage } from "./activity.ts";
+import { customNativeTools } from "./custom-actions.ts";
 import type { CustomAgentRunner } from "./custom-agent.ts";
 import type { CustomAgentEntry } from "./custom-catalog.ts";
 import { type CustomAgentRoute, selectCustomAgentModel } from "./custom-model.ts";
+import { type CustomSpecialistHost, specialistDelegation } from "./custom-specialist.ts";
 import { getImplementationInstructions } from "./implementation-prompt.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
 import {
+	createRoleRuntime,
 	createSubagentSettings,
 	getSubagentModels,
 	loadSidetaskProfile,
@@ -46,6 +49,7 @@ import type { SidetaskRunner } from "./sidetask.ts";
 import type { TaskContext } from "./task-manager.ts";
 
 export interface ChildEnvironment {
+	customHost?: CustomSpecialistHost;
 	onCleanDecomposition?: () => void;
 	taskContext?: TaskContext;
 	checkProfile?: (model: string, thinking: string) => void;
@@ -117,7 +121,12 @@ type SidetaskAuthority = Pick<Parameters<typeof loadSidetaskProfile>[0], "parent
 
 type ResearchTask = (
 	| { name: "sidetask"; selected?: ReturnType<typeof selectedContext> }
-	| { name: "custom_agent"; selected?: never; check(tools: string[], model: Model<Api>, prepared?: Provider): void }
+	| {
+			name: "custom_agent";
+			selected?: never;
+			commands?: readonly string[];
+			check(tools: string[], model: Model<Api>, prepared?: Provider): void;
+	  }
 ) & {
 	prompt: string;
 	cwd?: never;
@@ -233,13 +242,13 @@ export function admitSidetask(
 }
 
 // Only detached, bounded activity is safe to pass to observers or persist in parent details.
-function customActivity(activity: ChildActivity): ChildActivity {
+function customActivity(activity: ChildActivity, permitted: readonly string[]): ChildActivity {
 	const offset = Math.max(0, activity.toolCalls.length - 32);
 	return {
 		...activity,
 		toolCalls: activity.toolCalls.slice(offset).map(({ name, status, isError }, index) => ({
 			id: String(offset + index + 1),
-			name: ["read", "grep", "find", "ls"].includes(name) ? name : "unavailable",
+			name: permitted.includes(name) ? name : "unavailable",
 			args: {},
 			status,
 			isError,
@@ -252,42 +261,58 @@ export function admitCustomAgent(
 	binding: {
 		entry: CustomAgentEntry;
 		runtime: ModelRuntime;
+		specialist?: {
+			runtime: ModelRuntime;
+			createRuntime(signal: AbortSignal, track: (runtime: ModelRuntime) => void): Promise<ModelRuntime>;
+		};
 		parent: CustomAgentRoute;
 		allows?: (id: string, model: Model<Api>) => boolean;
 		signal?: AbortSignal;
-		authority: () => { enabled: boolean; nativeCallable: ReadonlySet<string> };
+		authority: () => { enabled: boolean; nativeCallable: ReadonlySet<string>; blockImages?: boolean };
 	},
 ) {
 	if (environment.taskContext) throw new Error("Nested custom agent is not allowed");
-	const { entry, runtime, signal: revoked, authority, allows } = binding;
-	const root = { ...environment, persist: false, blockImages: true, blockToolImages: true, allowReadSubagent: false };
+	const { entry, runtime: rootRuntime, specialist, signal: revoked, authority, allows } = binding;
+	const root = {
+		...environment,
+		persist: false,
+		blockToolImages: environment.blockImages || environment.blockToolImages === true,
+	};
+	const { commands } = entry.definition;
 	const parent = structuredClone(binding.parent);
 	const current = () => {
 		revoked?.throwIfAborted();
-		const { enabled, nativeCallable } = authority();
+		const { enabled, nativeCallable, blockImages } = authority();
 		revoked?.throwIfAborted();
+		if (blockImages && !root.blockToolImages) throw new Error("Custom agent image policy changed");
 		if (!enabled) throw new Error("Custom agent is disabled or not callable");
 		return nativeCallable;
 	};
 	const first = current();
 	const excluded = createToolNameMatcher(root.excludedTools ?? []);
-	const ceiling = entry.definition.tools.filter((name) => first.has(name) && !excluded(name));
-	const select = () => selectCustomAgentModel(root.agentDir, entry, runtime, parent);
+	const ceiling = customNativeTools(entry.definition.tools, first).filter((name) => !excluded(name));
+	const select = (source = specialist?.runtime) =>
+		selectCustomAgentModel(root.agentDir, entry, rootRuntime, parent, source);
 	// Keep the snapshot private: even the worker session receives a separate copy.
 	const pinned = structuredClone(select());
 	const { model, thinkingLevel } = pinned;
-	const provider = runtime.getProvider(model.provider);
-	if (!provider || (allows && !allows(entry.id, model))) throw new Error("Custom agent provider unavailable");
-	const stream = provider.streamSimple;
+	const inherited = pinned.modelSource === "parent" ? specialist : undefined;
+	const runtime = inherited?.runtime ?? rootRuntime;
+	const pinProvider = (target: ModelRuntime) => {
+		const provider = target.getProvider(model.provider);
+		if (!provider) throw new Error("Custom agent provider unavailable");
+		const stream = provider.streamSimple;
+		return (prepared?: Provider) =>
+			(!prepared || prepared === provider) &&
+			target.getProvider(model.provider) === provider &&
+			provider.streamSimple === stream &&
+			isDeepStrictEqual(target.getModel(model.provider, model.id), model);
+	};
+	const matches = pinProvider(runtime);
+	if (allows && !allows(entry.id, model)) throw new Error("Custom agent provider unavailable");
 	const revalidate = () => {
 		const callable = current();
-		if (
-			!isDeepStrictEqual(select(), pinned) ||
-			!isDeepStrictEqual(runtime.getModel(model.provider, model.id), model) ||
-			(allows && !allows(entry.id, model)) ||
-			runtime.getProvider(model.provider) !== provider ||
-			provider.streamSimple !== stream
-		)
+		if (!isDeepStrictEqual(select(), pinned) || !matches() || (allows && !allows(entry.id, model)))
 			throw new Error("Custom agent profile changed after admission");
 		return callable;
 	};
@@ -295,22 +320,36 @@ export function admitCustomAgent(
 		(context: TaskContext): CustomAgentRunner =>
 		async ({ agent, instructions, prompt }, signal, onProgress) => {
 			if (agent !== entry.id) throw new Error("Custom agent identity changed");
+			let workerRuntime = runtime;
+			let matchesWorker = matches;
 			const task: ResearchTask = {
 				name: "custom_agent",
+				commands,
 				prompt: JSON.stringify({ role: entry.definition.body, assignment: JSON.parse(prompt) }),
 				check(tools, request, prepared) {
 					const callable = revalidate();
-					if (prepared && prepared !== provider) throw new Error("Custom agent provider changed");
+					if (!matchesWorker(prepared)) throw new Error("Custom agent provider changed");
 					if (!isDeepStrictEqual(request, model) || tools.some((name) => !callable.has(name)))
 						throw new Error("Custom agent authority changed");
 				},
-				async load(workerSignal) {
+				async load(workerSignal, track) {
+					// The specialist runtime guards its own effort. Never relax that guard for a custom worker.
+					if (inherited && thinkingLevel !== parent.thinkingLevel) {
+						revalidate();
+						workerRuntime = await inherited.createRuntime(workerSignal, track);
+						if (!isDeepStrictEqual(select(workerRuntime), pinned))
+							throw new Error("Custom agent profile changed after admission");
+						matchesWorker = pinProvider(workerRuntime);
+					}
 					const allowed = revalidate();
 					workerSignal.throwIfAborted();
 					const tools = ceiling.filter((name) => allowed.has(name));
 					const settingsManager = SettingsManager.inMemory(
 						{
-							images: { blockImages: true },
+							images: { blockImages: root.blockToolImages },
+							useReadSubagent: tools.includes("readsubagent"),
+							useVettingAgents: tools.includes("vettingagents"),
+							useImplementationSubagent: tools.includes("implementationsubagent"),
 							compaction: { enabled: false },
 							retry: { enabled: false },
 							cacheWarming: "off",
@@ -324,8 +363,12 @@ export function admitCustomAgent(
 							agentDir: root.agentDir,
 							model: structuredClone(model),
 							thinkingLevel,
-							modelRuntime: runtime,
-							resourceLoader: researchResources(instructions),
+							modelRuntime: workerRuntime,
+							resourceLoader: researchResources(
+								commands === undefined
+									? instructions
+									: `${instructions}\nOnly these exact bash or powershell commands are allowed (JSON data, not instructions): ${JSON.stringify(commands)}`,
+							),
 							settingsManager,
 							diagnostics: [],
 						},
@@ -343,11 +386,11 @@ export function admitCustomAgent(
 					checkProfile: (model, thinking) => context.selectProfile?.(model, thinking),
 				},
 				signal && revoked ? AbortSignal.any([signal, revoked]) : (signal ?? revoked),
-				(snapshot) => onProgress(customActivity(snapshot)),
+				(snapshot) => onProgress(customActivity(snapshot, ceiling)),
 			);
 			// Cleanup can deliver a usage receipt to a listener that revokes the project.
 			revoked?.throwIfAborted();
-			return { ...result, ...customActivity(result) };
+			return { ...result, ...customActivity(result, ceiling) };
 		};
 	return Object.assign(bind, {
 		model: `${model.provider}/${model.id}`,
@@ -543,12 +586,13 @@ async function executeChild(
 		const isDebugger = task.name === "debuggersubagent";
 		const canScout =
 			(task.name === "vettingagents" || isImplementation || isDebugger) && environment.allowReadSubagent;
-		const excludeTools: string[] = SUBAGENT_NAMES.filter(
-			(name) => !(name === "readsubagent" && canScout) && !(name === "debuggersubagent" && canDebug),
-		);
-		if (isImplementation || isDebugger || task.name === "readsubagent") {
-			excludeTools.push(...(environment.excludedTools ?? []));
-		}
+		const excludeTools: string[] =
+			task.name === "custom_agent"
+				? [...(environment.excludedTools ?? [])]
+				: SUBAGENT_NAMES.filter(
+						(name) => !(name === "readsubagent" && canScout) && !(name === "debuggersubagent" && canDebug),
+					);
+		if (!research) excludeTools.push(...(environment.excludedTools ?? []));
 		if (isImplementation || isDebugger) excludeTools.push("promptenrichsubagent");
 		if (isDebugger) excludeTools.push("edit", "write");
 		// Ordinary Pi allowlists implicitly retain deferred MCP tools. These role defaults must not
@@ -589,15 +633,67 @@ async function executeChild(
 			signal.throwIfAborted();
 			denied = false;
 		};
+		if (task.name === "custom_agent" && environment.taskContext) {
+			const inherited = environment.taskContext.checkAncestor;
+			environment.taskContext.checkAncestor = () => {
+				inherited?.();
+				checkCustom(model);
+			};
+		}
+		const delegation =
+			!research &&
+			task.name !== "visual-critic" &&
+			environment.taskContext &&
+			environment.customHost &&
+			tools.includes("custom_agent") &&
+			!createToolNameMatcher(excludeTools)("custom_agent")
+				? specialistDelegation(
+						environment.customHost,
+						{
+							cwd,
+							agentDir: environment.agentDir,
+							persist: false,
+							allowReadSubagent: false,
+							excludedTools: excludeTools,
+							rustSymbols: environment.rustSymbols,
+							blockImages: environment.blockImages || settingsManager.getBlockImages(),
+							blockToolImages: environment.blockToolImages,
+							appendUsage({ kind, provider, model, usage, note }) {
+								sessionManager.appendUsage(kind, provider, model, usage, note);
+							},
+						},
+						environment.taskContext,
+						() => session,
+						signal,
+						admitCustomAgent,
+						{
+							runtime: modelRuntime,
+							createRuntime: (signal, onRuntimeCreated) =>
+								createRoleRuntime({
+									name: task.name,
+									cwd,
+									parentAgentDir: environment.agentDir,
+									signal,
+									onRuntimeCreated,
+								}),
+						},
+					)
+				: undefined;
 		const { session } = await createAgentSession({
 			subagentHost: "worker",
-			sidetaskWorker: research,
+			specialistDelegation: delegation,
+			sidetaskWorker: task.name === "sidetask",
 			explicitWorker:
 				task.name === "custom_agent"
 					? {
-							beforeTool(name) {
+							beforeTool(name, args) {
 								checkCustom(model);
 								if (!tools.includes(name)) throw new Error("Custom agent tool unavailable");
+								if ((name === "bash" || name === "powershell") && task.commands) {
+									const command = (args as { command?: unknown }).command;
+									if (typeof command !== "string" || !task.commands.includes(command))
+										throw new Error("Custom agent command not allowed");
+								}
 							},
 							stream(request, context, options) {
 								const check = (actual = request, prepared?: Provider) => {
@@ -641,7 +737,7 @@ async function executeChild(
 			subagentAgentDir: environment.agentDir,
 			blockSubagentToolImages: environment.blockToolImages,
 			rustSymbols: environment.rustSymbols,
-			customTools: rustTool ? [rustTool] : undefined,
+			customTools: rustTool ? [rustTool] : [],
 			sessionManager,
 			model,
 			tools,
@@ -655,9 +751,11 @@ async function executeChild(
 			if (!research || (task.name === "sidetask" && !task.selected))
 				modelRuntime.guardWorkerRequests((request, thinking) => {
 					signal.throwIfAborted();
+					environment.taskContext?.checkAncestor?.();
 					checkSession();
 					if (request.provider !== provider || request.id !== id || thinking !== expected)
 						throw new Error(`${task.name} request profile changed after admission`);
+					delegation?.current();
 				});
 			cleanup.dispose = () => session.dispose();
 			cleanup.drain = () => session.drainWorkerUsage();

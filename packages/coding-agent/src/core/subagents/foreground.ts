@@ -12,6 +12,7 @@ import type { ChildEnvironment } from "./child.ts";
 import { createCustomAgentTool, validateCustomAgent } from "./custom-agent.ts";
 import type { CustomAgentGeneration } from "./custom-generation.ts";
 import type { CustomIssuerSession } from "./custom-issuer.ts";
+import type { SpecialistDelegation } from "./custom-specialist.ts";
 import { type Assistant, type CustomIssue, type DetachedHooks, type NativeTarget, reserveTarget } from "./detached.ts";
 import type { ForegroundServices } from "./load-managed.ts";
 import type { SubagentName } from "./names.ts";
@@ -86,6 +87,11 @@ export class ForegroundDispatch {
 	private readonly turns = new WeakMap<object, string>();
 	private readonly customCalls = new WeakMap<Assistant, Set<string>>();
 	private customIssuer?: CustomIssuerSession["lookup"];
+	private customHost?: {
+		generation: CustomAgentGeneration;
+		runtime: ModelRuntime;
+		current(): { manager?: SubagentTaskManager; nativeCallable: Set<string> };
+	};
 	private readonly calls = new WeakMap<
 		object,
 		{ turnId: string; digest: string; assistant?: Assistant; callId: string; customIssue?: () => CustomIssue }
@@ -312,6 +318,19 @@ export class ForegroundDispatch {
 		};
 	}
 
+	// The specialist already owns a managed slot. Consume its validated call without reserving another.
+	specialistAgent(bridge: SpecialistDelegation, issuer: CustomIssuerSession["lookup"]): ToolDef {
+		this.customIssuer = issuer;
+		return defineTool(
+			bridge.tool((id, args) => {
+				const call = this.calls.get(args);
+				this.calls.delete(args);
+				if (!call?.customIssue || call.callId !== id) throw new Error("Missing custom agent authorization");
+				return call.customIssue();
+			}),
+		);
+	}
+
 	customAgent(
 		environment: () => ChildEnvironment,
 		generation: CustomAgentGeneration,
@@ -331,6 +350,7 @@ export class ForegroundDispatch {
 			return;
 		}
 		this.customIssuer = issuer;
+		this.customHost = { generation, runtime, current };
 		return this.register(defineTool(definition), (callId, input, turnId, _assistant, _detached, issue) => {
 			validateCustomAgent(input);
 			if (!issue) throw new Error("Invalid custom agent call authorization");
@@ -350,7 +370,11 @@ export class ForegroundDispatch {
 					const live = generation.lookup(entry.id) === entry;
 					const { manager: owner, nativeCallable: callable } = current();
 					const nativeCallable = new Set(ceiling.filter((name) => callable.has(name)));
-					return { enabled: live && owner === manager && nativeCallable.has(definition.name), nativeCallable };
+					return {
+						enabled: live && owner === manager && nativeCallable.has(definition.name),
+						nativeCallable,
+						blockImages: environment().blockImages,
+					};
 				},
 			});
 			return {
@@ -490,6 +514,30 @@ export class ForegroundDispatch {
 			if (!manager || !callable) throw new Error(`${role} is no longer callable`);
 			const env = environment();
 			if (detached && env.taskContext) throw new Error("Nested task not allowed");
+			const host = !env.taskContext && role !== "visual-critic" ? this.customHost : undefined;
+			const ceiling = host?.current().nativeCallable;
+			const customHost =
+				host && ceiling?.has("custom_agent")
+					? {
+							generation: host.generation,
+							runtime: host.runtime,
+							current() {
+								const live = host.current();
+								const root = environment();
+								if (
+									live.manager !== manager ||
+									!current().callable ||
+									root.cwd !== env.cwd ||
+									root.agentDir !== env.agentDir
+								)
+									return;
+								return {
+									blockImages: root.blockImages,
+									nativeCallable: new Set([...ceiling].filter((name) => live.nativeCallable.has(name))),
+								};
+							},
+						}
+					: undefined;
 			const cwd = resolve(env.cwd, "cwd" in input && typeof input.cwd === "string" ? input.cwd : ".");
 			const { model, thinking, key } = selection(this.services, role, cwd, env);
 			if (detached && model === "invalid-project-model") throw new Error(`Invalid ${role} profile`);
@@ -558,6 +606,7 @@ export class ForegroundDispatch {
 					let cleanDecomposition = false;
 					const invocation: ChildEnvironment = {
 						...env,
+						customHost,
 						onCleanDecomposition:
 							role === "implementationsubagent" && !detached
 								? () => {

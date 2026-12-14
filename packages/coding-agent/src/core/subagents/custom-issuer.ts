@@ -53,7 +53,7 @@ function callsOf(message: AssistantMessage): ToolCall[] {
 }
 
 /** Only the SDK stream closure keeps begin; the session can rotate or inspect, never issue. */
-export function createCustomIssuer(runtime: ModelRuntime, agentDir: string) {
+export function createCustomIssuer(runtime: ModelRuntime, agentDir: string, sourceRuntime = runtime) {
 	let getCatalog: (() => CustomAgentCatalog | undefined) | undefined;
 	let current: WeakMap<AssistantMessage, Batch> | undefined;
 	let turn: symbol | undefined;
@@ -71,10 +71,10 @@ export function createCustomIssuer(runtime: ModelRuntime, agentDir: string) {
 			let route: CustomAgentRoute;
 			let parent: ReturnType<typeof pin>;
 			let permissions: CustomAgentPermissions;
-			const destinations = new Map<string, ReturnType<typeof pin>>();
+			const destinations = new Map<string, (candidate: PhysicalModel) => boolean>();
 			try {
 				route = { model: structuredClone(model), thinkingLevel };
-				parent = pin(runtime, route.model);
+				parent = pin(sourceRuntime, route.model);
 				if (!parent) return;
 				const catalog = getCatalog?.();
 				const { nativeCallable, direct, directStart } = capturePermissions();
@@ -83,8 +83,12 @@ export function createCustomIssuer(runtime: ModelRuntime, agentDir: string) {
 					const entry = catalog?.lookup(id);
 					if (!entry) continue;
 					try {
-						const selected = selectCustomAgentModel(agentDir, entry, runtime, route);
-						destinations.set(id, selected.modelSource === "parent" ? parent : pin(runtime, selected.model));
+						const select = () => selectCustomAgentModel(agentDir, entry, runtime, route, sourceRuntime);
+						const selected = select();
+						const target = selected.modelSource === "parent" ? parent : pin(runtime, selected.model);
+						if (!target) continue;
+						const snapshot = structuredClone(selected);
+						destinations.set(id, (candidate) => target(candidate) && isDeepStrictEqual(snapshot, select()));
 					} catch {
 						// An unavailable override denies only this role, never falls back to the parent.
 					}

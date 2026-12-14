@@ -10,7 +10,7 @@ import {
 	generateEditDiff,
 	normalizeToLF,
 } from "./edit-diff.ts";
-import { withFileMutationQueue } from "./file-mutation-queue.ts";
+import { mutationGuard, withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -198,6 +198,7 @@ export function createEditToolDefinition(
 				// the original is the normalized text, and the normalized result is already final.
 				const finalContent =
 					bom + (content === normalizedContent ? newContent : applyReplacementsToOriginal(content, replacements));
+				mutationGuard.getStore()?.();
 				await ops.writeFile(absolutePath, finalContent);
 				throwIfAborted();
 

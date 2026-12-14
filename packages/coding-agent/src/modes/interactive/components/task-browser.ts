@@ -47,7 +47,7 @@ function reportText(session: AgentSession, task: TaskInspection): string {
 function action(task: TaskInspection) {
 	if (task.endedAt === undefined && task.state !== "draining") return "cancel";
 	if (
-		task.role === "implementationsubagent" &&
+		(task.role === "implementationsubagent" || task.role === "custom_agent") &&
 		(task.state === "failed" || task.state === "cancelled") &&
 		task.reportLost &&
 		!task.artifactsInspected

@@ -167,7 +167,11 @@ export function createImplementationTool(
 		outputSchema: handoffSchema,
 		parameters: implementationParams,
 		async execute(_id, params, signal, onUpdate) {
-			const reservation = startImplementation(managed);
+			const env = environment();
+			const nested = managed ? undefined : env.taskContext?.reserveImplementation?.();
+			if (!managed && env.taskContext && !nested) throw busy();
+			const reservation = startImplementation(managed ?? nested);
+			let accepted = false;
 			try {
 				let piece: ReturnType<typeof normalizeImplementationPiece>;
 				try {
@@ -176,7 +180,6 @@ export function createImplementationTool(
 					throw asImplementationPreflightError("invalid", error);
 				}
 				signal?.throwIfAborted();
-				const env = environment();
 				let artifacts: Awaited<ReturnType<typeof resolveImplementationArtifacts>>;
 				try {
 					artifacts = await resolveImplementationArtifacts(env.cwd, params.implementationDoc);
@@ -234,6 +237,7 @@ export function createImplementationTool(
 					ledgerUpdated,
 				};
 				const handoffAccepted = isImplementationHandoffAccepted(state);
+				accepted = handoffAccepted;
 				if (
 					ledgerOnly &&
 					report?.status === "needs-decomposition" &&
@@ -279,6 +283,7 @@ export function createImplementationTool(
 					},
 				};
 			} finally {
+				nested?.finish(accepted);
 				reservation.running = false;
 				if (!reservation.managerHeld) active = undefined;
 			}

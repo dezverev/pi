@@ -1,5 +1,9 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
+
+/** Keep each worker's live permission check with its asynchronous write, including queue waits. */
+export const mutationGuard = new AsyncLocalStorage<() => void>();
 
 const fileMutationQueues = new Map<string, Promise<void>>();
 let registrationQueue = Promise.resolve();

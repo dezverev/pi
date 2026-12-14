@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { customNativeTools } from "../src/core/subagents/custom-actions.ts";
 import { parseCustomAgentDefinition } from "../src/core/subagents/custom-definition.ts";
 
 const sample = `---
@@ -53,6 +54,49 @@ describe("parseCustomAgentDefinition", () => {
 		});
 		expect(parse(file(`${fields}\ntools: []`)).tools).toEqual([]);
 		expect(parse(file(`${fields}\ntools:\n  - ls\n  - 'grep'`)).tools).toEqual(["ls", "grep"]);
+	});
+
+	it("accepts all eight native actions and five specialists", () => {
+		const tools = [
+			"read",
+			"bash",
+			"powershell",
+			"edit",
+			"write",
+			"grep",
+			"find",
+			"ls",
+			"readsubagent",
+			"vettingagents",
+			"implementationsubagent",
+			"debuggersubagent",
+			"visual-critic",
+		];
+		const result = parse(file(`${fields}\ntools: [${tools.join(", ")}]`));
+		expect(result.tools).toEqual(tools);
+		expect(Object.isFrozen(result.tools)).toBe(true);
+		expect(result).not.toHaveProperty("commands");
+	});
+
+	it.each(['"*"', "'*'"])("canonicalizes quoted wildcard %s and preserves empty commands", (wildcard) => {
+		const result = parse(file(`${fields}\ntools: ${wildcard}\ncommands: []`));
+		expect(result.tools).toEqual(["*"]);
+		expect(result.commands).toEqual([]);
+		expect(Object.isFrozen(result.tools)).toBe(true);
+		expect(Object.isFrozen(result.commands)).toBe(true);
+	});
+
+	it("limits wildcard to parent-enabled native actions and specialists", () => {
+		const { tools } = parse(file(`${fields}\ntools: "*"`));
+		const allowed = new Set(["read", "visual-critic", "custom_agent", "task_start", "sidetask", "extension"]);
+		expect(customNativeTools(tools, allowed)).toEqual(["read", "visual-critic"]);
+	});
+
+	it("retains exact command strings without expanding patterns or stripping whitespace", () => {
+		const commands = ["npm run check", " npm run check ", "echo *.ts && echo done", "Get-Item -Path 'a b'"];
+		const result = parse(file(`${fields}\ntools: [bash, powershell]\ncommands: ${JSON.stringify(commands)}`));
+		expect(result.commands).toEqual(commands);
+		expect(Object.isFrozen(result.commands)).toBe(true);
 	});
 
 	it("sanitizes control characters and rejects blank or multiline descriptions", () => {
@@ -167,8 +211,47 @@ describe("parseCustomAgentDefinition", () => {
 		"tools: read",
 		"tools: null",
 		"tools: [read, 'read']",
-		"tools: [bash]",
-		"tools: [write, edit]",
+		"tools: *",
+		"tools: ['*']",
+		"tools: &a '*'",
+		"tools: |-\n  *",
+		"tools: ['']",
+		"tools: [custom_agent]",
+		"tools: [read, asset-auditor]",
+		"tools: [scout]",
+		"tools: [project:author-2]",
+		"tools: [global:reviewer]",
+		"tools: [project:read]",
+		"tools: [extension]",
+		"tools: [sidetask]",
+		"tools: [task_start]",
+		"tools: [task_other]",
+		"tools: [global:sidetask]",
+		"tools: [project:task_list]",
+		"tools: [local:role]",
+		"tools: ['project:']",
+		"tools: [global:project:role]",
+		"tools: [project:../role]",
+		"tools: [global:con]",
+		`tools: [project:${"x".repeat(49)}]`,
+		"commands: null",
+		"commands: '*'",
+		"commands: [true]",
+		"commands: [echo, 'echo']",
+		"commands: []\ncommands: []",
+		"commands: ['']",
+		"commands: ['  ']",
+		'commands: ["a\\nb"]',
+		'commands: ["a\\rb"]',
+		'commands: ["a\\u2028b"]',
+		'commands: ["a\\x00b"]',
+		'commands: ["a\\u202eb"]',
+		"commands:\n  - >-\n    echo\n    folded",
+		"commands: [[echo]]",
+		"commands: &a [echo]",
+		"commands: [&a echo, *a]",
+		"commands: [!<> echo]",
+		"commands: !!seq [echo]",
 		"tools: [Read]",
 		"tools: [' read']",
 		"tools: [true]",

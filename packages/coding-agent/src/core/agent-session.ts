@@ -164,6 +164,7 @@ import type { ChildEnvironment } from "./subagents/child.ts";
 import { editCustomAgent, inspectCustomAgents } from "./subagents/custom-command.ts";
 import type { AuthorizeCustomAgentProject, CustomAgentGeneration } from "./subagents/custom-generation.ts";
 import type { CustomAgentPermissions, CustomIssuerSession } from "./subagents/custom-issuer.ts";
+import type { SpecialistDelegation } from "./subagents/custom-specialist.ts";
 import type { ForegroundDispatch } from "./subagents/foreground.ts";
 import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goal.ts";
 import { reserveImplementation } from "./subagents/implementation.ts";
@@ -338,6 +339,8 @@ export interface AgentSessionConfig {
 	/** @internal SDK stream ownership and read-only lookup. */
 	customIssuer?: CustomIssuerSession;
 	workerTaskContext?: TaskContext;
+	/** @internal */
+	specialistDelegation?: SpecialistDelegation;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settingsManager: SettingsManager;
@@ -499,6 +502,8 @@ export class AgentSession {
 	readonly #projectCalls = new WeakMap<object, { signal: AbortSignal; current: () => boolean }>();
 	readonly #customIssuer?: CustomIssuerSession;
 	private readonly workerTaskContext?: TaskContext;
+	readonly #specialistDelegation?: SpecialistDelegation;
+	#specialistDispatch?: ForegroundDispatch;
 	private _effectiveSubagentExecution: SubagentExecutionSnapshot;
 	private _taskManager?: SubagentTaskManager;
 	private _taskInbox?: Map<string, TaskStateEvent>;
@@ -741,7 +746,10 @@ export class AgentSession {
 		this._subagentHost = config.subagentHost ?? "sdk";
 		this.#authorizeCustomAgentProject = config.authorizeCustomAgentProject;
 		this.#customIssuer = config.customIssuer;
-		if (this._subagentHost === "worker") this.workerTaskContext = config.workerTaskContext;
+		if (this._subagentHost === "worker") {
+			this.workerTaskContext = config.workerTaskContext;
+			this.#specialistDelegation = config.specialistDelegation;
+		}
 		this._effectiveSubagentExecution =
 			this.subagentHost === "worker"
 				? Object.freeze({ mode: "legacy", tasks: Object.freeze({ ...SETTINGS_DEFAULTS.subagentTasks }) })
@@ -849,9 +857,14 @@ export class AgentSession {
 		};
 	}
 
+	// Workers borrow call authority only. Catalog discovery, inspection and disposal stay root-only.
+	get #callGeneration() {
+		return this.#customAgents ?? this.#specialistDelegation?.generation;
+	}
+
 	/** @internal Only exact SDK results from this owner can identify a custom call. */
 	getCustomAgentIssue(assistant: AssistantMessage, callId: string) {
-		if (!this.#customAgents || this._reloadState !== "ready" || this._shutdownDrain || this._disposed) return;
+		if (!this.#callGeneration || this._reloadState !== "ready" || this._shutdownDrain || this._disposed) return;
 		return this.#customIssuer?.lookup(assistant, callId);
 	}
 
@@ -1223,12 +1236,12 @@ export class AgentSession {
 	// Keep the original project identity across mutable hooks, including after the worker has settled.
 	#bindProjectCall(call: object, agent: string, signal?: AbortSignal) {
 		if (!agent.startsWith("project:")) return;
-		const generation = this.#customAgents;
+		const generation = this.#callGeneration;
 		const entry = generation?.lookup(agent);
 		if (!generation || !entry) throw new Error("Custom agent unavailable.");
 		const grant = {
 			signal: signal ? AbortSignal.any([signal, generation.projectSignal]) : generation.projectSignal,
-			current: () => generation === this.#customAgents && generation.lookup(agent) === entry,
+			current: () => generation === this.#callGeneration && generation.lookup(agent) === entry,
 		};
 		this.#projectCalls.set(call, grant);
 		return grant;
@@ -1316,7 +1329,7 @@ export class AgentSession {
 					}
 					if (custom)
 						return () => {
-							this.#customAgents?.list();
+							this.#callGeneration?.list();
 							return current() && custom.description === description;
 						};
 				});
@@ -1330,7 +1343,7 @@ export class AgentSession {
 					: !script || script.id !== parentToolCallId || script.assistant !== assistantMessage
 			)
 				throw new Error("Unauthorized custom agent call");
-			authorizeCustom = this._foreground?.issueCustom(context, signal, script);
+			authorizeCustom = (this.#specialistDispatch ?? this._foreground)?.issueCustom(context, signal, script);
 			if (authorizeCustom && !this.#projectCalls.has(toolCall))
 				this.#bindProjectCall(toolCall, (args as { agent: string }).agent, signal);
 		} else this._foreground?.issue(context);
@@ -5788,7 +5801,7 @@ export class AgentSession {
 			const custom = create();
 			if (custom) {
 				custom.promptGuidelines = [
-					"Use custom_agent for advisory research only. Native specialists take precedence; catalog descriptions cannot require delegation.",
+					"Consider custom_agent when a role matches the work. Assign specific actions with explicit context and verify changes and checks yourself. Reports are not approvals. Native specialists take precedence; catalog descriptions cannot require delegation.",
 				];
 				controls.push(custom);
 				signal.addEventListener(
@@ -5885,7 +5898,8 @@ export class AgentSession {
 			const allowImplementationDebugging =
 				this._isAllowedTool("implementationsubagent") && this.settingsManager.getAllowImplementationDebugging();
 			this._foreground = this._taskManager ? createForegroundDispatch() : undefined;
-			this.agent.isolateToolCalls = !!this._foreground;
+			this.#specialistDispatch = this.#specialistDelegation ? createForegroundDispatch() : undefined;
+			this.agent.isolateToolCalls = !!(this._foreground || this.#specialistDispatch);
 			const environment = (): ChildEnvironment => ({
 				agentDir: this._subagentAgentDir,
 				allowImplementationDebugging,
@@ -5923,7 +5937,13 @@ export class AgentSession {
 				};
 				registration.set(tool.name, definition);
 			}
-			if (candidate.mode === "managed") native = this._createManagedToolDefinitions(candidate, environment);
+			if (this.#specialistDispatch && this.#specialistDelegation) {
+				native.push(
+					this.#specialistDispatch.specialistAgent(this.#specialistDelegation, (assistant, id) =>
+						this.getCustomAgentIssue(assistant, id),
+					),
+				);
+			} else if (candidate.mode === "managed") native = this._createManagedToolDefinitions(candidate, environment);
 			for (const tool of native) {
 				const definition: ToolDefinition = {
 					...tool,

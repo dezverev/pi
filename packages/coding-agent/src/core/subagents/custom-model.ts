@@ -201,6 +201,7 @@ export function selectCustomAgentModel(
 	entry: CustomAgentEntry,
 	runtime: ModelRuntime,
 	parent: CustomAgentRoute | undefined,
+	inheritedRuntime = runtime,
 ) {
 	const override = profile(agentDir, entry);
 	const reference = override.model ?? parent?.model;
@@ -208,7 +209,7 @@ export function selectCustomAgentModel(
 	if (!reference || (parent && isVirtualModel(parent.model))) {
 		throw new Error("Custom agent requires a resolved physical model.");
 	}
-	const model = runtime
+	const model = (override.model ? runtime : inheritedRuntime)
 		.getAvailableSnapshot()
 		.find((item) => item.provider === reference.provider && item.id === reference.id);
 	if (!model || isVirtualModel(model) || (!override.model && !isDeepStrictEqual(model, parent?.model))) {

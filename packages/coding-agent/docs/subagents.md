@@ -151,13 +151,34 @@ To use this example directly, run these commands in the interactive editor:
 /agents run project:performance-auditor Compare the hot paths in src/water.ts and src/hull.ts
 ```
 
-List and show are local operations. Run requires an idle session, a callable native `custom_agent` and a result channel. In a saved session, send one conversation message first so usage can be recorded. With `--no-session` usage stays in memory. If background tasks are enabled the command returns an optional task ID before launch. Use `/tasks` to inspect or cancel it. Otherwise wait for the report or press Escape to abort. The command text is not added to parent dialogue.
+List and show are local operations. Use `/agents show <id>` to check effective tools and shell restrictions. Run requires an idle session, a callable native `custom_agent` and a result channel. In a saved session, send one conversation message first so usage can be recorded. With `--no-session` usage stays in memory. If background tasks are enabled the command returns an optional task ID before launch. This optional run cannot launch `implementationsubagent`. Use `/tasks` to inspect or cancel it. Otherwise wait for the report or press Escape to abort. The command text is not added to parent dialogue.
 
 Use `/agents model <id>` or `/agents thinking <id>` for a picker. Append a configured `provider/model` or thinking level to set it directly. Append `default` to clear one field, or use `/agents reset <id>` to clear both. Overrides are stored in `<agent-dir>/custom-agent-profiles/`, not in the definition. They apply only to that source, root, name and definition digest. A changed definition requires a new selection. Thinking is clamped to the selected model. For manual runs select a physical parent model, not an unresolved virtual route. Custom dispatch refuses a changed provider or endpoint, model-level headers and URLs containing credentials, a query or a fragment. A reset clears the selections but can leave an empty profile record so an older open picker cannot undo the reset.
 
 Custom agents receive the explicit assignment and their role instructions, not conversation history. File paths are hints, not attachments. Workers run in memory and return advisory reports, not specialist reviews or approvals. They inherit the issuing physical model and thinking level unless the user has selected an override. Files may specify only `model: inherit`, `thinking: inherit` and `context: explicit` for these optional fields.
 
-`tools` defaults to `[read]`. `[]` means reasoning only. An agent can use only listed native tools that the parent can call; no commands, writes, delegation or images. **Reads are not confined to the checkout.** Read trusted definitions carefully before granting access. A role cannot authorize its own tools or override exclusions.
+### Choose tools for a custom role
+
+For a project with a `check:docs` script, save `.zzpi/agents/docs-author.md`:
+
+```markdown
+---
+name: docs-author
+description: Write and check project guides.
+tools: [read, write, edit, bash, readsubagent]
+commands: ["npm run check:docs"]
+---
+Ask the scout where the feature is implemented. Write the requested guide,
+edit the docs index, run npm run check:docs and report changes and results.
+```
+
+- Omit `tools` for `[read]`, use `tools: []` for no tools, or use `tools: "*"` for all eligible native tools. Only tools the parent can call are available. Exclusions and image settings still apply.
+- List `read`, `write`, `edit`, `grep`, `find`, `ls`, `bash`, `powershell` or, for parent-launched roles, any of the five built-in specialists above. Task controls, `sidetask`, `custom_agent` and custom role names (including scoped IDs) are not valid. Custom agents cannot call other custom agents, even through a specialist.
+- `commands` optionally limits direct `bash` and `powershell` requests. The entire string, including arguments, must match one entry exactly. No globs: the example rejects `npm run check:docs && npm test`. Omit `commands` for no command filter or set `commands: []` to deny all direct shell calls. Listing commands does not enable a shell.
+
+**Review definitions before enabling them.** Tools can change files outside the checkout and execute code with your permissions. A command list is [not a sandbox](security.md#custom-agent-discovery).
+
+A managed specialist called directly by the root session can opt in by setting `"defaultTools": ["+custom_agent"]` in its [role profile](#configure-each-role), for example `~/.pi/agent/subagents/readsubagent/settings.json`. This is off by default and unavailable to the blind visual critic and sidetask. The custom worker shares the same task slot, not a new root. It inherits the specialist's model and thinking by default and can use only ordinary native tools available to **both** the specialist and the root, not further specialists.
 
 Use a lowercase ASCII name starting with a letter, with letters, digits and single separating hyphens, at most 48 characters, matching the filename stem. Native names are reserved. Provide a one-line description (up to 240 characters) and nonempty body (up to 16,000 characters). Keep each catalog directory to 32 entries and each Markdown file to 32 KiB of UTF-8. Links, conflicting spellings and unknown or duplicate YAML fields are rejected. Overflow disables the affected catalog rather than publishing a subset. The combined tool declaration must fit 32 KiB. A catalog that exceeds this budget is not advertised; shorten descriptions or reduce the number of definitions.
 
@@ -270,7 +291,7 @@ Each role has its own global agent directory: `~/.pi/agent/subagents/<tool>/` (u
 
 For the five specialists only, use normal Pi configuration files in the role directory:
 
-- `settings.json` for model selection, thinking, tool selection, compaction, retries, and resource paths. `defaultTools` adds to or replaces the role's defaults using the same `+name` and `-name` syntax as the parent. Name the extension or MCP tools you want the role to use. Only vetting, implementation, and debugging workers can call the scout. Only an implementation worker with **Allow implementation agent to debug** enabled can call the debugger. All other native nesting is disabled.
+- `settings.json` for model selection, thinking, tool selection, compaction, retries, and resource paths. `defaultTools` adds to or replaces the role's defaults using the same `+name` and `-name` syntax as the parent. Name the extension or MCP tools you want the role to use. Among built-in specialists, only vetting, implementation, and debugging workers can call the scout. Only an implementation worker with **Allow implementation agent to debug** enabled can call the debugger. For `+custom_agent`, see [custom role tools](#choose-tools-for-a-custom-role).
 - `models.json` and `auth.json` for [local models and provider credentials](models-configuration.md). If omitted, each file falls back to the parent agent directory. Provider or auth state registered only in the running parent is not copied. If a role has no model configured in either scope, it tries the original zz-plugs default (`openai/gpt-6.2-sol`) if available, then the parent's selected model if available. Otherwise set a model explicitly. The critic requires image input.
 - `SYSTEM.md` to replace the role's default prompt, `APPEND_SYSTEM.md` to add to it, and `AGENTS.md` for role-specific context. The scout, implementation, and debugger contracts are appended even with a custom prompt. The role does not silently inherit the parent's prompt, context files, settings, or discovered resources. Explicitly reference shared resources from the role profile if needed.
 - `skills/`, `extensions/`, `mcp.json`, and [packages](packages.md) as in a normal Pi profile. Use `mcp-auth.json` in the role directory for its MCP credentials. Children run headlessly in the parent process: terminal UI features and process-wide environment settings are not separate per role.

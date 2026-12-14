@@ -79,6 +79,8 @@ A saved denial or `--no-approve` blocks project discovery. With no saved decisio
 
 The default scope is `"off"`. The `"global"` scope reads only `<agent-dir>/custom-agents/`. Neither scope reads project definitions. SDK hosts must authorize the canonical project root explicitly.
 
+Review [custom role tools](subagents.md#choose-tools-for-a-custom-role) before enabling either catalog. Roles can read and change files outside the checkout and run commands with your permissions. `commands` checks only the role's direct shell requests, not what an allowed script or delegated specialist does. For example, a role with `edit` could change a script before running it. Project trust and command lists are not a sandbox.
+
 ### Project trust without an interactive prompt
 
 Print, JSON, and RPC modes cannot show the built-in trust prompt. If no command-line override, extension, or saved decision applies:

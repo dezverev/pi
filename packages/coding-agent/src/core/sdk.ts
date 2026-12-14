@@ -32,9 +32,11 @@ import {
 } from "./settings-manager.ts";
 import type { AuthorizeCustomAgentProject } from "./subagents/custom-generation.ts";
 import { createCustomIssuer } from "./subagents/custom-issuer.ts";
+import type { SpecialistDelegation } from "./subagents/custom-specialist.ts";
 import type { RustSymbols } from "./subagents/rust-symbols.ts";
 import type { TaskContext } from "./subagents/task-manager.ts";
 import { time } from "./timings.ts";
+import { mutationGuard } from "./tools/file-mutation-queue.ts";
 import {
 	createBashTool,
 	createCodingTools,
@@ -122,12 +124,14 @@ export interface CreateAgentSessionOptions {
 	/** Grant this generation access to the exact canonical project root. Defaults to no project discovery. */
 	authorizeCustomAgentProject?: AuthorizeCustomAgentProject;
 	workerTaskContext?: TaskContext;
+	/** @internal Borrowed only by a direct managed specialist. */
+	specialistDelegation?: SpecialistDelegation;
 	/** @internal Limit registration itself to native text-only research tools. */
 	sidetaskWorker?: boolean;
 	/** @internal Restricted worker only; never enter ordinary routing or cache warming. */
 	inheritedStream?: StreamFn;
-	/** @internal Explicit research only. Check at execution, after tool start notifications. */
-	explicitWorker?: { stream: StreamFn; beforeTool(name: string): void };
+	/** @internal Explicit custom workers only. Check at execution, after tool start notifications. */
+	explicitWorker?: { stream: StreamFn; beforeTool(name: string, args: unknown): void };
 	/** Session start event metadata for extension runtime startup. */
 	sessionStartEvent?: SessionStartEvent;
 }
@@ -433,14 +437,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	};
 
 	const explicit = options.explicitWorker;
-	if (explicit && (options.subagentHost !== "worker" || !options.sidetaskWorker || options.inheritedStream))
-		throw new Error("Explicit research requires a restricted worker");
+	if (
+		explicit &&
+		(options.subagentHost !== "worker" || options.sidetaskWorker || options.inheritedStream || !options.tools)
+	)
+		throw new Error("Explicit custom agents require a dedicated worker and tool list");
 	const inheritedStream = options.inheritedStream;
 	if (inheritedStream && (options.subagentHost !== "worker" || !options.sidetaskWorker))
 		throw new Error("Inherited context requires a sidetask worker");
 	// The loop passes the same signal through context projection and dispatch. Capture before
 	// asynchronous handlers so a drain in between cannot revive the old prefix.
-	const customIssuer = createCustomIssuer(modelRuntime, options.subagentAgentDir ?? agentDir);
+	const bridge = options.specialistDelegation;
+	if (
+		bridge &&
+		(options.subagentHost !== "worker" || !options.workerTaskContext || explicit || options.sidetaskWorker)
+	)
+		throw new Error("Custom delegation requires a direct managed specialist");
+	const customIssuer = createCustomIssuer(
+		bridge?.runtime ?? modelRuntime,
+		options.subagentAgentDir ?? agentDir,
+		modelRuntime,
+	);
+	if (bridge) customIssuer.session.rotate(true, () => bridge.generation);
 	const pendingWarmStarts = new WeakMap<AbortSignal, ReturnType<CacheWarmer["captureStart"]>>();
 	const agent = new Agent({
 		initialState: {
@@ -471,7 +489,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					? customIssuer.begin(
 							model,
 							options?.reasoning ?? "off",
-							() => session.captureCustomAgentPermissions(),
+							bridge?.permissions ?? (() => session.captureCustomAgentPermissions()),
 							signal,
 						)
 					: undefined;
@@ -599,24 +617,33 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		sessionStartEvent: options.sessionStartEvent,
 		subagentHost: options.subagentHost,
 		customIssuer: customIssuer.session,
+		specialistDelegation: bridge,
 		authorizeCustomAgentProject: options.authorizeCustomAgentProject,
 		workerTaskContext: options.workerTaskContext,
 		baseToolsOverride:
 			options.subagentHost === "worker" && options.sidetaskWorker
 				? Object.fromEntries(
-						createReadOnlyTools(cwd, { read: { textOnly: true } }).map((tool) => {
-							if (explicit) {
-								const execute = tool.execute.bind(tool);
-								tool.execute = (...args) => {
-									explicit.beforeTool(tool.name);
-									return execute(...args);
-								};
-							}
-							return [tool.name, tool];
-						}),
+						createReadOnlyTools(cwd, { read: { textOnly: true } }).map((tool) => [tool.name, tool]),
 					)
 				: undefined,
 	});
+	if (explicit) {
+		const native = new Set(session.captureCustomAgentPermissions().nativeCallable);
+		for (const name of initialActiveToolNames) {
+			const definition = session.getToolDefinition(name);
+			if (!definition || !native.has(name)) {
+				session.dispose();
+				throw new Error(`Custom agent native tool unavailable: ${name}`);
+			}
+			const execute = definition.execute.bind(definition);
+			definition.execute = (...args) => {
+				const check = () => explicit.beforeTool(name, args[1]);
+				check();
+				if (name === "write" || name === "edit") return mutationGuard.run(check, execute, ...args);
+				return execute(...args);
+			};
+		}
+	}
 
 	// Only the SDK's audited request path can preserve provenance. A custom adapter
 	// delegating to one of these functions is not proof of an unchanged mapping.

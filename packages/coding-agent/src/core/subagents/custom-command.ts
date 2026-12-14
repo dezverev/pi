@@ -2,6 +2,7 @@ import { showSubagentModelPicker } from "../../modes/interactive/components/suba
 import { THINKING_LEVEL_OPTIONS } from "../defaults.ts";
 import type { ExtensionMode, ExtensionUIContext } from "../extensions/index.ts";
 import type { ModelRuntime } from "../model-runtime.ts";
+import { customNativeTools } from "./custom-actions.ts";
 import type { CustomAgentEntry } from "./custom-catalog.ts";
 import type { CustomAgentGeneration } from "./custom-generation.ts";
 import {
@@ -122,10 +123,15 @@ export function inspectCustomAgents(
 		const { definition } = entry;
 		lines.push(`${entry.id}: ${definition.description}`);
 		lines.push(describeRoute(agentDir, entry, runtime, parent));
-		const tools = definition.tools.filter((tool) => allowed.has(tool));
+		const tools = customNativeTools(definition.tools, allowed);
 		lines.push(`Allowed tools: ${tools.join(", ") || "none"}`);
 		if (id) {
+			const { commands } = definition;
+			const shell = tools.includes("bash") || tools.includes("powershell");
+			let policy = "unrestricted";
+			if (commands) policy = commands.length ? `exact ${JSON.stringify(commands)}` : "deny all";
 			lines.push(
+				`Direct shell commands${shell ? "" : " (no shell tool enabled)"}: ${policy}`,
 				`Definition: model ${definition.model}, thinking ${definition.thinking}, context ${definition.context}, tools: ${definition.tools.join(", ") || "none"}`,
 				"Role instructions:",
 				definition.body,
@@ -136,6 +142,8 @@ export function inspectCustomAgents(
 	if (generation.summaries !== summaries) throw new Error("Custom agent catalog changed. Retry /agents.");
 	if (!lines.length) lines.push("No custom agents available.");
 	if (!id) lines.push(...diagnostics);
-	lines.unshift("Read-only tools may read outside the workspace.");
+	lines.unshift(
+		"No sandbox. Enabled tools can read or change files outside the workspace and run commands with your privileges.",
+	);
 	return lines.join("\n").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => (ch === "\n" ? ch : " "));
 }

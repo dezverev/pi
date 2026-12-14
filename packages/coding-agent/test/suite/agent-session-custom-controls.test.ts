@@ -15,7 +15,9 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-async function fixture(mode: "managed" | "legacy" | "off" | "disabled" | "collision" | "print" | "json" = "managed") {
+async function fixture(
+	mode: "managed" | "legacy" | "off" | "disabled" | "collision" | "print" | "json" | "actions" = "managed",
+) {
 	const handler = vi.fn(async () => {});
 	const input = vi.fn();
 	const run = await createHarness({
@@ -46,6 +48,18 @@ async function fixture(mode: "managed" | "legacy" | "off" | "disabled" | "collis
 			`---\nname: audit\ndescription: ${label}\u202e note\ntools: ${tools}\n---\n${label} private\n\x1b[31m@file\u202e`,
 		);
 	}
+	if (mode === "actions") {
+		for (const [name, policy] of Object.entries({
+			author: `commands: ['printf "a, b"', 'npm run check']`,
+			denied: "commands: []",
+			open: "",
+		})) {
+			writeFileSync(
+				join(global, `${name}.md`),
+				`---\nname: ${name}\ndescription: Action role\ntools: "*"\n${policy}\n---\nPerform assigned work.`,
+			);
+		}
+	}
 	const grant = new AbortController();
 	const open = () =>
 		createAgentSession({
@@ -56,7 +70,7 @@ async function fixture(mode: "managed" | "legacy" | "off" | "disabled" | "collis
 			resourceLoader: run.session.resourceLoader,
 			sessionManager: SessionManager.create(cwd, join(cwd, "sessions")),
 			subagentHost: mode === "print" || mode === "json" ? mode : "sdk",
-			tools: ["read", "grep"],
+			tools: mode === "actions" ? ["read", "bash", "write", "grep", "custom_agent"] : ["read", "grep"],
 			excludeTools: ["read"],
 			authorizeCustomAgentProject: () => ({ signal: grant.signal, isTrusted: () => true }),
 			settingsManager: SettingsManager.inMemory({
@@ -115,6 +129,27 @@ test("list and show use frozen authorized definitions and effective native permi
 	expect(f.notify.mock.calls[3][0]).toContain("Global private");
 	expect(f.input).not.toHaveBeenCalled();
 	expect(existsSync(f.profiles)).toBe(false);
+	f.unchanged();
+});
+
+test("show resolves wildcard against native exclusions and distinguishes direct shell policies", async () => {
+	const f = await fixture("actions");
+	await f.bind();
+	for (const [name, policy] of Object.entries({
+		author: `exact ${JSON.stringify(['printf "a, b"', "npm run check"])}`,
+		denied: "deny all",
+		open: "unrestricted",
+	})) {
+		await f.session.prompt(`/agents show global:${name}`);
+		const show = f.notify.mock.lastCall![0];
+		expect(show).toContain("No sandbox");
+		expect(show).toContain("run commands with your privileges");
+		expect(show).toContain("Allowed tools: bash, write, grep\n");
+		expect(show).toContain(`Direct shell commands: ${policy}\n`);
+		expect(show).toContain("tools: *");
+	}
+	await f.session.prompt("/agents show global:audit");
+	expect(f.notify.mock.lastCall![0]).toContain("Direct shell commands (no shell tool enabled): unrestricted");
 	f.unchanged();
 });
 

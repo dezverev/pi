@@ -1,12 +1,12 @@
 import { CST, isMap, isScalar, isSeq, Lexer, parseDocument } from "yaml";
-
-export type CustomAgentTool = "read" | "grep" | "find" | "ls";
+import { isCustomNativeTool } from "./custom-actions.ts";
 
 export interface CustomAgentDefinition {
 	readonly name: string;
 	readonly description: string;
 	readonly body: string;
-	readonly tools: readonly CustomAgentTool[];
+	readonly tools: readonly string[];
+	readonly commands?: readonly string[];
 	readonly model: "inherit";
 	readonly thinking: "inherit";
 	readonly context: "explicit";
@@ -23,24 +23,40 @@ function literal(node: unknown): string {
 	return node.value;
 }
 
-function parseTools(node: unknown): readonly CustomAgentTool[] {
+function validRoleName(name: string): boolean {
+	// Device basenames are unsafe even with an extension on Windows.
+	return (
+		name.length <= 48 &&
+		/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name) &&
+		!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name)
+	);
+}
+
+function parseList(node: unknown): string[] {
 	if (!isSeq(node) || node.anchor !== undefined || node.tag !== undefined) return invalid();
-	const tools: CustomAgentTool[] = [];
+	const entries: string[] = [];
 	for (const item of node.items) {
-		const tool = literal(item);
-		if (tool !== "read" && tool !== "grep" && tool !== "find" && tool !== "ls") return invalid();
-		if (tools.includes(tool)) return invalid();
-		tools.push(tool);
+		if (!isScalar(item) || item.type === "BLOCK_LITERAL" || item.type === "BLOCK_FOLDED") return invalid();
+		const entry = literal(item);
+		if (!entry.trim() || /[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(entry) || entries.includes(entry)) return invalid();
+		entries.push(entry);
 	}
+	return entries;
+}
+
+function parseTools(node: unknown): string[] {
+	if (isScalar(node) && (node.type === "QUOTE_DOUBLE" || node.type === "QUOTE_SINGLE") && literal(node) === "*") {
+		return ["*"];
+	}
+	const tools = parseList(node);
+	if (!tools.every(isCustomNativeTool)) return invalid();
 	return tools;
 }
 
 function parse(filename: string, bytes: Uint8Array): CustomAgentDefinition {
-	if (bytes.byteLength > 32 * 1024 || filename.length > 51 || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*\.md$/.test(filename)) {
+	if (bytes.byteLength > 32 * 1024 || !filename.endsWith(".md") || !validRoleName(filename.slice(0, -3))) {
 		return invalid();
 	}
-	// Device basenames are unsafe even with an extension on Windows.
-	if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\.md$/.test(filename)) return invalid();
 	const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes).replaceAll("\r\n", "\n");
 	if (!text.startsWith("---\n") || text.includes("\r")) return invalid();
 	const close = text.indexOf("\n---\n", 4);
@@ -51,7 +67,7 @@ function parse(filename: string, bytes: Uint8Array): CustomAgentDefinition {
 
 	// yaml's debug modes print tokens before validation. Do not parse or modify process-wide settings.
 	if (process.env.LOG_STREAM || process.env.LOG_TOKENS) return invalid();
-	// Six fields and four tools need few tokens. Bound work before YAML duplicate-key checks
+	// Bound work before YAML duplicate-key checks
 	// and reject multiline flow scalars before potentially quadratic whitespace folding.
 	let tokens = 0;
 	let plain = false;
@@ -84,7 +100,8 @@ function parse(filename: string, bytes: Uint8Array): CustomAgentDefinition {
 	}
 	let name: string | undefined;
 	let description: string | undefined;
-	let tools: readonly CustomAgentTool[] = ["read"];
+	let tools: string[] = ["read"];
+	let commands: string[] | undefined;
 	for (const { key, value } of root.items) {
 		switch (literal(key)) {
 			case "name":
@@ -98,6 +115,9 @@ function parse(filename: string, bytes: Uint8Array): CustomAgentDefinition {
 			}
 			case "tools":
 				tools = parseTools(value);
+				break;
+			case "commands":
+				commands = parseList(value);
 				break;
 			case "model":
 			case "thinking":
@@ -116,6 +136,7 @@ function parse(filename: string, bytes: Uint8Array): CustomAgentDefinition {
 		description,
 		body,
 		tools: Object.freeze(tools),
+		...(commands === undefined ? {} : { commands: Object.freeze(commands) }),
 		model: "inherit",
 		thinking: "inherit",
 		context: "explicit",

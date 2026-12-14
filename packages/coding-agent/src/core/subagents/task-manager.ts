@@ -211,7 +211,11 @@ export interface TaskContext {
 	readonly id: string;
 	readonly signal: AbortSignal;
 	readonly deadline: number;
+	/** Revalidate an enclosing worker's authority on descendant requests. */
+	checkAncestor?: () => void;
 	selectProfile?(model: string, thinking: string): void;
+	/** Nested implementation shares this task's slot, not an unmanaged process reservation. */
+	reserveImplementation?(): { token: symbol; finish(accepted: boolean): void };
 	update(progress: TaskProgress, calls?: readonly ChildToolCall[]): void;
 	drainChildren(): Promise<void>;
 	finishChild(
@@ -272,6 +276,7 @@ interface Live {
 	bindQueuedProfile?: TaskRequest<unknown>["bindQueuedProfile"];
 	binding?: Promise<void>;
 	lease?: ImplementationLease;
+	rejectedHandoff?: boolean;
 	executing?: true;
 	timer?: ReturnType<typeof setTimeout>;
 	expires: number;
@@ -340,6 +345,7 @@ export class SubagentTaskManager {
 	private readonly recent = new Map<string, TaskStatus>();
 	private readonly issued = new Set<string>();
 	private readonly rejectedRuns = new Set<string>();
+	private readonly nestedImplementations = new WeakSet<TaskStatus>();
 	private recoveryRun?: string;
 	// Inspection permits user-directed recovery only, even after the envelope is evicted.
 	private inspectedLoss = false;
@@ -469,7 +475,8 @@ export class SubagentTaskManager {
 		if (
 			this.closed ||
 			this.fenced ||
-			status?.role !== implementation ||
+			!status ||
+			(status.role !== implementation && !this.nestedImplementations.has(status)) ||
 			(status.state !== "failed" && status.state !== "cancelled") ||
 			!status.reportLost
 		)
@@ -552,6 +559,21 @@ export class SubagentTaskManager {
 		);
 	}
 
+	private checkImplementation(status: TaskStatus): void {
+		if (!status.required) throw new Error("Implementation must be required");
+		if (
+			this.rejectedRuns.has(status.runId) ||
+			(this.inspectedLoss && this.recoveryRun !== status.runId) ||
+			[...this.live.values()].some((other) => other.lease) ||
+			[...this.results.values()].some(
+				({ status: prior }) =>
+					(prior.role === implementation || this.nestedImplementations.has(prior)) &&
+					(prior.reportLost ? !prior.artifactsInspected : !prior.acknowledged),
+			)
+		)
+			throw new Error("Implementation busy or fenced");
+	}
+
 	private admit<T>(request: TaskRequest<T>, detached: boolean, required: boolean): Live {
 		if (this.admitting || this.closed || this.fenced || request.owner !== this.owner)
 			throw new Error("Inactive task owner");
@@ -631,20 +653,8 @@ export class SubagentTaskManager {
 				}),
 		};
 		if (role === implementation) {
-			if (!required) throw new Error("Implementation must be required");
-			if (
-				this.free <= 0 ||
-				this.queue.length ||
-				this.rejectedRuns.has(runId) ||
-				(this.inspectedLoss && this.recoveryRun !== runId) ||
-				[...this.live.values()].some((other) => other.lease) ||
-				retained.some(
-					({ status }) =>
-						status.role === role && (status.reportLost ? !status.artifactsInspected : !status.acknowledged),
-				)
-			) {
-				throw new Error("Implementation busy or fenced");
-			}
+			this.checkImplementation(status);
+			if (this.free <= 0 || this.queue.length) throw new Error("Implementation busy or fenced");
 			this.admitting = true;
 			try {
 				job.lease = this.reserveImplementation?.();
@@ -749,6 +759,7 @@ export class SubagentTaskManager {
 		id: string,
 		work: (context: TaskContext) => Promise<T>,
 		child?: Child,
+		checkAncestor?: () => void,
 	): Promise<T> {
 		const {
 			status,
@@ -760,6 +771,26 @@ export class SubagentTaskManager {
 			id,
 			signal,
 			deadline: job.expires,
+			checkAncestor,
+			reserveImplementation: () => {
+				if (!open || signal.aborted || this.closed || child?.role !== "custom_agent")
+					throw new Error("Task scope closed");
+				this.checkImplementation(status);
+				const lease = this.reserveImplementation?.();
+				if (!lease) throw new Error("Implementation busy");
+				// As for a direct implementation, hold the lease through final cleanup and delivery to the caller.
+				job.lease = lease;
+				this.nestedImplementations.add(status);
+				return {
+					token: lease.transfer(context),
+					finish: (accepted) => {
+						if (!accepted) {
+							job.rejectedHandoff = true;
+							this.rejectedRuns.add(status.runId);
+						}
+					},
+				};
+			},
 			async drainChildren() {
 				while (children.size) await Promise.all(children);
 			},
@@ -820,7 +851,7 @@ export class SubagentTaskManager {
 				status.childCount++;
 				status.activeChildren++;
 				this.publish(status);
-				const outcome = this.scope(job, node.id, worker, node);
+				const outcome = this.scope(job, node.id, worker, node, context.checkAncestor);
 				const tracked = outcome
 					.then(
 						() => {},
@@ -874,6 +905,10 @@ export class SubagentTaskManager {
 		if (!job.stop && Date.now() >= job.expires) job.stop = "timeout";
 		status.endedAt = Date.now();
 		const possibleEffects = !!job.executing && !result.beforeEffects;
+		if (job.rejectedHandoff && result.state === "completed") {
+			result = { state: "failed", reason: "handoff_rejected", value: null, reportLost: true };
+			thrown = { error: new Error("Nested implementation handoff rejected; inspect artifacts before retrying") };
+		}
 		try {
 			job.lease?.release();
 		} catch (error) {
@@ -892,13 +927,14 @@ export class SubagentTaskManager {
 				job.stop === "timeout" && status.startedAt === undefined ? "queue_timeout" : (job.stop ?? code);
 			if (status.detached) {
 				const { reportLost, beforeEffects: _beforeEffects, ...report } = result;
-				if (status.role === implementation && reportLost && status.state !== "cancelled") status.state = "failed";
+				const includesImplementation = status.role === implementation || this.nestedImplementations.has(status);
+				if (includesImplementation && reportLost && status.state !== "cancelled") status.state = "failed";
 				let json = canonical(
 					job.stop || status.state !== report.state
 						? { ...report, state: status.state, reason: status.reason }
 						: report,
 				);
-				if (status.role === implementation && (!json || reportLost)) status.reportLost = true;
+				if (includesImplementation && (!json || reportLost)) status.reportLost = true;
 				// A late native success includes affirmative verification in both text and structured fields.
 				// Never retain that report as evidence of a failed or cancelled implementation.
 				if (
@@ -928,6 +964,10 @@ export class SubagentTaskManager {
 			} else {
 				this.recent.set(status.id, status);
 				if (this.recent.size > slots) this.recent.delete(this.recent.keys().next().value!);
+			}
+			if (this.nestedImplementations.has(status) && status.state !== "completed") {
+				status.possiblePartialEdits = true;
+				this.rejectedRuns.add(status.runId);
 			}
 			if (status.role === implementation && status.state !== "completed") {
 				status.possiblePartialEdits = status.detached ? possibleEffects : status.startedAt !== undefined;

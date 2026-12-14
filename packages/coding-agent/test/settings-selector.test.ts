@@ -157,8 +157,13 @@ describe("SettingsSelectorComponent", () => {
 				expect(render()).toContain("Saved fork");
 				list.selectItem("custom-agents");
 				expect(render()).toMatch(/Custom agents\s+global\b/);
-				expect(render()).toContain("trusted project");
-				expect(render()).toContain("File reads are not confined to the cwd");
+				const checkNotice = () => {
+					const notice = render().replace(/\s+/g, " ");
+					expect(notice).toContain("trusted project");
+					expect(notice).toContain("read or change files outside the project");
+					expect(notice).toContain("run commands with your permissions");
+				};
+				checkNotice();
 				onSubagentExecutionChange.mockResolvedValueOnce(undefined);
 				list.handleInput("\r");
 				expect(render()).not.toContain("global-and-project");
@@ -170,7 +175,7 @@ describe("SettingsSelectorComponent", () => {
 					await Promise.resolve();
 					expect(onSubagentExecutionChange).toHaveBeenLastCalledWith({ customAgents });
 					expect(render()).toMatch(new RegExp(`Custom agents\\s+${customAgents}\\b`));
-					expect(render()).toContain("trusted project");
+					checkNotice();
 				}
 			}
 		},

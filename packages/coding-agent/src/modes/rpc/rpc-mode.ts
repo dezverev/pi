@@ -843,7 +843,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (
 					response.success &&
 					response.command === "inspect_subagent_task" &&
-					response.data.role === "implementationsubagent" &&
+					(response.data.role === "implementationsubagent" || response.data.role === "custom_agent") &&
 					response.data.reportLost &&
 					(response.data.state === "failed" || response.data.state === "cancelled")
 				)

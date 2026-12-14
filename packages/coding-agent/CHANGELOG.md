@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Custom agent actions](docs/subagents.md#choose-tools-for-a-custom-role):** Custom agents can now write and edit files, run shell commands, read images and call built-in specialists. Choose individual tools or `tools: "*"` for all eligible native tools. Use `commands` to allow only exact shell commands.
+
+### Changed
+
+- Managed built-in specialists can opt into calling custom agents with `+custom_agent`. Custom agents cannot call each other, even through a specialist. Use `/agents show <id>` to inspect effective tools and command restrictions.
+
 ## [1.10.0] - 2026-12-14
 
 ### New Features
