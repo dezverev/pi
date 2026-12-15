@@ -65,7 +65,9 @@ test("custom discovery saves independently and takes effect only on reload", asy
 	save.mockRestore();
 	const pending = await session.subagentExecutionStatus({ customAgents: "global" });
 	expect(pending).toMatchObject({ customAgents: "global", sidetask: false, backgroundExecution: false });
-	expect(pending.message).toMatch(/effective managed .*custom agents off\), saved managed .*custom agents global\)/);
+	expect(pending.message).toMatch(
+		/effective managed .*custom agents off, wrap route off\), saved managed .*custom agents global, wrap route custom\)/,
+	);
 	expect(pending.message).toContain("Run /reload or restart to apply");
 	expect(await session.subagentExecutionStatus()).toEqual(pending);
 	expect(session.listCustomAgents().summaries).toEqual([]);
@@ -73,7 +75,9 @@ test("custom discovery saves independently and takes effect only on reload", asy
 	expect(session.listCustomAgents().summaries).toEqual([{ id: "global:audit", description: "Audit" }]);
 	expect((await session.subagentExecutionStatus()).message).toContain("No /reload required");
 	const disabled = await session.subagentExecutionStatus({ customAgents: "off" });
-	expect(disabled.message).toMatch(/effective managed .*custom agents global\), saved managed .*custom agents off\)/);
+	expect(disabled.message).toMatch(
+		/effective managed .*custom agents global, wrap route custom\), saved managed .*custom agents off, wrap route off\)/,
+	);
 	await session.reload();
 	expect(session.listCustomAgents().summaries).toEqual([]);
 	expect(await session.subagentExecutionStatus()).toEqual(initial);

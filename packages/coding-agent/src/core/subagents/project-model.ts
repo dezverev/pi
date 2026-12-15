@@ -128,10 +128,29 @@ function readBoundedModelFile(modelFile: string): Buffer {
 	}
 }
 
+/** Pin the checkout and role target across a settings picker without creating either directory. */
+export function projectSubagentModelRevision(cwd: string, name: SubagentProfileName): string {
+	const { root, configDirectory, rolesDirectory, modelFile } = projectSubagentPaths(cwd, name);
+	const stamp = (path: string) => {
+		const state = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+		if (!state) return undefined;
+		const identity = `${state.dev}:${state.ino}:${state.birthtimeNs}`;
+		// Directory timestamps can change for unrelated edits within the same checkout.
+		return state.isDirectory() ? identity : `${identity}:${state.size}:${state.ctimeNs}:${state.mtimeNs}`;
+	};
+	const revision = [root, stamp(root), stamp(join(root, ".git"))];
+	if (validateDirectory(configDirectory, modelFile)) {
+		revision.push(stamp(configDirectory));
+		if (validateDirectory(rolesDirectory, modelFile)) revision.push(stamp(rolesDirectory), stamp(modelFile));
+	}
+	return JSON.stringify(revision);
+}
+
 function projectSubagentPaths(
 	cwd: string,
 	name: SubagentProfileName,
 ): {
+	root: string;
 	configDirectory: string;
 	rolesDirectory: string;
 	modelFile: string;
@@ -139,7 +158,7 @@ function projectSubagentPaths(
 	const root = findProjectRoot(realpathSync(cwd));
 	const configDirectory = join(root, ".zzpi");
 	const rolesDirectory = join(configDirectory, "subagents");
-	return { configDirectory, rolesDirectory, modelFile: join(rolesDirectory, `${name}.json`) };
+	return { root, configDirectory, rolesDirectory, modelFile: join(rolesDirectory, `${name}.json`) };
 }
 
 export function findProjectRoot(cwd: string): string {

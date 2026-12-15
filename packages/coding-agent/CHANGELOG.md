@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Native session wrap](docs/subagents.md#session-wrap):** Write a retrospective and handoff without custom agents. Receipt-only wraps stay local; explicit notes use the selected model.
+- **[Project-local learning](docs/subagents.md#local-learning):** Capture lessons in `.zzpi/learning/lessons.json`, review them and opt into recall on a verified destination. Consent and the file digest stay private. Observation, reflection, capture and recall are off by default.
+- **[Agent settings](docs/settings.md#tools):** Search `/settings` for specialist loading, wrap and learning preferences. Use **Agent models and thinking** to set or reset native role preferences and custom agent overrides.
+
+### Breaking Changes
+
+- SDK hosts that construct `SettingsSelectorComponent` must supply `useDebuggerSubagent`, `useVisualCritic`, their change callbacks and `requestRender`. Use `AgentSession.subagentExecutionStatus()` for the expanded execution settings and forward the new wrap and learning changes to it.
+
+### Changed
+
+- A managed implementation worker can request a smaller assignment after verified read-only scouting without blocking a same-run retry. The original assignment is still not accepted.
+
+### Fixed
+
+- Distinguished foreground reports from retrievable background results. A mistaken foreground result lookup after a status check now gets one explanatory turn when no required report is outstanding.
+- Kept private learning and wrap arguments out of editor history, undo, autocomplete and queued dialogue.
+
 ## [1.10.2] - 2026-12-14
 
 ### New Features

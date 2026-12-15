@@ -2,7 +2,7 @@ import { lstatSync, opendirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ManualJob, ManualOutcome } from "./manual-group.ts";
 
-export { runSessionWrap } from "./session-wrap.ts";
+export { runNativeWrap, runSessionWrap } from "./session-wrap.ts";
 
 export type WorkflowCommand = "fanout" | "closeout-audit" | "asset-review";
 type Assignment = Extract<ManualJob, { agent: string }>;

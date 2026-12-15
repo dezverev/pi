@@ -9,6 +9,7 @@
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
+import { isPrivateInput } from "../core/subagents/private-input.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 import { toJsonEvent } from "./json-event.ts";
 
@@ -137,6 +138,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 		// Check the whole batch before spending or printing an unrelated previous answer.
 		for (const text of [initialMessage, ...messages]) {
+			if (text && isPrivateInput(text)) throw new Error("Private commands are unavailable in print and JSON modes.");
 			const command = text && session.classifySubagentCommand(text);
 			if (command === "sidetask" || command === "tasks" || command === "agents")
 				throw new Error(`Manual /${command} is unavailable in print and JSON modes.`);

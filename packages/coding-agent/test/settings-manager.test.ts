@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../src/core/http-dispatcher.ts";
 import { type Settings, SettingsManager } from "../src/core/settings-manager.ts";
 import { SUBAGENT_NAMES } from "../src/core/subagents/names.ts";
+import { createHarness } from "./suite/harness.ts";
 
 describe("SettingsManager", () => {
 	const testDir = join(process.cwd(), "test-settings-tmp");
@@ -423,6 +424,13 @@ describe("SettingsManager", () => {
 				customAgents: "off",
 			},
 		};
+		const optIns = {
+			nativeWrap: true,
+			observeLearning: true,
+			reflectAfterRecheck: true,
+			captureLessons: true,
+			recallLessons: true,
+		};
 		const managed = {
 			subagentExecutionMode: "managed",
 			subagentTasks: {
@@ -431,6 +439,7 @@ describe("SettingsManager", () => {
 				maxConcurrentTasks: 16,
 				contextForking: true,
 				wrapAfterVerifiedTasks: true,
+				...optIns,
 				customAgents: "global-and-project",
 			},
 		} as const;
@@ -481,6 +490,30 @@ describe("SettingsManager", () => {
 			expect(manager.getGlobalSettings().subagentExecutionMode).toBe("legacy");
 		});
 
+		it("reports saved native opt-ins separately from the running custom route until reload", async () => {
+			const run = await createHarness({
+				settings: { subagentExecutionMode: "managed", subagentTasks: { customAgents: "global" } },
+			});
+			try {
+				await run.settingsManager.saveSubagentExecution({ subagentTasks: optIns });
+				const { message } = await run.session.subagentExecutionStatus();
+				const [effective, saved] = message.split(", saved ");
+				expect(effective).toContain("wrap route custom");
+				expect(saved).toContain("wrap route native");
+				for (const key of Object.keys(optIns)) {
+					expect(effective).toContain(`${key} off`);
+					expect(saved).toContain(`${key} on`);
+				}
+				expect(message).toContain("Run /reload");
+				await run.session.reload();
+				const applied = await run.session.subagentExecutionStatus();
+				expect(applied.message).toContain("wrap route native");
+				expect(applied.message).toContain("No /reload required");
+			} finally {
+				run.cleanup();
+			}
+		});
+
 		it("saves custom scope independently of execution mode and all other task preferences", async () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 			const tasks = { ...defaults.tasks, customAgents: "global" };
@@ -528,6 +561,7 @@ describe("SettingsManager", () => {
 				{ wrapAfterVerifiedTasks: "false" },
 				{ wrapAfterVerifiedTasks: 1 },
 				{ wrapAfterVerifiedTasks: null },
+				...Object.keys(optIns).flatMap((key) => ["true", "false", 1, null, {}].map((value) => ({ [key]: value }))),
 				...invalidScopes.map((customAgents) => ({ customAgents })),
 				{ unknown: true },
 				...[0, 17, 1.5, "3", null].map((maxConcurrentTasks) => ({ maxConcurrentTasks })),

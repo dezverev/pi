@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { Context } from "@earendil-works/pi-ai";
 import type { ManualJob, ManualOutcome } from "./manual-group.ts";
+import { nativeEvidence, nativeSections, reflectionContext } from "./native-wrap.ts";
 
 interface WrapInput {
 	cwd: string;
@@ -136,9 +138,62 @@ function render(
 	return { body: `${body}\n`, unresolved: open, preview };
 }
 
+function validateSlug(slug: string) {
+	if (slug.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new Error("Invalid session-wrap slug");
+}
+
+interface NativeWrapInput extends Pick<WrapInput, "cwd" | "slug" | "notes" | "receipts" | "signal"> {
+	canPublish(): boolean;
+	reflect(context: Context): Promise<string>;
+}
+
+export async function runNativeWrap(input: NativeWrapInput): Promise<{ ok: boolean; text: string }> {
+	const { cwd, slug, notes = "", receipts = [], signal } = input;
+	validateSlug(slug);
+	const rows = nativeEvidence(notes, receipts);
+	const root = realpathSync(cwd);
+	function checkAuthority() {
+		signal.throwIfAborted();
+		if (!input.canPublish() || realpathSync(cwd) !== root) throw new Error("Session wrap no longer current");
+		signal.throwIfAborted();
+	}
+	checkAuthority();
+	const title = `${new Date().toISOString().slice(0, 10)}-${slug}`;
+	const lines: string[] = [];
+	const pending: { role: Role; relative: string }[] = [];
+	for (const role of ["retro", "handoff"] as const) {
+		const relative = `${roles[role][0]}/${title}.md`;
+		if (existing(root, relative, false)) lines.push(`Existing (not replaced): ${relative}`);
+		else pending.push({ role, relative });
+	}
+	let created = 0;
+	if (pending.length) {
+		let response: string | undefined;
+		if (!receipts.length) {
+			checkAuthority();
+			response = await input.reflect(reflectionContext(rows));
+			checkAuthority();
+		}
+		const sections = nativeSections(rows, response);
+		for (const { role, relative } of pending) {
+			const action = role === "retro" ? sections.prevention : sections.continuation;
+			const body = [`# ${roles[role][1]}: ${title}`, sections.observations, sections.index, action].join("\n\n");
+			try {
+				checkAuthority();
+				const { cleanupFailed } = publish(root, relative, `${body}\n`, signal);
+				created++;
+				lines.push(`Created: ${relative}${cleanupFailed ? " (temporary cleanup failed)" : ""}`);
+			} catch {
+				lines.push(`Failed: ${relative} — exclusive publication refused`);
+			}
+		}
+	}
+	return { ok: created === 2, text: [`/session-wrap: ${created}/2 created (advisory)`, ...lines].join("\n") };
+}
+
 export async function runSessionWrap(input: WrapInput): Promise<{ ok: boolean; text: string }> {
 	const { cwd, slug, notes = "", receipts = [], signal, lookup, runBatch } = input;
-	if (slug.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new Error("Invalid session-wrap slug");
+	validateSlug(slug);
 	if (notes.length > 12_000 || receipts.length > 32 || receipts.some((line) => line.length > 512)) {
 		throw new Error("Session-wrap evidence exceeds limits");
 	}

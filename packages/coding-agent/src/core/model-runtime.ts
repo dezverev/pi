@@ -1,5 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
 	type AnyModel,
 	type Api,
@@ -73,7 +74,10 @@ import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { verifiedHttpTransport } from "./http-dispatcher.ts";
-import { ModelConfig } from "./model-config.ts";
+import { learningDestination } from "./learning/destination.ts";
+import type { LessonDocument } from "./learning/lessons.ts";
+import { installLearningWire, type LearningWire } from "./learning/wire.ts";
+import { ModelConfig, type ModelsJsonProvider } from "./model-config.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
 import {
 	type AuthStatus,
@@ -224,6 +228,10 @@ export class ModelRuntime implements Models {
 	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
 	/** Virtual models by provider id, then model id. */
 	private readonly virtualModels = new Map<string, Map<string, RegisteredVirtualModel>>();
+	private readonly learningRoutes = new WeakMap<
+		Provider,
+		{ dispatch: Provider["streamSimple"]; config?: ModelsJsonProvider }
+	>();
 	private readonly compositionErrors = new Map<string, string>();
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
@@ -254,7 +262,10 @@ export class ModelRuntime implements Models {
 		this.config = config;
 		this.modelsPath = modelsPath;
 		this.modelNetworkEnabled = modelNetworkEnabled;
-		for (const provider of providers) this.builtinStreams.add(provider.streamSimple);
+		for (const provider of providers) {
+			this.builtinStreams.add(provider.streamSimple);
+			this.learningRoutes.set(provider, { dispatch: provider.streamSimple });
+		}
 		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
 		this.models = createModels({ credentials, modelsStore });
@@ -365,6 +376,9 @@ export class ModelRuntime implements Models {
 		}
 		try {
 			const provider = composeModelProvider(providerId, base, this.config, extension);
+			const config = this.config.getProvider(providerId);
+			if (config && !base && !extension)
+				this.learningRoutes.set(provider, { dispatch: provider.streamSimple, config });
 			this.compositionErrors.delete(providerId);
 			return provider;
 		} catch (error) {
@@ -852,6 +866,75 @@ export class ModelRuntime implements Models {
 		);
 	}
 
+	/** Local consent only. Never prepare a request or resolve a configured expression here. */
+	async learningDisclosure(
+		model: Model<Api>,
+		salt = randomBytes(32).toString("hex"),
+		signal?: AbortSignal,
+	): Promise<LessonDocument["disclosure"]> {
+		const { provider, id, api, baseUrl } = model;
+		const entry = this.models.getProvider(provider);
+		if (!entry || isVirtualModel(model) || signal?.aborted) return;
+		const route = this.learningRoutes.get(entry);
+		if (!route) return;
+		// The installed composer retains its old key and route until refresh. A local edit
+		// withdraws disclosure immediately, without resolving any configuration expressions.
+		const [stored, latest] = await Promise.all([
+			this.credentials.readLiteral(provider, operationSignal(signal)),
+			ModelConfig.load(this.modelsPath),
+		]);
+		if (
+			stored === undefined ||
+			latest.getError() ||
+			!isDeepStrictEqual(latest.getProvider(provider), this.config.getProvider(provider)) ||
+			model.samplingParams ||
+			model.samplingParamsByThinkingLevel ||
+			entry.streamSimple !== route.dispatch ||
+			signal?.aborted ||
+			this.credentials.hasRuntimeApiKey(provider) ||
+			this.credentialOperations.has(provider) ||
+			this.models.getProvider(provider) !== entry ||
+			this.extensionProviders.has(provider) ||
+			this.nativeExtensionProviders.has(provider) ||
+			this.config.getError() ||
+			this.compositionErrors.has(provider) ||
+			model.headers ||
+			!verifiedHttpTransport() ||
+			!isDeepStrictEqual(model, this.getPhysicalModel(provider, id))
+		)
+			return;
+
+		const config = this.config.getProvider(provider);
+		if (api === "openai-responses") {
+			if (!stored || config || this.defaultBuiltins.get(provider) !== entry) return;
+			if (stored.type === "oauth" && stored.expires <= Date.now()) return;
+			return learningDestination(model, stored.type === "oauth" ? "OAuth" : "stored credential", stored.token, salt);
+		}
+
+		// A partial catalog refresh may leave an older composer installed.
+		if (
+			api !== "openai-completions" ||
+			model.compat ||
+			stored !== null ||
+			this.builtins.has(provider) ||
+			!trustedOpenAICompletions() ||
+			!observedComposer(entry.streamSimple) ||
+			!config ||
+			route.config !== config ||
+			config.baseUrl !== baseUrl ||
+			config.authHeader ||
+			config.headers ||
+			config.compat ||
+			config.oauth ||
+			config.modelOverrides?.[id]
+		)
+			return;
+		const matches = config.models?.filter((item) => item.id === id);
+		if (matches?.length !== 1 || matches[0].headers || matches[0].compat || (matches[0].api ?? config.api) !== api)
+			return;
+		return learningDestination(model, "configured API key", config.apiKey, salt);
+	}
+
 	private verifiedDispatch(
 		snapshot: RequestSnapshot,
 		model: Model<Api>,
@@ -875,6 +958,11 @@ export class ModelRuntime implements Models {
 			baseUrl.includes("openrouter.ai") ||
 			physical?.api !== api ||
 			physical.baseUrl !== baseUrl ||
+			physical.samplingParams ||
+			physical.samplingParamsByThinkingLevel ||
+			model.samplingParams ||
+			model.samplingParamsByThinkingLevel ||
+			request.samplingParams ||
 			config?.baseUrl !== baseUrl ||
 			!config.apiKey ||
 			config.apiKey.startsWith("!") ||
@@ -969,8 +1057,10 @@ export class ModelRuntime implements Models {
 			dispatch: Provider["streamSimple"],
 		) => RequestSnapshot | undefined,
 		afterPrepare?: (model: Model<Api>, provider: Provider) => void,
+		learning?: LearningWire,
 	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
+		const wire = options?.apiKey === undefined && !options?.env && !options?.fetch ? learning : undefined;
 		if (isVirtualModel(model)) {
 			// Requests outside the agent loop are routed here. Callers sized them before routing, so
 			// cap the output budget to the routed model.
@@ -1021,11 +1111,19 @@ export class ModelRuntime implements Models {
 						};
 				}
 				afterPrepare?.(prepared.model, prepared.provider);
-				if (!beforeSend || request.fetch)
+				// OpenAI-compatible adapters merge arbitrary sampling fields after message conversion.
+				// Those fields can replace messages or route the request, invalidating all text proofs.
+				const unverifiedBody =
+					(prepared.model.api === "openai-completions" || prepared.model.api === "openai-responses") &&
+					(prepared.model.samplingParams ||
+						prepared.model.samplingParamsByThinkingLevel ||
+						request.samplingParams);
+				if ((!beforeSend && !wire) || request.fetch || unverifiedBody)
 					return prepared.provider.streamSimple(prepared.model, transcript, request);
 				const observe = (dispatch: Provider["streamSimple"]) => {
 					if (prepared.provider !== this.models.getProvider(prepared.model.provider)) return;
-					const snapshot = beforeSend(transcript.messages, request, dispatch);
+					const snapshot = beforeSend?.(transcript.messages, request, dispatch);
+					const suppliedFetch = request.fetch;
 					// Inheritance additionally requires destination binding at each fetch.
 					if (
 						snapshot &&
@@ -1034,6 +1132,26 @@ export class ModelRuntime implements Models {
 						!options?.env
 					)
 						this.verifiedDispatch(snapshot, prepared.model, prepared.authSource, request, false);
+					if (!wire || suppliedFetch || guard || options?.apiKey !== undefined || options?.env || options?.fetch)
+						return;
+					const route = this.learningRoutes.get(prepared.provider);
+					if (!route) return;
+					const current = () =>
+						!this.workerGuard &&
+						prepared.provider === this.models.getProvider(prepared.model.provider) &&
+						prepared.provider.streamSimple === route.dispatch &&
+						(route.config
+							? dispatch === trustedOpenAICompletions() && prepared.model.api === "openai-completions"
+							: dispatch === route.dispatch && prepared.model.api === "openai-responses");
+					installLearningWire(
+						wire,
+						prepared.model,
+						prepared.authSource,
+						request,
+						verifiedHeaderNames,
+						current,
+						(salt) => this.learningDisclosure(prepared.model, salt, request.signal),
+					);
 				};
 				const entry = prepared.provider.streamSimple;
 				const physical = this.physicalProviders.get(entry);

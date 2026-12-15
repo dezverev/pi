@@ -1,5 +1,6 @@
-import { setKeybindings } from "@earendil-works/pi-tui";
+import { Container, type SettingsList, setKeybindings } from "@earendil-works/pi-tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { RolePreferenceChoice } from "../src/core/agent-session.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import {
 	type SettingsCallbacks,
@@ -7,6 +8,7 @@ import {
 	SettingsSelectorComponent,
 } from "../src/modes/interactive/components/settings-selector.ts";
 import { SelectSubmenu } from "../src/modes/interactive/components/settings-submenu.ts";
+import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
@@ -21,6 +23,98 @@ describe("SettingsSelectorComponent", () => {
 	afterEach(() => {
 		harness?.cleanup();
 		harness = undefined;
+	});
+
+	it("searches scoped role actions and restores the editor before dispatching only the selected picker", async () => {
+		harness = await createHarness();
+		const { session, settingsManager } = harness;
+		const editor = new Container();
+		const editorContainer = new Container();
+		const setFocus = vi.fn();
+		const showError = vi.fn();
+		const choose = vi.fn(async () => {
+			expect(setFocus).toHaveBeenLastCalledWith(editor);
+			expect(editorContainer.children).toEqual([editor]);
+		});
+		const projectId = `project:${"a".repeat(41)}-review`;
+		const choices: RolePreferenceChoice[] = [
+			{ kind: "native", name: "readsubagent", action: "model", choose },
+			{ kind: "native", name: "readsubagent", action: "globalmodel", choose },
+			{ kind: "native", name: "readsubagent", action: "thinking", choose },
+			{ kind: "custom", id: "global:review", action: "model", choose },
+			{ kind: "custom", id: projectId, action: "thinking", choose },
+		];
+		const listRoles = vi.spyOn(session, "listRolePreferences").mockReturnValue(choices);
+		const prompt = vi.spyOn(session, "prompt");
+		const controls = InteractiveMode.prototype as unknown as {
+			showSettingsSelector(): Promise<void>;
+			showSelector: unknown;
+			disposeActiveSelector: unknown;
+		};
+		const mode = {
+			session,
+			settingsManager,
+			editor,
+			editorContainer,
+			ui: { setFocus, requestRender: vi.fn(), mode: "inline" },
+			themeController: { getThemeSelection: () => "dark", getTerminalTheme: () => undefined },
+			showError,
+			showSelector: controls.showSelector,
+			disposeActiveSelector: controls.disposeActiveSelector,
+		};
+		const open = async (query: string) => {
+			await controls.showSettingsSelector.call(mode);
+			const list = setFocus.mock.lastCall![0] as SettingsList;
+			for (const char of query) list.handleInput(char);
+			return list;
+		};
+		const label = "Agent models and thinking";
+		const list = await open(label);
+		list.handleInput("\r");
+		const rendered = stripAnsi(list.render(120).join("\n"));
+		const searches = [
+			"readsubagent Project model",
+			"readsubagent Global role model",
+			"readsubagent Role thinking",
+			"global:review Custom model",
+			`${projectId} Custom thinking`,
+		];
+		for (const search of searches) expect(rendered.replace(/ +/g, " ")).toContain(search);
+		for (const width of [40, 70]) {
+			const compact = stripAnsi(list.render(width).join("\n")).replace(/ +/g, " ");
+			for (const search of searches.slice(0, 4)) expect(compact).toContain(search);
+			expect(compact).toMatch(/project:.* Custom thinking/);
+		}
+		list.handleInput("\x1b");
+		expect(setFocus).toHaveBeenLastCalledWith(list);
+		expect(stripAnsi(list.render(120).join("\n"))).toContain("choose…");
+		list.handleInput("\x1b");
+		expect(setFocus).toHaveBeenLastCalledWith(editor);
+		expect(choose).not.toHaveBeenCalled();
+
+		for (const [index, query] of searches.entries()) {
+			const picker = await open(`${label}\r${query}`);
+			picker.handleInput("\r");
+			expect(choose.mock.contexts[index]).toBe(choices[index]);
+			await choose.mock.results[index].value;
+		}
+		expect(choose).toHaveBeenCalledTimes(5);
+		expect(showError).not.toHaveBeenCalled();
+		choose.mockRejectedValueOnce(new Error("stale selection"));
+		await open(`${label}\r\r`);
+		expect(showError).toHaveBeenCalledWith(expect.stringContaining("stale selection"));
+		const stale = await open(`${label}\r`);
+		listRoles.mockImplementationOnce(() => {
+			throw new Error("unavailable");
+		});
+		const rust = await open("Rust");
+		stale.handleInput("\r");
+		expect(setFocus).toHaveBeenLastCalledWith(rust);
+		expect(stripAnsi(rust.render(120).join("\n"))).toContain("/readsubagent rust on|off|status");
+		rust.handleInput("\r");
+		rust.handleInput("\x1b");
+		expect(choose).toHaveBeenCalledTimes(6);
+		expect(prompt).not.toHaveBeenCalled();
 	});
 
 	it("cycles through fullscreen settings", () => {
@@ -79,7 +173,7 @@ describe("SettingsSelectorComponent", () => {
 			onUseVettingAgentsChange,
 			onUseImplementationSubagentChange,
 		} as unknown as SettingsCallbacks;
-		for (const label of ["Use readsubagent", "Use vettingsubagents", "Use implementationsubagent"]) {
+		for (const label of ["Use readsubagent", "vettingagents", "Use implementationsubagent"]) {
 			const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
 			for (const character of label) list.handleInput(character);
 			list.handleInput("\r");
@@ -92,14 +186,16 @@ describe("SettingsSelectorComponent", () => {
 	it.each(["legacy", "managed"] as const)(
 		"shows only applicable %s controls and keeps verified values on failure",
 		async (mode) => {
+			harness = await createHarness();
 			const execution = {
+				...(await harness.session.subagentExecutionStatus()),
+				effectiveMode: mode,
 				mode,
 				maxConcurrentTasks: mode === "managed" ? 16 : undefined,
 				sidetask: mode === "managed" ? false : undefined,
 				backgroundExecution: mode === "managed" ? false : undefined,
 				contextForking: mode === "managed" ? false : undefined,
 				customAgents: mode === "managed" ? ("global" as const) : undefined,
-				message: "Saved; run /reload",
 			};
 			const config = {
 				subagentExecution: execution,
@@ -112,17 +208,18 @@ describe("SettingsSelectorComponent", () => {
 			const onSubagentExecutionChange = vi
 				.fn<SettingsCallbacks["onSubagentExecutionChange"]>()
 				.mockResolvedValueOnce(undefined)
-				.mockResolvedValueOnce({ ...execution, maxConcurrentTasks: 1, message: "Saved limit 1" })
-				.mockResolvedValueOnce({ ...execution, sidetask: true, message: "Saved sidetask" })
-				.mockResolvedValueOnce({ ...execution, backgroundExecution: true, message: "Saved background" })
-				.mockResolvedValueOnce({ ...execution, contextForking: true, message: "Saved fork" });
+				.mockResolvedValueOnce({ ...execution, maxConcurrentTasks: 1 })
+				.mockResolvedValueOnce({ ...execution, sidetask: true })
+				.mockResolvedValueOnce({ ...execution, backgroundExecution: true })
+				.mockResolvedValueOnce({ ...execution, contextForking: true });
 			const list = new SettingsSelectorComponent(config, {
 				onSubagentExecutionChange,
+				requestRender: vi.fn(),
 			} as unknown as SettingsCallbacks).getSettingsList();
 			list.selectItem("subagent-execution-mode");
 			const render = () => stripAnsi(list.render(120).join("\n"));
 			expect(render()).toContain("Subagent execution mode");
-			expect(render()).toContain("Saved; run /reload");
+			expect(render()).toContain(`Effective mode: ${mode}. Saved mode: ${mode}. Use /reload after changes.`);
 			expect(render().includes("Background subagent tasks")).toBe(mode === "managed");
 			expect(render().includes("Use sidetask")).toBe(mode === "managed");
 			expect(render().includes("Custom agents")).toBe(mode === "managed");
@@ -139,22 +236,23 @@ describe("SettingsSelectorComponent", () => {
 				list.handleInput("\r");
 				await Promise.resolve();
 				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith(1);
-				expect(render()).toContain("Saved limit 1");
+				expect(render()).toMatch(/Max concurrent subagent tasks\s+1\b/);
 				list.selectItem("use-sidetask");
 				list.handleInput("\r");
 				await Promise.resolve();
 				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith(true);
-				expect(render()).toContain("Saved sidetask");
+				expect(render()).toMatch(/Use sidetask\s+true/);
 				list.selectItem("background-execution");
 				list.handleInput("\r");
 				await Promise.resolve();
 				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith({ backgroundExecution: true });
-				expect(render()).toContain("Saved background");
+				expect(render()).toMatch(/Background subagent tasks\s+true/);
 				list.selectItem("context-forking");
 				list.handleInput("\r");
 				await Promise.resolve();
 				expect(onSubagentExecutionChange).toHaveBeenLastCalledWith({ contextForking: true });
-				expect(render()).toContain("Saved fork");
+				expect(render()).toMatch(/Subagent context forking\s+true/);
+				expect(render()).toContain("Copies potentially sensitive text and costs input tokens.");
 				list.selectItem("custom-agents");
 				expect(render()).toMatch(/Custom agents\s+global\b/);
 				const checkNotice = () => {
@@ -181,6 +279,96 @@ describe("SettingsSelectorComponent", () => {
 		},
 	);
 
+	it.each(["legacy", "managed"] as const)("searches and saves independent features in %s", async (mode) => {
+		harness = await createHarness();
+		const { session } = harness;
+		await session.subagentExecutionStatus(mode);
+		await session.reload();
+		const initial = await session.subagentExecutionStatus();
+		const features = [
+			["Native session wrap", "nativeWrap", ["custom roles", "Provider calls", "project files"]],
+			[
+				"Automatic session wrap",
+				"wrapAfterVerifiedTasks",
+				["background execution", "verified delivery of required tasks", "without dialogue", "provider calls"],
+			],
+			["Learning: observe checks", "observeLearning", ["in memory only"]],
+			["Learning: reflect after recheck", "reflectAfterRecheck", ["Requires Learning: observe checks"]],
+			["Learning: capture lessons", "captureLessons", ["review", ".zzpi/learning", "/trust", "/learning grant"]],
+			[
+				"Learning: recall lessons",
+				"recallLessons",
+				["approved matches", "verified account", "/learning disclose", "input tokens"],
+			],
+		] as const;
+		for (const [label, key, notices] of features) {
+			const onSubagentExecutionChange = vi.fn<SettingsCallbacks["onSubagentExecutionChange"]>((change) =>
+				session.subagentExecutionStatus(change),
+			);
+			const requestRender = vi.fn();
+			const onCancel = vi.fn();
+			const list = new SettingsSelectorComponent(
+				{ subagentExecution: initial, availableDefaultModels: [] } as unknown as SettingsConfig,
+				{ onSubagentExecutionChange, requestRender, onCancel } as unknown as SettingsCallbacks,
+			).getSettingsList();
+			for (const character of label) list.handleInput(character);
+			const render = () => stripAnsi(list.render(90).join(" ")).replace(/\s+/g, " ");
+			expect(render()).toContain(`${label} false`);
+			expect(render()).toContain("Requires managed mode");
+			for (const notice of notices) expect(render()).toContain(notice);
+			expect(onSubagentExecutionChange).not.toHaveBeenCalled();
+			for (const enabled of [true, false]) {
+				list.handleInput("\r");
+				expect(render()).toContain(`${label} ${!enabled}`);
+				await onSubagentExecutionChange.mock.results.at(-1)?.value;
+				expect(requestRender).toHaveBeenCalledTimes(enabled ? 1 : 2);
+				expect(render()).toContain(`${label} ${enabled}`);
+				expect(render()).toContain(
+					`Effective: ${mode === "managed" ? "false" : "inactive (legacy)"}. Saved: ${enabled}`,
+				);
+				expect(render()).toContain(
+					mode === "managed" && enabled ? "Run /reload to apply" : "Use /reload after changes",
+				);
+				expect(await session.subagentExecutionStatus()).toMatchObject({
+					...initial.effectiveFlags,
+					[key]: enabled,
+				});
+			}
+			expect(onSubagentExecutionChange.mock.calls).toEqual([[{ [key]: true }], [{ [key]: false }]]);
+			list.handleInput("\x1b");
+			expect(onCancel).toHaveBeenCalledOnce();
+		}
+	});
+
+	it("rolls back concurrent cycles and failed saves, then refreshes all rows from readback", async () => {
+		harness = await createHarness();
+		const initial = await harness.session.subagentExecutionStatus();
+		const requestRender = vi.fn();
+		const onSubagentExecutionChange = vi
+			.fn<SettingsCallbacks["onSubagentExecutionChange"]>()
+			.mockRejectedValueOnce(new Error("write failed"))
+			.mockResolvedValueOnce(undefined)
+			.mockResolvedValueOnce({ ...initial, nativeWrap: true, captureLessons: true });
+		const list = new SettingsSelectorComponent(
+			{ subagentExecution: initial, availableDefaultModels: [] } as unknown as SettingsConfig,
+			{ onSubagentExecutionChange, requestRender } as unknown as SettingsCallbacks,
+		).getSettingsList();
+		const render = () => stripAnsi(list.render(120).join(" ")).replace(/\s+/g, " ");
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			list.selectItem("native-wrap");
+			list.handleInput("\r");
+			list.selectItem("capture-lessons");
+			list.handleInput("\r");
+			expect(render()).toContain("Learning: capture lessons false");
+			expect(render()).toContain("Native session wrap false");
+			expect(onSubagentExecutionChange).toHaveBeenCalledTimes(attempt);
+			await Promise.resolve();
+			expect(requestRender).toHaveBeenCalledTimes(attempt);
+			expect(render()).toContain(`Learning: capture lessons ${attempt === 3}`);
+			expect(render()).toContain(`Native session wrap ${attempt === 3}`);
+		}
+	});
+
 	it("cycles through all implementation guidance levels", () => {
 		const onImplementationGuidanceChange = vi.fn();
 		const config = {
@@ -196,6 +384,43 @@ describe("SettingsSelectorComponent", () => {
 		expect(onImplementationGuidanceChange.mock.calls.flat()).toEqual(["medium", "high", "low"]);
 	});
 
+	it.each(["legacy", "managed"] as const)("saves specialist load switches independently in %s", async (mode) => {
+		harness = await createHarness({ settings: { useVisualCritic: false } });
+		const { session, settingsManager: settings } = harness;
+		await session.subagentExecutionStatus(mode);
+		await session.reload();
+		const active = session.getActiveToolNames();
+		const before = settings.getGlobalSettings();
+		const config = {
+			subagentExecution: await session.subagentExecutionStatus(),
+			useDebuggerSubagent: settings.getUseDebuggerSubagent(),
+			useVisualCritic: settings.getUseVisualCritic(),
+			allowImplementationDebugging: settings.getAllowImplementationDebugging(),
+			availableDefaultModels: [],
+		} as unknown as SettingsConfig;
+		const callbacks = {
+			onUseDebuggerSubagentChange: (enabled: boolean) => settings.setUseDebuggerSubagent(enabled),
+			onUseVisualCriticChange: (enabled: boolean) => settings.setUseVisualCritic(enabled),
+			onAllowImplementationDebuggingChange: (enabled: boolean) => settings.setAllowImplementationDebugging(enabled),
+		} as unknown as SettingsCallbacks;
+		const search = (query: string, label: string) => {
+			const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+			for (const character of query) list.handleInput(character);
+			const rendered = stripAnsi(list.render(120).join("\n"));
+			expect(rendered).toContain(label);
+			expect(rendered).toContain("/reload");
+			return list;
+		};
+		const debuggerList = search("debuggersubagent", "Use debuggersubagent");
+		const criticList = search("visual-critic", "Use visual-critic");
+		expect(settings.getGlobalSettings()).toEqual(before);
+		debuggerList.handleInput("\r");
+		expect(settings.getGlobalSettings()).toEqual({ ...before, useDebuggerSubagent: false });
+		criticList.handleInput("\r");
+		expect(settings.getGlobalSettings()).toEqual({ ...before, useDebuggerSubagent: false, useVisualCritic: true });
+		expect(session.getActiveToolNames()).toEqual(active);
+	});
+
 	it.each([false, true])("toggles implementation debugging from %s and shows the reload hint", (enabled) => {
 		const onAllowImplementationDebuggingChange = vi.fn();
 		const config = {
@@ -207,8 +432,10 @@ describe("SettingsSelectorComponent", () => {
 		for (const character of "debug") list.handleInput(character);
 
 		const rendered = stripAnsi(list.render(120).join("\n"));
+		expect(rendered).toContain("Use debuggersubagent");
 		expect(rendered).toContain("Allow implementation agent to debug");
-		expect(rendered).toContain("/reload");
+		list.selectItem("allow-implementation-debugging");
+		expect(stripAnsi(list.render(120).join("\n"))).toContain("/reload");
 		list.handleInput("\r");
 		expect(onAllowImplementationDebuggingChange.mock.calls).toEqual([[!enabled]]);
 	});

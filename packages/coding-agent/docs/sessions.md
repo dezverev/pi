@@ -6,6 +6,12 @@ Pi saves a conversation as a session. The active branch of that session supplies
 
 Pi saves sessions automatically unless you start it with `--no-session`.
 
+[Local learning](subagents.md#local-learning) is separate from session history. When enabled, the latest eligible run's observations live in memory only. A new run, context edit, compaction, branch or owner change, lost trust, or reload can discard them. Only a saved session can change or recall private lessons. `--no-session` still allows in-memory reflection and an explicit `/session-wrap` can still write its two project files.
+
+New saved sessions in the same checkout can use approved records from `<project-root>/.zzpi/learning/lessons.json`, even from another subdirectory. Outside Git the working directory is the root. Session files do not carry the checkout grant, file digest or disclosure binding. Those stay in the [private agent directory](security.md#local-lessons). Only explicit promotion creates a global lesson.
+
+Private commands and the injected advisory item are not conversation entries. Older private user commands are omitted from replay without rewriting the original file. A model may quote advice in its answer; editing or forgetting a lesson does not erase existing dialogue, exports, documents or requests already sent.
+
 ```bash
 pi --continue
 pi --resume

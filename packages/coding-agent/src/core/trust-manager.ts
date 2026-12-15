@@ -4,6 +4,7 @@ import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME } from "../config.ts";
 import { canonicalizePath, getPathComparisonKey, isPathWithin, pathsEqual, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
+import { explicitlyTrusted, prepareTrustProof } from "./learning/trust-proof.ts";
 import type { AuthorizeCustomAgentProject } from "./subagents/custom-generation.ts";
 
 export type ProjectTrustDecision = boolean | null;
@@ -103,7 +104,7 @@ export function getProjectTrustOptions(cwd: string, options?: { includeSessionOn
 	return trustOptions;
 }
 
-function readTrustFile(path: string, mode: "read" | "save" | "grant" = "read"): TrustFile {
+function readTrustFile(path: string, mode: "read" | "save" | "grant" = "read", snapshot?: Buffer): TrustFile {
 	const strict = mode === "grant";
 	if (!strict && !existsSync(path)) {
 		return {};
@@ -118,7 +119,7 @@ function readTrustFile(path: string, mode: "read" | "save" | "grant" = "read"): 
 			if (!file.isFile()) throw new Error("Expected a regular file");
 		}
 		const text = strict
-			? new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path))
+			? new TextDecoder("utf-8", { fatal: true }).decode(snapshot ?? readFileSync(path))
 			: readFileSync(path, "utf-8");
 		parsed = JSON.parse(stripBom(text));
 		// Valid trust files are flat and all values are boolean or null. Every JSON string
@@ -151,7 +152,7 @@ function readTrustFile(path: string, mode: "read" | "save" | "grant" = "read"): 
 	return data;
 }
 
-function writeTrustFile(path: string, data: TrustFile): void {
+function writeTrustFile(path: string, data: TrustFile): string {
 	const sorted: TrustFile = {};
 	for (const key of Object.keys(data).sort()) {
 		const value = data[key];
@@ -160,7 +161,9 @@ function writeTrustFile(path: string, data: TrustFile): void {
 		}
 	}
 	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, `${JSON.stringify(sorted, null, 2)}\n`, "utf-8");
+	const text = `${JSON.stringify(sorted, null, 2)}\n`;
+	writeFileSync(path, text, "utf-8");
+	return text;
 }
 
 function acquireTrustLockSync(path: string): () => void {
@@ -231,9 +234,11 @@ function customTrustSnapshot(path: string, profile: string): TrustFile {
 
 export class ProjectTrustStore {
 	private readonly trustPath: string;
+	private readonly persistLearningProof: boolean;
 
-	constructor(agentDir: string) {
+	constructor(agentDir: string, options?: { persistLearningProof: boolean }) {
 		this.trustPath = join(resolvePath(agentDir), "trust.json");
+		this.persistLearningProof = options?.persistLearningProof ?? true;
 	}
 
 	get(cwd: string): ProjectTrustDecision {
@@ -264,9 +269,12 @@ export class ProjectTrustStore {
 			const profile = this.profileKey();
 			const exclusions = new Map(automaticAllows.get(profile));
 			const data = readTrustFile(this.trustPath, "save");
+			const record = prepareTrustProof(this.trustPath, profile, this.persistLearningProof);
+			const explicit = new Map<string, boolean>();
 			for (const { path, decision } of decisions) {
 				const key = normalizeCwd(path);
 				const identity = getPathComparisonKey(key);
+				explicit.set(key, !automatic && decision === true);
 				if (automatic && decision) {
 					let prior: ProjectTrustDecision;
 					try {
@@ -289,7 +297,7 @@ export class ProjectTrustStore {
 					data[key] = decision;
 				}
 			}
-			writeTrustFile(this.trustPath, data);
+			record(writeTrustFile(this.trustPath, data), explicit);
 			if (exclusions.size) automaticAllows.set(profile, exclusions);
 			else automaticAllows.delete(profile);
 		});
@@ -313,6 +321,24 @@ export class ProjectTrustStore {
 		return () => {
 			if (listeners.delete(notify) && !listeners.size) trustListeners.delete(key);
 		};
+	}
+
+	/** Learning requires both decisions from one saved snapshot, without session or settings defaults. */
+	allowsSavedProject(root: string, cwd: string): boolean {
+		try {
+			return explicitlyTrusted(this.trustPath, this.profileKey(), (bytes) => {
+				const data = readTrustFile(this.trustPath, "grant", bytes);
+				const entries = [];
+				for (const location of [root, cwd]) {
+					const entry = findNearestTrustEntry(data, location);
+					if (!entry?.decision) return [];
+					entries.push(entry.path);
+				}
+				return entries;
+			});
+		} catch {
+			return false;
+		}
 	}
 
 	/** No lock: creating trust.json.lock changes the profile directory during catalog discovery. */

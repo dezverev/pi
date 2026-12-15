@@ -168,15 +168,17 @@ describe("generation task controls", () => {
 		expect(launch.data).toMatchObject({ role: start.role, state: "reserved", required: true });
 		await expect(invoke("task_wait", { ids: [id] })).rejects.toThrow(/not committed/);
 		await expect(invoke("task_result", { id })).rejects.toThrow(/not ready/);
+		expect((await invoke("task_status", { id })).data).toMatchObject({ detached: true, resultAvailable: false });
 		expect(worker).not.toHaveBeenCalled();
 		launch.commit();
 		expect(() => launch.commit()).toThrow();
 		const waited = await invoke("task_wait", { ids: [id] });
 		expect(waited.data).toMatchObject({
 			pending: [],
-			tasks: [{ state: "completed", progress: { calls: 1, cost: 0 } }],
+			tasks: [{ state: "completed", detached: true, resultAvailable: true, progress: { calls: 1, cost: 0 } }],
 		});
 		const list = await invoke("task_status", {});
+		expect(list.data.tasks).toMatchObject([{ id, detached: true, resultAvailable: true }]);
 		expect(JSON.stringify(list.data)).not.toMatch(/report|private|paths/);
 		const first = await invoke("task_result", { id });
 		first.commit();
@@ -207,6 +209,7 @@ describe("generation task controls", () => {
 		await expect(changed.execute()).rejects.toThrow(/changed/);
 		const wait = await invoke("task_wait", { ids: [id, sibling], mode: "any", timeoutMs: 0 });
 		expect(wait.data.pending).toEqual([id, sibling]);
+		expect(wait.data.tasks).toMatchObject([{ resultAvailable: false }, { resultAvailable: false }]);
 		await invoke("task_cancel", { id });
 		await invoke("task_cancel", { id });
 		const all = await invoke("task_wait", { ids: [id, sibling], mode: "all" });

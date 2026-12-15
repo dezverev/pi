@@ -37,6 +37,7 @@ import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
 	createCustomMessage,
+	privateUserContent,
 } from "./messages.ts";
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -521,6 +522,9 @@ export function buildContextEntries(
 /** Project one entry into model-visible messages, applying its latest context edit if any. */
 export function projectContextEntry(entry: SessionEntry, edit: ContextEditEntry | undefined): AgentMessage[] {
 	const messages = sessionEntryToContextMessages(entry);
+	// Filter after applying the latest replacement. Never mutate the stored entry.
+	const [first] = messages;
+	if (first?.role === "user" && privateUserContent(edit?.replacement?.content ?? first.content)) return [];
 	if (!edit) return messages;
 	const replacement = edit.replacement;
 	if (replacement === null) return [];

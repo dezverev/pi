@@ -18,7 +18,7 @@ const report = {
 	evidence: [],
 };
 
-async function fixture(mode = "normal") {
+async function fixture(mode = "normal", nativeWrap = false) {
 	const run = await createHarness({ models: [{ id: "parent", contextWindow: 50000 }] });
 	onTestFinished(run.cleanup);
 	const cwd = realpathSync(run.tempDir);
@@ -48,12 +48,14 @@ async function fixture(mode = "normal") {
 			model: modelRuntime.getModel("faux", "parent")!,
 			sessionManager: manager,
 			subagentHost: "rpc",
+			authorizeCustomAgentProject: () => ({ signal: new AbortController().signal, isTrusted: () => true }),
 			settingsManager: SettingsManager.inMemory({
 				subagentExecutionMode: "managed",
 				subagentTasks: {
 					backgroundExecution: true,
 					customAgents: "global",
 					maxConcurrentTasks: 2,
+					...(nativeWrap ? { nativeWrap } : {}),
 					...(mode === "default" ? {} : { wrapAfterVerifiedTasks: true }),
 				},
 			}),
@@ -100,8 +102,29 @@ async function fixture(mode = "normal") {
 	run.setResponses(Array.from({ length: 12 }, () => respond));
 	const prompt = () =>
 		session.prompt("private parent input", { source: "rpc", expandPromptTemplates: mode !== "replay" });
-	return { session, tasks, start, prompt, events, notify, barrier, wraps, retro, handoff, cwd };
+	return { run, session, tasks, start, prompt, events, notify, barrier, wraps, retro, handoff, cwd };
 }
+
+test("native verified and manual receipt wraps use no model calls or wrap workers", async () => {
+	const f = await fixture("normal", true);
+	f.barrier.resolve();
+	await f.prompt();
+	expect(f.events).toEqual(["verified", "settled"]);
+	expect(f.notify).toHaveBeenLastCalledWith(expect.stringContaining("2/2 created"), "info");
+	await f.session.prompt("/session-wrap local");
+	expect(f.run.getPendingResponseCount()).toBe(8);
+	expect(f.wraps).toEqual([]);
+	expect(f.tasks.list()).toHaveLength(1);
+	for (const dir of [f.retro, f.handoff]) {
+		const files = readdirSync(dir);
+		expect(files).toHaveLength(2);
+		for (const file of files) {
+			const text = readFileSync(join(dir, file), "utf8");
+			expect(text).toContain(receipt);
+			expect(text).not.toContain("private ");
+		}
+	}
+});
 
 test("verified delivery owns a single private wrap before settlement; restart and reload cannot replay it", async () => {
 	const f = await fixture();
@@ -143,6 +166,16 @@ test("verified delivery owns a single private wrap before settlement; restart an
 	await f.start();
 	expect(wraps).toHaveLength(2);
 	expect(events).toEqual(["verified", "settled"]);
+});
+
+test.each(["ordinary", "default", "ignored"])("native auto-wrap skips %s", async (mode) => {
+	const f = await fixture(mode, true);
+	f.barrier.resolve();
+	await f.prompt();
+	expect(f.events).toEqual([mode === "ignored" ? "not_verified" : "verified", "settled"]);
+	if (mode === "ignored") await expect(f.session.prompt("/session-wrap retry notes")).rejects.toThrow(/outstanding/);
+	expect(existsSync(join(f.cwd, "docs"))).toBe(false);
+	expect(f.wraps).toEqual([]);
 });
 
 test("a later generation has its own slug and only its own receipt", async () => {

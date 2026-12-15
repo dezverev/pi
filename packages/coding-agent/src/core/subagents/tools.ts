@@ -90,7 +90,7 @@ export function createReadSubagentTool(environment: () => ChildEnvironment) {
 		],
 		parameters: readSubagentParameters,
 		async execute(
-			_id,
+			callId,
 			{ question, cwd, maxReportChars, ...scope },
 			signal,
 			onUpdate,
@@ -98,6 +98,7 @@ export function createReadSubagentTool(environment: () => ChildEnvironment) {
 			const run = await runChildAgent(
 				{
 					name: "readsubagent",
+					callId,
 					cwd,
 					instructions: SCOUT_PROMPT,
 					prompt: `Question:\n${question}\n\nScope and output preferences: ${JSON.stringify(scope)}\n\nGive the shortest useful answer with repository-relative paths and lines; omit raw tool dumps.`,

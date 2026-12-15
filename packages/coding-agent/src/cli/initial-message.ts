@@ -25,6 +25,7 @@ export async function prepareInitialMessage(
 	const command = first && session.classifySubagentCommand(first);
 	if (
 		command === "workflow" ||
+		(stdinContent && session.classifySubagentCommand(stdinContent) === "workflow") ||
 		(stdinContent && session.classifySubagentCommand(stdinContent + (first ?? "")) === "workflow")
 	) {
 		return { error: "Cannot run a workflow from startup input. Submit it directly." };

@@ -8,7 +8,7 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 
 | Command | Description |
 |---|---|
-| `/settings` | Open settings |
+| `/settings` | Search preferences, including **Agent models and thinking**, specialist loading, session wrap and learning. Use `/reload` to apply loading and execution changes. |
 | `/model [provider/model]` | Select a model |
 | `/thinking [level]` | Set the thinking level |
 | `/scoped-models` | Configure the models used by interactive cycling |
@@ -17,6 +17,8 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/llama` | Manage models on the configured llama.cpp router |
 
 ## Subagents
+
+Use `/settings` for saved defaults. Switching a role on or off here changes its active selection, not whether it loads. Trust, Rust access, checkout grants, lesson approval and disclosure are separate decisions.
 
 | Command | Description |
 |---|---|
@@ -29,7 +31,17 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/fanout <roles> -- <task>` or `/fanout <role>: <task> ;; <role>: <task>` | Coordinate [foreground jobs](subagents.md#parent-workflows) by qualified ID or active shortcut. |
 | `/closeout-audit [scope] [--with-assets]` | Run independent `engine`, `perf` and conditional `asset` checks. |
 | `/asset-review <asset> \| <captures> \| <references> -- <brief>` | Mechanical inspection then isolated blind image review. |
-| `/session-wrap <slug> [notes]` | Write a [retrospective and handoff](subagents.md#session-wrap) using `retro` and `handoff`. |
+| `/session-wrap <slug> [notes]` | Write a [retrospective and handoff](subagents.md#session-wrap) via the selected native or custom route. Explicit notes are shared with that route and written into both files. |
+| `/learning` or `/learning status` | Show [private lesson controls](subagents.md#local-learning), or inspect trust, capture and disclosure settings. Managed mode, direct idle input only. |
+| `/learning reflect` | Show the latest eligible run's observed check and mutation outcomes locally. |
+| `/learning grant` or `/learning revoke` | Allow or withdraw learning for this checkout. Revocation also withdraws disclosure. |
+| `/learning disclose` or `/learning silence` | Bind sharing to the selected destination and account, or stop sharing. |
+| `/learning capture <fields>` | Propose a lesson in the project’s `.zzpi/learning/lessons.json`: `keywords \| observation \| recommended change \| uncertainty`. |
+| `/learning list` or `/learning show <id>` | Inspect project and global lessons. Review before accepting. |
+| `/learning accept <id>` or `/learning reject <id>` | Approve the reviewed candidate or suppress its evidence. |
+| `/learning correct <id> <fields>` or `/learning reinforce <id> <observation>` | Replace with a pending revision or validate with a distinct observation. |
+| `/learning promote <id> <fields>` | Create a separate pending global lesson with fresh project-independent wording. |
+| `/learning retire <id>` or `/learning forget <id>` | Stop using approved advice or remove the local record. |
 | `/agents model <id> [provider/model\|default]` | Pick, set or clear this definition’s model override. |
 | `/agents thinking <id> [level\|default]` | Pick, set or clear the thinking level. |
 | `/agents reset <id>` | Clear both custom agent overrides. |
@@ -40,10 +52,13 @@ Extensions, prompt templates, and skills can add commands. The command menu in P
 | `/tasks [<id>]` | Browse [background tasks](subagents.md#background-tasks) locally or open a task by ID. Inspect results, cancel work or confirm eligible recovery. Interactive only. |
 | `/tasks cancel <id>` | Request cancellation without stopping siblings. Wait for cleanup; edits are not rolled back. |
 | `/readsubagent [on\|off\|toggle\|status]` | Control the non-debug scout |
+| `/readsubagent rust [on\|off\|status]` | Manage Rust symbol access for this checkout. Enabling it starts rust-analyzer. |
 | `/vettingagents [on\|off\|toggle\|status]` | Control the three-lens reviewer |
 | `/implementationsubagent [on\|off\|toggle\|status\|config]` | Control the implementation worker or show its profile configuration |
 | `/implementation-mode [on\|off\|toggle\|status]` | Toggle the implementation worker on the current session branch |
+| `/debuggersubagent [on\|off\|toggle\|status]` | Control the diagnostic specialist |
 | `/visual-critic [on\|off\|toggle\|status]` | Control the independent visual reviewer |
+| `/<subagent> model [provider/model\|default]` or `/<subagent> globalmodel [provider/model\|default]` | Pick, set or clear the project or global role model. |
 | `/<subagent> thinking [level\|default]` | Pick, set, or reset that role’s default thinking level |
 
 See [Built-in Subagents](subagents.md) for defaults, role profiles, and inputs.

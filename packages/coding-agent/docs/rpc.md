@@ -17,6 +17,8 @@ pi --mode rpc --no-session
 
 Normal CLI options still select the working folder, model, tools, resources, and session behavior. Common choices include `--provider`, `--model`, `--name`, `--no-session`, and `--session-dir`. See [Command Line](cli.md) for the complete, version-specific interface; `pi --help` is authoritative for the installed version.
 
+To use saved lessons, omit `--no-session`. Choose [agent and learning preferences](settings.md#tools) in the terminal's `/settings` before starting RPC with the same agent directory. The selector is not an RPC command. Project lesson text lives in the checkout, while [consent and the file digest](security.md#local-lessons) remain private to the profile.
+
 RPC mode rejects `@file` prompt arguments. Send prompts through the [`prompt`](rpc-commands.md#prompt) command instead.
 
 ## Protocol records
@@ -65,6 +67,8 @@ A successful `prompt` response means the prompt was accepted, queued, or handled
 ```
 
 `data.disposition` reports what happened to the prompt. If it is `"handled"`, no run started for this prompt, so don't wait for `agent_settled`. See [RPC Commands](rpc-commands.md#prompt) for all values.
+
+[Private controls](rpc-commands.md#private-learning-controls) return results through `extension_ui_request` notifications (`method: "notify"`). A local `/learning` command is handled without a run. A manual `/session-wrap` returns `started` before reporting the result and settling. Treat both the command arguments and notifications as private; do not replay, log or append them to dialogue.
 
 Continue consuming [events](json.md) after that response. `agent_end` marks the end of one low-level agent run, but retries, overflow recovery, compaction, steering, or follow-up work can still follow. Wait for `agent_settled` when the client needs to know Pi will not continue automatically.
 

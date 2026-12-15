@@ -11,6 +11,7 @@ import {
 	type Provider,
 } from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/compat";
+import { isCodemodeExecutor } from "../../extensions/codemode/identity.ts";
 import { DEFAULT_THINKING_LEVEL } from "../defaults.ts";
 import type { AppendUsageHandler } from "../extensions/index.ts";
 import { emitSessionShutdownEvent } from "../extensions/runner.ts";
@@ -24,7 +25,7 @@ import type { ModelRuntime } from "../model-runtime.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
 import { SettingsManager } from "../settings-manager.ts";
-import { type ChildActivity, createChildActivity, ledgerOnlyTrace, recordChildUsage } from "./activity.ts";
+import { type ChildActivity, createChildActivity, ledgerOnlyTrace, recordChildUsage, scoutTrace } from "./activity.ts";
 import { customNativeTools } from "./custom-actions.ts";
 import type { CustomAgentRunner } from "./custom-agent.ts";
 import type { CustomAgentEntry } from "./custom-catalog.ts";
@@ -96,7 +97,10 @@ class ChildModelResolutionError extends Error {
 	}
 }
 
+const implementationTraces = new WeakMap<TaskContext, ReturnType<typeof ledgerOnlyTrace>>();
+
 type ChildTask = {
+	callId?: string;
 	lens?: Parameters<TaskContext["child"]>[2];
 	prompt: string;
 	cwd?: string;
@@ -445,12 +449,15 @@ async function runWorker(
 		if (task.name === "custom_agent") throw new Error("Custom agent requires managed execution");
 		return executeChild(task, environment, parentSignal, onProgress);
 	}
-	return environment.taskContext.child(
+	const parent = environment.taskContext;
+	return parent.child(
 		task.name,
 		async (context) => {
 			const signal = parentSignal ? AbortSignal.any([parentSignal, context.signal]) : context.signal;
-			const cleanup: WorkerCleanup = {};
-			const receipts = { incomplete: false };
+			const cleanup: WorkerCleanup = {
+				parentTrace: task.name === "readsubagent" ? implementationTraces.get(parent) : undefined,
+			};
+			const receipts: Parameters<TaskContext["finishChild"]>[1] = { incomplete: false };
 			let cleanupFailed = false;
 			let result: ChildResult | undefined;
 			const attempt = async (step?: () => unknown, accounting = false) => {
@@ -498,10 +505,22 @@ async function runWorker(
 				}, true);
 				await attempt(cleanup.flush);
 				await attempt(cleanup.dispose);
+				implementationTraces.delete(context);
+				const attested =
+					task.name === "readsubagent" &&
+					task.callId !== undefined &&
+					result?.status === "completed" &&
+					!cleanupFailed &&
+					!receipts.incomplete &&
+					receipts.totals !== undefined &&
+					!signal.aborted &&
+					cleanup.verifiedScout?.() &&
+					cleanup.parentTrace?.attestScout(task.callId, context.id);
 				context.finishChild(
 					cleanupFailed || result?.status !== "completed",
 					receipts,
 					cleanupFailed ? "failed" : result?.status,
+					attested,
 				);
 			}
 			if (!cleanupFailed && !receipts.incomplete) return result;
@@ -513,6 +532,8 @@ async function runWorker(
 }
 
 interface WorkerCleanup {
+	parentTrace?: ReturnType<typeof ledgerOnlyTrace>;
+	verifiedScout?: () => boolean;
 	manager?: SessionManager;
 	unsubscribe?: () => void;
 	unlink?: () => void;
@@ -799,17 +820,21 @@ async function executeChild(
 		let final: AssistantMessage | undefined;
 		let interrupted: { status: "failed" | "loop_detected"; text: string } | undefined;
 		const repeated = createLoopCheck();
-		const trace =
-			isImplementation && task.ledger
-				? ledgerOnlyTrace(cwd, task.ledger, (name) =>
-						session.captureCustomAgentPermissions().nativeCallable.includes(name),
-					)
-				: undefined;
+		const native = (name: string) => session.captureCustomAgentPermissions().nativeCallable.includes(name);
+		const trace = isImplementation && task.ledger ? ledgerOnlyTrace(cwd, task.ledger, native) : undefined;
+		if (trace && environment.taskContext) implementationTraces.set(environment.taskContext, trace);
+		const scout = cleanup?.parentTrace
+			? scoutTrace(native, () => {
+					const execute = session.getToolDefinition("codemode")?.execute;
+					return "scoutBatching" in services && services.scoutBatching && !!execute && isCodemodeExecutor(execute);
+				})
+			: undefined;
 		const unsubscribe = session.subscribe((event) => {
 			trace?.record(event);
+			scout?.record(event);
 			if (activity.record(event)) {
 				const snapshot = activity.snapshot();
-				onProgress?.(trace ? structuredClone(snapshot) : snapshot);
+				onProgress?.(trace || scout ? structuredClone(snapshot) : snapshot);
 			}
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				final = event.message;
@@ -839,11 +864,16 @@ async function executeChild(
 			await session.bindExtensions({ mode: "print" });
 			signal.throwIfAborted();
 			const loader = services.resourceLoader;
+			const builtinOnly = () =>
+				loader.getExtensions().extensions.every((extension) => extension.path.startsWith("builtin:"));
+			const builtinAtStart = builtinOnly();
+			const traceCoversExecution = () =>
+				builtinAtStart && builtinOnly() && "hasExternalStartup" in services && !services.hasExternalStartup();
 			const isolated =
 				tools.length === 0 &&
 				session.getCallableToolNames().length === 0 &&
 				loader.getAgentsFiles().agentsFiles.length === 0 &&
-				loader.getExtensions().extensions.every((extension) => extension.path.startsWith("builtin:"));
+				builtinAtStart;
 			if (
 				environment.requireIsolation &&
 				(!isolated ||
@@ -858,16 +888,15 @@ async function executeChild(
 				images: task.images,
 				preflightSignal: signal,
 			});
+			if (cleanup && scout && traceCoversExecution())
+				cleanup.verifiedScout = () => !signal.aborted && scout.verified();
 			const details = {
 				...activity.snapshot(),
 				sessionFile: session.sessionFile,
 				isolated,
 				durationMs: performance.now() - startedAt,
 				stopReason: final?.stopReason,
-				...(trace?.verified() &&
-					loader.getExtensions().extensions.every((extension) => extension.path.startsWith("builtin:")) && {
-						ledgerOnly: true as const,
-					}),
+				...(trace?.verified() && traceCoversExecution() && { ledgerOnly: true as const }),
 			};
 			if (signal.aborted) return { ...details, ...abortResult(timeout) };
 			if (interrupted) return { ...details, ...interrupted };

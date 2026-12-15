@@ -92,7 +92,8 @@ export async function runSubagentsMcpCommand(
 			implementationEnabled: implementationRequested && settings.getUseImplementationSubagent(),
 			environment: {
 				agentDir: options.agentDir,
-				allowImplementationDebugging: settings.getAllowImplementationDebugging(),
+				allowImplementationDebugging:
+					settings.getUseDebuggerSubagent() && settings.getAllowImplementationDebugging(),
 				allowReadSubagent: false,
 				blockImages,
 				blockToolImages: blockImages,

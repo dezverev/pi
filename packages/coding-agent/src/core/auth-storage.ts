@@ -16,6 +16,10 @@ import { isCommandConfigValue, resolveConfigValue } from "./resolve-config-value
 
 type AuthStorageData = Record<string, Credential>;
 
+export function isLiteralKey(value: unknown): value is string {
+	return typeof value === "string" && /^[!-~]+$/.test(value) && !value.startsWith("!") && !value.includes("$");
+}
+
 // On Windows, a just-removed lock directory can stay "delete pending" while another process
 // (antivirus, indexer, another pi checking the lock) still has it open. mkdir then fails with
 // EPERM until that handle closes. Retry this briefly so real permission errors still fail fast.
@@ -159,10 +163,13 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 	async withLockAsync<T>(
 		fn: (current: string | undefined) => Promise<LockResult<T>>,
 		options?: AuthOperationOptions,
+		createIfMissing = true,
 	): Promise<T> {
 		options?.signal?.throwIfAborted();
-		this.ensureParentDir();
-		this.ensureFileExists();
+		if (createIfMissing) {
+			this.ensureParentDir();
+			this.ensureFileExists();
+		}
 
 		let release: (() => Promise<void>) | undefined;
 		let lockCompromised = false;
@@ -327,6 +334,7 @@ export class InMemoryAuthStorageBackend implements AuthStorageBackend {
  * Credential storage backed by a JSON file.
  */
 export class AuthStorage implements CredentialStore {
+	static readonly #builtin = new WeakSet<CredentialStore>();
 	private storage: AuthStorageBackend;
 	private authPath: string | undefined;
 	private readState: AuthFileReadState;
@@ -344,7 +352,9 @@ export class AuthStorage implements CredentialStore {
 
 	static create(authPath: string = join(getAgentDir(), "auth.json")): AuthStorage {
 		const normalizedAuthPath = normalizePath(authPath);
-		return new AuthStorage(new FileAuthStorageBackend(normalizedAuthPath), normalizedAuthPath);
+		const store = new AuthStorage(new FileAuthStorageBackend(normalizedAuthPath), normalizedAuthPath);
+		AuthStorage.#builtin.add(store);
+		return store;
 	}
 
 	static fromStorage(storage: AuthStorageBackend): AuthStorage {
@@ -354,7 +364,53 @@ export class AuthStorage implements CredentialStore {
 	static inMemory(data: AuthStorageData = {}): AuthStorage {
 		const storage = new InMemoryAuthStorageBackend();
 		storage.withLock(() => ({ result: undefined, next: JSON.stringify(data, null, 2) }));
-		return AuthStorage.fromStorage(storage);
+		const store = new AuthStorage(storage);
+		AuthStorage.#builtin.add(store);
+		return store;
+	}
+
+	/** Only null proves absence (allowing configured auth). Never resolve, cache or fall back. */
+	static async readLiteral(store: CredentialStore, provider: string, signal: AbortSignal) {
+		if (!AuthStorage.#builtin.has(store) || !(store instanceof AuthStorage)) return;
+		const read = async (content: string | undefined) => {
+			if (!content) throw new Error("Missing credential snapshot");
+			const data = store.parseStorageData(content);
+			if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Invalid credential snapshot");
+			return { result: Object.hasOwn(data, provider) ? data[provider] : undefined };
+		};
+		try {
+			const backend = store.storage;
+			const entry = await (backend instanceof FileAuthStorageBackend
+				? backend.withLockAsync(read, { signal }, false)
+				: backend.withLockAsync(read, { signal }));
+			signal.throwIfAborted();
+			if (entry === undefined) return null;
+			if (entry?.type === "api_key" && entry.env === undefined && isLiteralKey(entry.key)) {
+				return { type: entry.type, token: entry.key };
+			}
+			if (
+				entry?.type === "oauth" &&
+				provider === "openai" &&
+				isLiteralKey(entry.access) &&
+				typeof entry.refresh === "string" &&
+				entry.refresh.trim() &&
+				Number.isFinite(entry.expires) &&
+				entry.expires > Date.now() &&
+				// Both stock ChatGPT login and refresh persist the issued client and direct-token grant.
+				typeof entry.clientId === "string" &&
+				entry.clientId.trim() &&
+				Array.isArray(entry.scopes) &&
+				entry.scopes.every((scope: unknown) => typeof scope === "string") &&
+				entry.scopes.includes("chatgpt.tokens.use.direct") &&
+				Object.keys(entry).every((key) =>
+					["type", "access", "refresh", "expires", "clientId", "scopes"].includes(key),
+				)
+			) {
+				return { type: entry.type, token: entry.access, expires: entry.expires };
+			}
+		} catch {
+			return undefined;
+		}
 	}
 
 	private parseStorageData(content: string | undefined): AuthStorageData {

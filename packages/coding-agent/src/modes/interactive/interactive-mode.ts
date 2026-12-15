@@ -124,6 +124,7 @@ import {
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts";
+import { isPrivateInput } from "../../core/subagents/private-input.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
@@ -855,10 +856,19 @@ export class InteractiveMode {
 					: "[show <id>|run <id> <task>|selected <id> <task>|model <id>|thinking <id>|reset <id>]",
 			});
 		}
+		const execution = this.session.effectiveSubagentExecution;
+		if (execution?.mode === "managed") {
+			slashCommands.push({
+				name: "learning",
+				description: "Inspect local lessons and consent",
+				argumentHint: "[help|status|list|reflect]",
+			});
+		}
+		const wrapRoute = execution?.tasks.nativeWrap ? "native" : localAgents ? "custom" : "disabled";
 		for (const [name, description, argumentHint] of [
 			["fanout", "Run independent custom agents", "<agents> -- <task> | <agent>: <task> ;; ..."],
 			["closeout-audit", "Check boundaries and performance", "[--with-assets] [scope]"],
-			["session-wrap", "Write a retrospective and handoff", "<slug> [notes]"],
+			["session-wrap", `Write a retrospective and handoff (${wrapRoute})`, "<slug> [notes]"],
 			["asset-review", "Inspect an asset before blind review", "<asset> | <captures> | <references> -- <brief>"],
 		]) {
 			if (this.session.classifySubagentCommand(`/${name}`) === "workflow") {
@@ -875,7 +885,12 @@ export class InteractiveMode {
 
 		// Convert prompt templates to SlashCommand format for autocomplete
 		const templateCommands: SlashCommand[] = this.session.promptTemplates
-			.filter((cmd) => !(localTasks && cmd.name === "tasks") && !(localAgents && cmd.name === "agents"))
+			.filter(
+				(cmd) =>
+					!isPrivateInput(`/${cmd.name}`) &&
+					!(localTasks && cmd.name === "tasks") &&
+					!(localAgents && cmd.name === "agents"),
+			)
 			.map((cmd) => ({
 				name: cmd.name,
 				description: this.prefixAutocompleteDescription(cmd.description, cmd.sourceInfo),
@@ -889,6 +904,7 @@ export class InteractiveMode {
 			.filter(
 				(cmd) =>
 					!builtinCommandNames.has(cmd.name) &&
+					!isPrivateInput(`/${cmd.invocationName}`) &&
 					!(localTasks && cmd.invocationName === "tasks") &&
 					!(localAgents && cmd.invocationName === "agents"),
 			)
@@ -954,9 +970,21 @@ export class InteractiveMode {
 			provider = wrapProvider(provider);
 			triggerCharacters.push(...(provider.triggerCharacters ?? []));
 		}
-		if (triggerCharacters.length > 0) {
-			provider.triggerCharacters = [...new Set(triggerCharacters)];
-		}
+		// Check the draft before any extension wrapper can see its arguments, even on explicit Tab.
+		const wrapped = provider;
+		provider = {
+			triggerCharacters: triggerCharacters.length ? [...new Set(triggerCharacters)] : wrapped.triggerCharacters,
+			getSuggestions: (lines, ...args) =>
+				isPrivateInput(lines.join("\n")) ? Promise.resolve(null) : wrapped.getSuggestions(lines, ...args),
+			shouldTriggerFileCompletion: wrapped.shouldTriggerFileCompletion
+				? (lines, ...args) =>
+						!isPrivateInput(lines.join("\n")) && wrapped.shouldTriggerFileCompletion!(lines, ...args)
+				: undefined,
+			applyCompletion: (lines, cursorLine, cursorCol, ...args) =>
+				isPrivateInput(lines.join("\n"))
+					? { lines, cursorLine, cursorCol }
+					: wrapped.applyCompletion(lines, cursorLine, cursorCol, ...args),
+		};
 
 		this.autocompleteProvider = provider;
 		this.defaultEditor.setAutocompleteProvider(provider);
@@ -3150,8 +3178,8 @@ export class InteractiveMode {
 			this.showError(message);
 		} else if (type === "warning") {
 			this.showWarning(message);
-		} else if (this.session.isManualSidetaskRunning) {
-			// Manual reports and launch receipts have no transcript copy. Keep them outside the mutable status line.
+		} else if (this.session.isManualSidetaskRunning || message.startsWith("Local reflection (")) {
+			// Manual reports, local reflections and launch receipts have no transcript copy. Keep them outside the mutable status line.
 			const text = message.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => (ch === "\n" ? ch : " "));
 			this.chatContainer.addChild(new Spacer(1));
 			this.chatContainer.addChild(new ThemedText(() => theme.fg(type === "error" ? "error" : "dim", text), 1, 0));
@@ -3426,7 +3454,7 @@ export class InteractiveMode {
 	}
 
 	private handleStartupSubmit(text: string): void {
-		this.editor.setText(text);
+		this.editor.setText(isPrivateInput(text) ? "" : text);
 		this.showStatus("Startup is still in progress");
 	}
 
@@ -3470,6 +3498,10 @@ export class InteractiveMode {
 	}
 
 	private async submitPendingInput(text: string): Promise<void> {
+		if (isPrivateInput(text)) {
+			this.showError("Cannot replay a private command. Submit it directly.");
+			return;
+		}
 		// Native commands bypass getUserInput. A queued one belongs to the previous runtime.
 		const command = this.session.classifySubagentCommand(text);
 		if (command === "agents" || command === "workflow") {
@@ -3495,12 +3527,19 @@ export class InteractiveMode {
 
 	private async submitWorkflow(text: string): Promise<void> {
 		const session = this.session;
-		if (session.isManualSidetaskRunning || session.isStreaming || session.isCompacting || session.isBashRunning) {
-			this.editor.setText(text);
+		const privateInput = isPrivateInput(text);
+		const busy =
+			session.isManualSidetaskRunning || session.isStreaming || session.isCompacting || session.isBashRunning;
+		if (privateInput && this.editor === this.defaultEditor) {
+			// Follow-up bypasses Enter's reset. setText would save the private draft for undo.
+			this.defaultEditor.resetAfterSubmit();
+		} else {
+			this.editor.setText(busy && !privateInput ? text : "");
+		}
+		if (busy) {
 			this.showError("Cannot queue a workflow. Submit it when idle.");
 			return;
 		}
-		this.editor.setText("");
 		const pending = session.prompt(text);
 		// Admission is synchronous. Advertise /tasks only while this group owns the session.
 		const admitted = session.isManualWorkflowRunning;
@@ -3509,8 +3548,8 @@ export class InteractiveMode {
 			if (refresh) this.setupAutocompleteProvider();
 			await pending;
 		} catch (error) {
-			if (!admitted && !this.editor.getText()) this.editor.setText(text);
-			this.showError(error instanceof Error ? error.message : "Unable to execute workflow.");
+			if (!privateInput && !admitted && !this.editor.getText()) this.editor.setText(text);
+			this.showError(!privateInput && error instanceof Error ? error.message : "Unable to execute workflow.");
 		} finally {
 			if (admitted && this.shutdownRequested) await this.checkShutdownRequested();
 			if (refresh && !this.isShuttingDown) this.setupAutocompleteProvider();
@@ -3562,7 +3601,29 @@ export class InteractiveMode {
 	}
 
 	private setupEditorSubmitHandler(): void {
+		// The built-in editor trims and clears the draft before calling onSubmit.
+		// Retain the expanded original only for the synchronous submission keystroke.
+		let original: string | undefined;
+		const editor = this.defaultEditor;
+		const handleInput = editor.handleInput;
+		editor.handleInput = (data) => {
+			if (this.keybindings.matches(data, "tui.input.submit") || this.keybindings.matches(data, "tui.input.newLine"))
+				original = editor.getExpandedText();
+			try {
+				handleInput.call(editor, data);
+			} finally {
+				original = undefined;
+			}
+		};
 		this.defaultEditor.onSubmit = async (text: string) => {
+			if (isPrivateInput(text) || (original && isPrivateInput(original))) {
+				if (original !== undefined && original !== text) {
+					this.editor.setText("");
+					this.showError("Submit the exact private command directly.");
+					return;
+				}
+				return this.submitWorkflow(text);
+			}
 			text = text.trim();
 			if (!text) return;
 			if (this.selectedShortcut && this.rejectStaleShortcut(text)) return;
@@ -4334,7 +4395,7 @@ export class InteractiveMode {
 				break;
 			case "user": {
 				const textContent = this.getUserMessageText(message);
-				if (textContent) {
+				if (textContent && !isPrivateInput(textContent)) {
 					if (this.chatContainer.children.length > 0) {
 						this.chatContainer.addChild(new Spacer(1));
 					}
@@ -4942,7 +5003,9 @@ export class InteractiveMode {
 	}
 
 	private async handleFollowUp(): Promise<void> {
-		const text = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
+		const draft = this.editor.getExpandedText?.() ?? this.editor.getText();
+		if (isPrivateInput(draft)) return this.submitWorkflow(draft);
+		const text = draft.trim();
 		if (this.selectedShortcut && this.rejectStaleShortcut(text)) return;
 		const command = this.session.classifySubagentCommand(text);
 		if (command === "workflow") return this.submitWorkflow(text);
@@ -5204,10 +5267,12 @@ export class InteractiveMode {
 		if (steeringMessages.length > 0 || followUpMessages.length > 0) {
 			this.pendingMessagesContainer.addChild(new Spacer(1));
 			for (const message of steeringMessages) {
+				if (isPrivateInput(message)) continue;
 				const text = theme.fg("dim", `Steering: ${message}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(text, 1, 0));
 			}
 			for (const message of followUpMessages) {
+				if (isPrivateInput(message)) continue;
 				const text = theme.fg("dim", `Follow-up: ${message}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(text, 1, 0));
 			}
@@ -5218,8 +5283,14 @@ export class InteractiveMode {
 	}
 
 	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+		const currentText = options?.currentText ?? this.editor.getExpandedText?.() ?? this.editor.getText();
+		// Prepending ordinary queued text would turn the draft into dialogue.
+		if (isPrivateInput(currentText)) {
+			if (options?.abort) void this.session.abort();
+			return 0;
+		}
 		const { steering, followUp } = this.clearAllQueues();
-		const allQueued = [...steering, ...followUp];
+		const allQueued = [...steering, ...followUp].filter((text) => !isPrivateInput(text));
 		if (allQueued.length === 0) {
 			this.updatePendingMessagesDisplay();
 			if (options?.abort) {
@@ -5228,7 +5299,6 @@ export class InteractiveMode {
 			return 0;
 		}
 		const queuedText = allQueued.join("\n\n");
-		const currentText = options?.currentText ?? this.editor.getExpandedText?.() ?? this.editor.getText();
 		const combinedText = [queuedText, currentText].filter((t) => t.trim()).join("\n\n");
 		this.editor.setText(combinedText);
 		this.updatePendingMessagesDisplay();
@@ -5264,6 +5334,12 @@ export class InteractiveMode {
 			return;
 		}
 
+		if (this.compactionQueuedMessages.some(({ text }) => isPrivateInput(text))) {
+			this.compactionQueuedMessages = this.compactionQueuedMessages.filter(({ text }) => !isPrivateInput(text));
+			this.updatePendingMessagesDisplay();
+			this.showError("Cannot replay a private command. Submit it directly.");
+			if (!this.compactionQueuedMessages.length) return;
+		}
 		const isNewCommand = ({ text }: CompactionQueuedMessage) => {
 			if (!text.trimStart().startsWith("/")) return false;
 			const command = this.session.classifySubagentCommand(text);
@@ -5418,7 +5494,18 @@ export class InteractiveMode {
 			return undefined;
 		});
 		if (this.session !== session) return;
+		let rolePreferences: ReturnType<AgentSession["listRolePreferences"]> = [];
+		try {
+			rolePreferences = session.listRolePreferences();
+		} catch (error) {
+			this.showError(`Agent preferences unavailable: ${String(error)}`);
+		}
 		this.showSelector((done) => {
+			let active = true;
+			const close = () => {
+				done();
+				this.ui.requestRender();
+			};
 			let selector: SettingsSelectorComponent | undefined;
 			const defaultProvider = this.settingsManager.getDefaultProvider();
 			const defaultModelId = this.settingsManager.getDefaultModel();
@@ -5426,6 +5513,7 @@ export class InteractiveMode {
 			selector = new SettingsSelectorComponent(
 				{
 					subagentExecution,
+					rolePreferences,
 					autoCompact: this.session.autoCompactionEnabled,
 					defaultModel,
 					currentModel: this.session.model,
@@ -5438,6 +5526,8 @@ export class InteractiveMode {
 					useReadSubagent: this.settingsManager.getUseReadSubagent(),
 					useVettingAgents: this.settingsManager.getUseVettingAgents(),
 					useImplementationSubagent: this.settingsManager.getUseImplementationSubagent(),
+					useDebuggerSubagent: this.settingsManager.getUseDebuggerSubagent(),
+					useVisualCritic: this.settingsManager.getUseVisualCritic(),
 					implementationGuidance: this.settingsManager.getImplementationGuidance(),
 					allowImplementationDebugging: this.settingsManager.getAllowImplementationDebugging(),
 					steeringMode: this.session.steeringMode,
@@ -5505,10 +5595,11 @@ export class InteractiveMode {
 						this.settingsManager.setEnableSkillCommands(enabled);
 						this.setupAutocompleteProvider();
 					},
+					requestRender: () => this.ui.requestRender(),
 					onSubagentExecutionChange: async (change) => {
 						try {
 							const saved = await session.subagentExecutionStatus(change);
-							this.showStatus(saved.message);
+							this.showStatus(saved.reloadRequired ? "Saved. Run /reload to apply." : "Subagent setting saved.");
 							return saved;
 						} catch (error) {
 							this.showError(`Subagent settings error: ${String(error)}`);
@@ -5519,6 +5610,8 @@ export class InteractiveMode {
 					onUseVettingAgentsChange: (enabled) => this.settingsManager.setUseVettingAgents(enabled),
 					onUseImplementationSubagentChange: (enabled) =>
 						this.settingsManager.setUseImplementationSubagent(enabled),
+					onUseDebuggerSubagentChange: (enabled) => this.settingsManager.setUseDebuggerSubagent(enabled),
+					onUseVisualCriticChange: (enabled) => this.settingsManager.setUseVisualCritic(enabled),
 					onImplementationGuidanceChange: (guidance) => this.settingsManager.setImplementationGuidance(guidance),
 					onAllowImplementationDebuggingChange: (enabled) =>
 						this.settingsManager.setAllowImplementationDebugging(enabled),
@@ -5670,13 +5763,26 @@ export class InteractiveMode {
 					onWarningsChange: (warnings) => {
 						this.settingsManager.setWarnings(warnings);
 					},
-					onCancel: () => {
-						done();
-						this.ui.requestRender();
+					onRolePreference: async (choice) => {
+						if (!active) return;
+						close();
+						if (this.session !== session) return;
+						try {
+							await choice.choose();
+						} catch (error) {
+							if (this.session === session) this.showError(`Agent preferences: ${String(error)}`);
+						}
 					},
+					onCancel: close,
 				},
 			);
-			return { component: selector, focus: selector.getSettingsList() };
+			return {
+				component: selector,
+				focus: selector.getSettingsList(),
+				dispose: () => {
+					active = false;
+				},
+			};
 		});
 	}
 
@@ -5835,7 +5941,9 @@ export class InteractiveMode {
 			return false;
 		}
 
-		const trustStore = new ProjectTrustStore(this.runtimeHost.services.agentDir);
+		const trustStore = new ProjectTrustStore(this.runtimeHost.services.agentDir, {
+			persistLearningProof: this.sessionManager.isPersisted(),
+		});
 		try {
 			if (trustStore.get(cwd) !== null) {
 				this.autoTrustOnReloadCwd = undefined;
@@ -5854,7 +5962,9 @@ export class InteractiveMode {
 
 	private showTrustSelector(): void {
 		const cwd = this.sessionManager.getCwd();
-		const trustStore = new ProjectTrustStore(this.runtimeHost.services.agentDir);
+		const trustStore = new ProjectTrustStore(this.runtimeHost.services.agentDir, {
+			persistLearningProof: this.sessionManager.isPersisted(),
+		});
 		const savedDecision = trustStore.getEntry(cwd);
 		this.showSelector((done) => {
 			const selector = new TrustSelectorComponent({

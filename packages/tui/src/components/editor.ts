@@ -1336,9 +1336,14 @@ export class Editor implements Component, Focusable {
 	}
 
 	private submitValue(): void {
-		this.cancelAutocomplete();
 		const result = this.expandPasteMarkers(this.state.lines.join("\n")).trim();
+		this.resetAfterSubmit();
+		if (this.onSubmit) this.onSubmit(result);
+	}
 
+	/** Clear a submitted draft and its undo history without triggering onSubmit. */
+	resetAfterSubmit(): void {
+		this.cancelAutocomplete();
 		this.state = { lines: [""], cursorLine: 0, cursorCol: 0 };
 		this.pastes.clear();
 		this.pasteCounter = 0;
@@ -1348,7 +1353,6 @@ export class Editor implements Component, Focusable {
 		this.lastAction = null;
 
 		if (this.onChange) this.onChange("");
-		if (this.onSubmit) this.onSubmit(result);
 	}
 
 	private handleBackspace(): void {

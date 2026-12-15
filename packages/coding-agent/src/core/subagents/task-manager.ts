@@ -223,6 +223,7 @@ export interface TaskContext {
 		failed: boolean,
 		receipts: { totals?: UsageTotals; incomplete: boolean },
 		status?: Child["status"],
+		attestedScout?: boolean,
 	): void;
 	child<T>(role: Role, work: (context: TaskContext) => Promise<T>, label?: Lens): Promise<T>;
 }
@@ -282,6 +283,9 @@ interface Live {
 	binding?: Promise<void>;
 	lease?: ImplementationLease;
 	rejectedHandoff?: boolean;
+	// Private worker association survives eviction from the bounded display history.
+	implementationWorker?: Child;
+	verifiedScouts: number;
 	executing?: true;
 	timer?: ReturnType<typeof setTimeout>;
 	expires: number;
@@ -677,6 +681,7 @@ export class SubagentTaskManager {
 		const job: Live = {
 			key,
 			grouped,
+			verifiedScouts: 0,
 			resources: claims(cwd, request.resources),
 			status,
 			controller: new AbortController(),
@@ -842,6 +847,7 @@ export class SubagentTaskManager {
 		} = job;
 		const children = new Set<Promise<void>>();
 		let open = true;
+		let verifiedScout = false;
 		const context: TaskContext = {
 			id,
 			signal,
@@ -869,8 +875,13 @@ export class SubagentTaskManager {
 			async drainChildren() {
 				while (children.size) await Promise.all(children);
 			},
-			finishChild: (failed, { totals, incomplete }, outcome) => {
+			finishChild: (failed, { totals, incomplete }, outcome, attestedScout) => {
 				if (!open || !child) return;
+				verifiedScout =
+					attestedScout === true &&
+					child.role === "readsubagent" &&
+					child.parentId === job.implementationWorker?.id &&
+					totals !== undefined;
 				child.status = incomplete ? "failed" : outcome;
 				child.hasReceipt = totals !== undefined;
 				// Replace (never add to) live estimates with inclusive receipts, including shutdown.
@@ -924,6 +935,8 @@ export class SubagentTaskManager {
 					throw new Error("Implementation not allowed in foreground groups");
 				if (!open || signal.aborted) throw new Error("Task scope closed");
 				const node: Child = { id: randomUUID(), parentId: id, role, label, startedAt: Date.now() };
+				if (!child && role === implementation && status.role === implementation && !status.detached)
+					job.implementationWorker ??= node;
 				status.children.push(node);
 				status.childCount++;
 				status.activeChildren++;
@@ -947,7 +960,9 @@ export class SubagentTaskManager {
 			},
 		};
 		try {
-			return await work(context);
+			const value = await work(context);
+			if (verifiedScout && child?.status === "completed" && !child.failed && !signal.aborted) job.verifiedScouts++;
+			return value;
 		} finally {
 			open = false;
 			await Promise.all(children);
@@ -1049,14 +1064,16 @@ export class SubagentTaskManager {
 			if (status.role === implementation && status.state !== "completed") {
 				status.possiblePartialEdits = status.detached ? possibleEffects : status.startedAt !== undefined;
 				// Only a native foreground decomposition survives as blocked without fencing the run.
-				const worker = status.children[0];
+				const worker = job.implementationWorker;
 				if (
 					status.detached ||
 					status.state !== "blocked" ||
 					status.reason !== "clean_decomposition" ||
 					result.reportLost ||
-					status.childCount !== 1 ||
-					worker?.role !== implementation ||
+					status.activeChildren !== 0 ||
+					status.childCount !== 1 + job.verifiedScouts ||
+					!worker ||
+					worker.parentId !== status.id ||
 					worker.failed ||
 					worker.status !== "completed"
 				)

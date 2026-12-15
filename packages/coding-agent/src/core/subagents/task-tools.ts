@@ -70,6 +70,8 @@ export interface TaskOperation {
 }
 interface Operation extends TaskOperation {
 	ticket?: Ticket;
+	statusIds?: string[];
+	foregroundError?: string;
 	block?: { text: string; deliveryToken: string };
 	filtered?: boolean;
 	checkCustomCommit?(projected: unknown): void;
@@ -133,6 +135,8 @@ function status(s: TaskStatus, projectVisible: boolean) {
 		id,
 		role,
 		agent: visibleAgent(s, projectVisible),
+		detached: s.detached,
+		resultAvailable: s.detached && s.endedAt !== undefined,
 		state,
 		required,
 		elapsedMs: Math.max(0, (s.endedAt ?? Date.now()) - s.createdAt),
@@ -200,6 +204,9 @@ export class TaskTools {
 	private progress = 0;
 	private seenProgress = 0;
 	private empty = false;
+	private diagnosticUsed = false;
+	private previousStatus?: string[];
+	private directPoll?: { summary: TaskBatchSummary; operation: Operation };
 	private launchOnly = false;
 	private attemptedDelivery = false;
 	private usedControls = false;
@@ -216,6 +223,7 @@ export class TaskTools {
 		this.run = runId;
 		this.lastBatch = undefined;
 		this.launches = 0;
+		this.diagnosticUsed = false;
 		this.required.clear();
 		this.notVerifiedReason = undefined;
 		this.usedControls = false;
@@ -226,6 +234,8 @@ export class TaskTools {
 	resetPolls() {
 		this.seenProgress = this.acknowledgmentCount;
 		this.empty = false;
+		this.previousStatus = undefined;
+		this.directPoll = undefined;
 		this.launchOnly = false;
 		this.attemptedDelivery = false;
 	}
@@ -348,7 +358,12 @@ export class TaskTools {
 
 	/** A new export gets one chance to reach the provider, never credit before proof. */
 	poll(summary: TaskBatchSummary | undefined, independentEvidence: boolean): "stop" | "defer" | undefined {
+		// A delivery acknowledgment resets prior polls, not the status issued by the acknowledging turn.
+		const direct = this.directPoll && this.directPoll.summary === summary ? this.directPoll.operation : undefined;
 		if (independentEvidence || this.seenProgress !== this.acknowledgmentCount) this.resetPolls();
+		const previousStatus = this.previousStatus;
+		this.previousStatus = undefined;
+		this.directPoll = undefined;
 		if (!summary?.operations.length) return;
 		this.usedControls = true;
 		if (independentEvidence) return;
@@ -371,11 +386,23 @@ export class TaskTools {
 			summary.operations.some(
 				(op) => op.name === "task_wait" && op.ids.some((id) => this.required.has(id) && !this.visible.has(id)),
 			);
+		// Let the model see one native diagnostic. Leave the empty poll charged, even across retries.
+		if (
+			this.empty &&
+			!this.diagnosticUsed &&
+			direct?.foregroundError &&
+			previousStatus?.includes(direct.ids[0]) &&
+			!this.needsDeliveryControls
+		) {
+			this.diagnosticUsed = true;
+			return "defer";
+		}
 		if (this.empty || (this.launchOnly && (launch || (!this.liveRequired.length && !waitedForReport)))) return "stop";
 		if (launch) {
 			this.launchOnly = true;
 			return "defer";
 		}
+		this.previousStatus = direct?.statusIds;
 		this.empty = true;
 		return "defer";
 	}
@@ -506,7 +533,7 @@ export class TaskTools {
 	}
 
 	readonly guidance =
-		"Use task_start only for independent work. Specialist routing takes precedence: keep initial orientation with the scout, diagnosis with the debugger and review with the assigned reviewers. Only non-gating research may be optional. Do not poll in loops; use task_wait or await notices. Consume each required task_result before finishing. Use task_cancel for unwanted work; cancellation does not undo edits or satisfy a requirement. During implementation avoid conflicting writes, Git mutations and dependent steps. Review the handoff, diff, ledger and validation before advancing; delivery is not acceptance.";
+		"Use task_start only for independent work. Specialist routing takes precedence: keep initial orientation with the scout, diagnosis with the debugger and review with the assigned reviewers. Only non-gating research may be optional. Do not poll in loops; use task_wait or await notices. Consume each required detached task_result before finishing. Retrieve it directly after a terminal notice, retrieval reminder or resultAvailable: true. Foreground reports return in the original role response, not task_result. Use task_cancel for unwanted work; cancellation does not undo edits or satisfy a requirement. During implementation avoid conflicting writes, Git mutations and dependent steps. Review the handoff, diff, ledger and validation before advancing; delivery is not acceptance.";
 
 	eligibleRoles(candidate: ReadonlySet<string>) {
 		return directRoles.filter((role) => this.host.callableNative(role, candidate));
@@ -530,7 +557,8 @@ export class TaskTools {
 				"Reserve a native task. Required by default; only independent research may be optional. Launch follows batch commit.",
 			task_status: "Inspect one or list active and recent tasks without reports.",
 			task_wait: "Wait for any or all (default) tasks, 30000 ms by default. Timeout does not cancel work.",
-			task_result: "Read a terminal worker report, including failures as data.",
+			task_result:
+				"Read a terminal detached report (including failures) after a completion notice, reminder or resultAvailable: true. Foreground calls return their own reports.",
 			task_cancel: "Request cooperative cancellation of one task, not rollback of edits.",
 		};
 		this.definitions = (Object.keys(schemas) as Name[]).map((name) => ({
@@ -807,8 +835,10 @@ export class TaskTools {
 					(a, b) => Number(a.endedAt !== undefined) - Number(b.endedAt !== undefined) || b.createdAt - a.createdAt,
 				);
 			const visible = this.host.projectAgentsVisible?.() === true;
+			const shown = tasks.slice(0, 32);
+			operation.statusIds = shown.map((task) => task.id);
 			return response({
-				tasks: tasks.slice(0, 32).map((task) => status(task, visible)),
+				tasks: shown.map((task) => status(task, visible)),
 				omitted: Math.max(0, tasks.length - 32),
 			});
 		}
@@ -817,7 +847,12 @@ export class TaskTools {
 		if (!current) throw new Error("Task expired or unavailable. Handles from an ended runtime cannot be resumed.");
 		// Retained reports remain retrievable by opaque ID, not a fresh discovery channel.
 		const visible = this.host.projectAgentsVisible?.() === true;
-		if (name === "task_result")
+		if (name === "task_result") {
+			if (!current.detached) {
+				const error = `Foreground task ${id} has no retained report. Use the original ${current.role} tool response instead of task_result.`;
+				if (current.runId === outer.runId && current.endedAt !== undefined) operation.foregroundError = error;
+				throw new Error(error);
+			}
 			return response(
 				{
 					id,
@@ -828,10 +863,12 @@ export class TaskTools {
 				},
 				operation,
 			);
+		}
 		if (name === "task_cancel") {
 			manager.cancel(id);
 			return response(status(manager.status(id) ?? { ...current, state: "cancelled" }, visible));
 		}
+		operation.statusIds = [id];
 		return response(status(current, visible));
 	}
 
@@ -922,6 +959,7 @@ export class TaskTools {
 			deliveries: [],
 		};
 		this.lastBatch = summary;
+		this.directPoll = undefined;
 		this.pending = [];
 		this.pendingRequest = undefined;
 		const entries = new Map(projection?.entries.map((entry) => [entry.sourceEntry.id, entry.messages]));
@@ -938,6 +976,31 @@ export class TaskTools {
 			}
 			if (!outer || outer.operations.size) this.scriptEvidence.delete(key);
 			if (!outer) continue;
+			// Failed turns have no projection. Bind the error to the sole executed native call,
+			// never to a tool name, script preview or error text alone.
+			const operation = outer.operations.get(outerId);
+			const message = turn.toolResults[0];
+			if (
+				operation &&
+				!outer.nested &&
+				outer.runId === this.run &&
+				this.host.currentRun() === this.run &&
+				batch.size === 1 &&
+				outer.operations.size === 1 &&
+				assistantEntryId &&
+				outer.assistant.content.filter((block) => block.type === "toolCall").length === 1 &&
+				turn.toolResults.length === 1 &&
+				message.toolCallId === outerId &&
+				message.toolName === operation.name &&
+				((operation.statusIds && disposition === "success" && !message.isError) ||
+					(operation.foregroundError &&
+						disposition === "failed" &&
+						message.isError &&
+						message.content.length === 1 &&
+						message.content[0].type === "text" &&
+						message.content[0].text === operation.foregroundError))
+			)
+				this.directPoll = { summary, operation };
 			const persisted = outer.persisted;
 			const result = persisted && entries.get(persisted.entryId)?.[0];
 			if (

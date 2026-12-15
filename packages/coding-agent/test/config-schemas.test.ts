@@ -46,11 +46,18 @@ describe("generated configuration schemas", () => {
 		}
 	});
 
-	it("requires a boolean for automatic session wrap and defaults to off", () => {
+	it.each([
+		"wrapAfterVerifiedTasks",
+		"nativeWrap",
+		"observeLearning",
+		"reflectAfterRecheck",
+		"captureLessons",
+		"recallLessons",
+	])("requires a boolean for %s and defaults to off", (key) => {
 		const schema = JSON.parse(renderConfigSchemas().get("schemas/settings.schema.json") ?? "");
-		const wrap = schema.properties.subagentTasks.properties.wrapAfterVerifiedTasks;
-		expect(wrap.default).toBe(false);
-		const validator = Compile(wrap);
+		const flag = schema.properties.subagentTasks.properties[key];
+		expect(flag.default).toBe(false);
+		const validator = Compile(flag);
 		for (const value of [true, false]) expect(validator.Check(value)).toBe(true);
 		for (const value of ["true", "false", 1, null, {}]) expect(validator.Check(value)).toBe(false);
 	});

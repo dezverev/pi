@@ -49,6 +49,17 @@ describe("prepareInitialMessage", () => {
 		}
 	});
 
+	test.each(["/learning", "/session-wrap", "/learning\u2122", "/session-wrap\u2139\ufe0f"])(
+		"retains private stdin reservation before concatenating %s",
+		async (stdin) => {
+			const parsed = parseArgs(["capture sentinel"]);
+			expect(await prepareInitialMessage(session("legacy"), parsed, stdin)).toEqual({
+				error: expect.stringContaining("startup"),
+			});
+			expect(parsed.messages).toEqual(["capture sentinel"]);
+		},
+	);
+
 	test("leaves unprefixed commands intact for native and extension dispatch", async () => {
 		for (const host of [session(), session("legacy"), session("managed", false)]) {
 			expect(await prepareInitialMessage(host, parseArgs([command]))).toEqual({ initialMessage: command });

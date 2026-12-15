@@ -362,6 +362,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	const convertToLlmWithBlockImages = (messages: AgentMessage[]): Message[] => {
 		const converted = filterImages(convertToLlm(messages));
+		session.recallOrigin?.converted(messages, converted);
 		session.requestProvenance?.converted(messages, converted);
 		return converted;
 	};
@@ -511,8 +512,49 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const provenance = session.requestProvenance;
 			const pending =
 				options?.sessionId === sessionManager.getSessionId() ? provenance?.prepareSend(auditable) : undefined;
+			const runner = extensionRunnerRef.current;
+			let transformedHeaders = false;
+			let transformedPayload = false;
+			const learning =
+				options?.sessionId === sessionManager.getSessionId()
+					? session.takeLearningWire(
+							signal,
+							context.messages,
+							() =>
+								!transformedPayload &&
+								auditable() &&
+								model === session.model &&
+								options?.onPayload === transformProviderPayload &&
+								runner === extensionRunnerRef.current &&
+								!transformedHeaders &&
+								!runner?.hasHandlers("before_provider_headers"),
+						)
+					: undefined;
+			// Keep one-shot guards off the ordinary options captured by the cache warmer.
+			const dispatchOptions = learning ? { ...requestOptions } : requestOptions;
+			const transformHeaders = dispatchOptions.transformHeaders;
+			if ((pending || learning) && transformHeaders)
+				dispatchOptions.transformHeaders = (headers) => {
+					transformedHeaders ||= !!extensionRunnerRef.current?.hasHandlers("before_provider_headers");
+					return transformHeaders(headers);
+				};
+			const trackPayload = (payload: unknown) => {
+				if (extensionRunnerRef.current?.hasHandlers("before_provider_request")) {
+					transformedPayload = true;
+					pending?.failed();
+				}
+				return transformProviderPayload(payload);
+			};
+			if (learning) dispatchOptions.onPayload = trackPayload;
 			if (!pending) {
-				const response = modelRuntime.streamSimple(model, context, requestOptions, undefined, issue?.prepared);
+				const response = modelRuntime.streamSimple(
+					model,
+					context,
+					dispatchOptions,
+					undefined,
+					issue?.prepared,
+					learning,
+				);
 				if (issue)
 					void response
 						.result()
@@ -520,33 +562,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						.catch(() => {});
 				return response;
 			}
-			const transformHeaders = requestOptions.transformHeaders;
-			let transformedHeaders = false;
-			if (transformHeaders)
-				requestOptions.transformHeaders = (headers) => {
-					transformedHeaders = !!extensionRunnerRef.current?.hasHandlers("before_provider_headers");
-					return transformHeaders(headers);
-				};
 			const response = modelRuntime.streamSimple(
 				model,
 				context,
-				requestOptions,
+				dispatchOptions,
 				(messages, prepared, dispatch) => {
 					if (
 						!modelRuntime.isTrustedTextDispatch(dispatch) ||
 						!auditable() ||
-						prepared.onPayload !== transformProviderPayload
+						prepared.onPayload !== (learning ? trackPayload : transformProviderPayload)
 					)
 						return;
 					// Preserve late payload handlers but revoke issuance before any such transformation.
-					prepared.onPayload = (payload) => {
-						if (extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();
-						return transformProviderPayload(payload);
-					};
+					prepared.onPayload = trackPayload;
 					const snapshot = pending.send(messages);
 					return transformedHeaders ? undefined : snapshot;
 				},
 				issue?.prepared,
+				learning,
 			);
 			if (issue)
 				void response
@@ -571,7 +604,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				trace?.cloned(messages);
 				return messages;
 			}
-			return runner.emitContext(messages, trace);
+			const origin = session.recallOrigin;
+			if (!origin) return runner.emitContext(messages, trace);
+			return runner.emitContext(messages, {
+				cloned: (clones) => {
+					origin.cloned(messages, clones);
+					trace?.cloned(clones);
+				},
+				failed: () => {
+					origin.failed();
+					trace?.failed();
+				},
+			});
 		},
 		steeringMode: settingsManager.getSteeringMode(),
 		followUpMode: settingsManager.getFollowUpMode(),

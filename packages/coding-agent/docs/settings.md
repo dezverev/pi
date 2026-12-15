@@ -1,6 +1,6 @@
 # Settings Reference
 
-This reference lists user-configurable settings, their types, defaults, and purposes. Project settings override agent-directory settings. Resource lists are combined. See [Configuration](configuration.md) for file locations and trust behavior.
+This reference lists user-configurable settings, their types, defaults, and purposes. Project settings override agent-directory settings except where marked **agent-directory only**. Resource lists are combined. See [Configuration](configuration.md) for file locations and trust behavior.
 
 Add `"$schema": "https://pi.dev/schemas/settings.schema.json"` to `settings.json` for editor validation and completion.
 
@@ -37,18 +37,31 @@ See [Choose a Model](models.md) for model selection and thinking controls.
 
 ## Tools
 
+Open `/settings` and type part of a label to filter the list. Changes to loading and execution take effect on `/reload` or restart. Saving a preference does not turn on its prerequisites.
+
+- Search **Use** to load or unload individual specialists. These switches do not rewrite `defaultTools`, override CLI exclusions or replace session commands like `/debuggersubagent off`.
+- Open **Agent models and thinking** and search by role and scope. Choose a project model, global role model or role thinking level for an available native role, or a model or thinking override for a qualified custom definition. Choose the default in that picker to reset only that preference. Escape cancels.
+- Choose **Subagent execution mode** → **managed** for **Native session wrap**, **Automatic session wrap** and the four **Learning:** switches. All six are off by default. Their descriptions show saved and effective values. See [local learning](subagents.md#local-learning) for separate trust, grant, review and sharing decisions.
+
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `defaultTools` | `string[]` | `read`, `bash`, `edit`, `write`, `readsubagent`, `vettingagents`, `implementationsubagent`, `debuggersubagent`, `visual-critic` | Tools enabled at startup. Plain names replace the defaults; `+name` adds a tool and `-name` removes one. An empty array disables all built-in tools but not extension or SDK tools. |
 | `useReadSubagent` | boolean | `true` | Load `readsubagent` at startup and on `/reload`, including for vetting, implementation, and debugging workers. **Agent-directory setting only.** |
 | `useVettingAgents` | boolean | `true` | Load `vettingagents` at startup and on `/reload`. **Agent-directory setting only.** |
 | `useImplementationSubagent` | boolean | `true` | Load `implementationsubagent` at startup and on `/reload`. **Agent-directory setting only.** |
+| `useDebuggerSubagent` | boolean | `true` | Load `debuggersubagent` at startup and on `/reload`. Turning it off also prevents implementation workers from using it, including at `subagents-mcp` startup. **Agent-directory setting only.** |
+| `useVisualCritic` | boolean | `true` | Load `visual-critic` at startup and on `/reload`, including for `/asset-review`. **Agent-directory setting only.** |
 | `subagentExecutionMode` | `"legacy"` \| `"managed"` | `"legacy"` | Direct calls or [managed execution](subagents.md#execution-mode). Change in `/settings`, then `/reload`. **Agent-directory setting only.** |
 | `subagentTasks.customAgents` | `"off"` \| `"global"` \| `"global-and-project"` | `"off"` | Load [custom agents](subagents.md#custom-agents) in managed mode. Project definitions require [project trust](security.md#custom-agent-discovery). Review [role tools and commands](subagents.md#choose-tools-for-a-custom-role): selected native tools can change files and run commands with your permissions. Set **Custom agents** in `/settings`, then `/reload`. **Agent-directory setting only.** |
 | `subagentTasks.sidetask` | boolean | `false` | Register [sidetask](subagents.md#sidetask) and `/sidetask` in managed mode. **Use sidetask** in `/settings`, then `/reload`. Allows selected history sharing and reads outside the workspace. **Agent-directory setting only.** |
 | `subagentTasks.backgroundExecution` | boolean | `false` | Enable [background tasks](subagents.md#background-tasks) in managed long-lived roots. **Background subagent tasks** in `/settings`, then `/reload`. Wait for or cancel live work and collect reports before switching. **Agent-directory setting only.** |
 | `subagentTasks.contextForking` | boolean | `false` | Enable [context forks](subagents.md#share-context-with-a-custom-role) for enabled custom agents or sidetask in managed mode. **Subagent context forking** in `/settings`, then `/reload`. Sharing eligible history can disclose sensitive text and costs input tokens. **Agent-directory setting only.** |
-| `subagentTasks.wrapAfterVerifiedTasks` | boolean | `false` | Run a [session wrap](subagents.md#session-wrap) after verified required background work, using task receipts only. Requires managed custom agents, background execution and `retro` and `handoff` shortcuts. Can incur additional calls and write files. Apply with `/reload`. **Agent-directory setting only.** |
+| `subagentTasks.wrapAfterVerifiedTasks` | boolean | `false` | Write a [session wrap](subagents.md#session-wrap) after verified required background work. Requires managed background execution and either native wrap (local receipts) or custom wrap (up to two worker calls). Does not grant learning permission. **Agent-directory setting only.** |
+| `subagentTasks.nativeWrap` | boolean | `false` | Use [native wrap](subagents.md#session-wrap) instead of custom roles. Explicit notes go to the selected model once and into two project documents. **Agent-directory setting only.** |
+| `subagentTasks.observeLearning` | boolean | `false` | Keep up to 32 native operation outcomes from the current direct run in memory for [local reflection](subagents.md#local-learning). **Agent-directory setting only.** |
+| `subagentTasks.reflectAfterRecheck` | boolean | `false` | With observation enabled, reflect locally on a failed check followed by a successful file change and passing matched recheck. **Agent-directory setting only.** |
+| `subagentTasks.captureLessons` | boolean | `false` | Allow candidates in the project’s `.zzpi/learning/lessons.json` after explicit saved trust and `/learning grant`. Includes automatic recheck candidates when both reflection settings are on. **Agent-directory setting only.** |
+| `subagentTasks.recallLessons` | boolean | `false` | Permit approved matches in a [verified root request](subagents.md#local-learning) after `/learning disclose`. Adds input tokens, not a retrieval call. **Agent-directory setting only.** |
 | `subagentTasks.maxConcurrentTasks` | integer (1–16) | `3` | Maximum simultaneous top-level managed calls per session. Preserved but inactive in legacy. **Agent-directory setting only.** |
 | `implementationGuidance` | `"low" \| "medium" \| "high"` | `"medium"` | How much implementation detail the parent provides when preparing [implementation documents and handoffs](subagents.md#delegate-an-implementation-piece). Change **Implementation guidance** in `/settings`, then run `/reload`. **Agent-directory setting only.** |
 | `allowImplementationDebugging` | boolean | `false` | Let the [implementation worker](subagents.md#delegate-an-implementation-piece) call `debuggersubagent`, fix in-scope failures and rerun checks. Change **Allow implementation agent to debug** in `/settings`, then run `/reload`. **Agent-directory setting only.** |

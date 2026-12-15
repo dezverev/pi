@@ -25,6 +25,7 @@ import {
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
+import { isPrivateInput } from "../../core/subagents/private-input.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
 import { toJsonEvent } from "../json-event.ts";
@@ -459,7 +460,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						if (manualReceipt) {
 							createExtensionUIContext().notify(`${manualLabel} ${manualReceipt} was not launched.`, "error");
 						} else if (!preflightSucceeded) {
-							output(error(id, "prompt", e.message));
+							output(
+								error(id, "prompt", isPrivateInput(command.message) ? "Private command refused." : e.message),
+							);
 						}
 					})
 					.finally(() => {
@@ -470,11 +473,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "steer": {
+				if (isPrivateInput(command.message)) return error(id, "steer", "Cannot queue a private command.");
 				const disposition = await session.steer(command.message, command.images, { source: "rpc" });
 				return success(id, "steer", { disposition });
 			}
 
 			case "follow_up": {
+				if (isPrivateInput(command.message)) return error(id, "follow_up", "Cannot queue a private command.");
 				const disposition = await session.followUp(command.message, command.images, { source: "rpc" });
 				return success(id, "follow_up", { disposition });
 			}
@@ -737,6 +742,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				const commands: RpcSlashCommand[] = [];
 
 				for (const command of session.extensionRunner.getRegisteredCommands()) {
+					if (isPrivateInput(`/${command.invocationName}`)) continue;
 					commands.push({
 						name: command.invocationName,
 						description: command.description,
@@ -746,6 +752,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				}
 
 				for (const template of session.promptTemplates) {
+					if (isPrivateInput(`/${template.name}`)) continue;
 					commands.push({
 						name: template.name,
 						description: template.description,
@@ -811,14 +818,9 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(line);
-		} catch (parseError: unknown) {
-			output(
-				error(
-					undefined,
-					"parse",
-					`Failed to parse command: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
-				),
-			);
+		} catch {
+			// JSON.parse diagnostics can quote private input from the rejected frame.
+			output(error(undefined, "parse", "Failed to parse command: invalid JSON."));
 			await waitForRawStdoutBackpressure();
 			return;
 		}

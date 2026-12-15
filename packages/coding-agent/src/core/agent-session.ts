@@ -45,6 +45,7 @@ import type {
 	AssistantMessage,
 	AuthResult,
 	ImageContent,
+	Message,
 	Model,
 	ProviderHeaders,
 	SystemMessage,
@@ -132,6 +133,10 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
+import { type LearningCommandHost, rememberLessonReview, runLearningCommand } from "./learning/commands.ts";
+import { LearningObservationRun, type LearningSummary, renderLearningReflection } from "./learning/observation.ts";
+import { pinRecall, RecallOrigin } from "./learning/recall.ts";
+import { LessonStore } from "./learning/store.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -157,12 +162,15 @@ import {
 	type CacheWarmingMode,
 	DEFAULT_TOOL_NAMES,
 	type SettingsManager,
+	type SubagentExecutionChange,
 	type SubagentExecutionSnapshot,
+	subagentExecutionPatch,
+	subagentFeatureFlags,
 } from "./settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS, type SlashCommandInfo } from "./slash-commands.ts";
 import { BUILTIN_PATH_PREFIX, createSyntheticSourceInfo, isSyntheticPath, type SourceInfo } from "./source-info.ts";
 import type { ChildEnvironment } from "./subagents/child.ts";
-import { editCustomAgent, inspectCustomAgents } from "./subagents/custom-command.ts";
+import { type CustomAgentEdit, editCustomAgent, inspectCustomAgents } from "./subagents/custom-command.ts";
 import type { AuthorizeCustomAgentProject, CustomAgentGeneration } from "./subagents/custom-generation.ts";
 import type { CustomAgentPermissions, CustomIssuerSession } from "./subagents/custom-issuer.ts";
 import type { SpecialistDelegation } from "./subagents/custom-specialist.ts";
@@ -178,11 +186,13 @@ import {
 import type { ManualIssueFactory, ManualJob, ManualOutcome } from "./subagents/manual-group.ts";
 import {
 	parseSubagentCommand,
+	SUBAGENT_NAMES,
 	type SubagentProfileName,
 	subagentArgumentHint,
 	subagentName,
 } from "./subagents/names.ts";
 import { NativeLoadout, TaskLoadoutError } from "./subagents/native-loadout.ts";
+import { assertDirectWrap, directLearningCommand, isPrivateInput } from "./subagents/private-input.ts";
 import {
 	configureSubagentModel,
 	configureSubagentThinking,
@@ -207,7 +217,7 @@ import {
 	type NormalizedBuildSystemPromptOptions,
 	normalizeBuildSystemPromptOptions,
 } from "./system-prompt.ts";
-import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
+import { type BashOperations, type BashToolInput, createLocalBashOperations } from "./tools/bash.ts";
 import { allToolNames, createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
@@ -530,6 +540,13 @@ function getNextCycleIndex(
 	return direction === "forward" ? (currentIndex + 1) % length : (currentIndex - 1 + length) % length;
 }
 
+export type RolePreferenceChoice = Readonly<
+	(
+		| { kind: "native"; name: SubagentProfileName; action: "model" | "globalmodel" | "thinking" }
+		| { kind: "custom"; id: string; action: CustomAgentEdit["setting"] }
+	) & { choose: () => Promise<void> }
+>;
+
 export class AgentSession {
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
@@ -661,6 +678,349 @@ export class AgentSession {
 	#manualWorkflow?: string;
 	#wrapTasks = new Set<string>();
 	#wrapCandidate?: string;
+	#learningTransform?: Agent["transformContext"];
+	// A withdrawal in another open session for the same grant also supersedes an unfinished binding.
+	static #pendingDisclosures = new Map<string, AbortController>();
+	#lessonReviews = new Map<string, string>();
+	#disclosureController?: AbortController;
+	#learning?: {
+		grantId?: string;
+		active?: {
+			run: LearningObservationRun;
+			calls: WeakMap<object, string>;
+			capture?: (safe: () => boolean) => Promise<void>;
+		};
+		last?: LearningSummary & { completed: boolean };
+		current(): boolean;
+		dispose(): void;
+	};
+
+	#forgetLearning(): void {
+		const learning = this.#learning;
+		this.#learning = undefined;
+		learning?.active?.run.invalidate();
+		try {
+			learning?.dispose();
+		} catch {
+			// A host trust watcher cannot interfere with session cleanup.
+		}
+	}
+
+	#currentLearning() {
+		const learning = this.#learning;
+		if (!learning) return;
+		if (learning.current() && learning === this.#learning) return learning;
+		if (learning === this.#learning) this.#forgetLearning();
+	}
+
+	/** @internal Local controls only. Never an input to the model or extension events. */
+	getLastLearningSummary(): (LearningSummary & { completed: boolean }) | undefined {
+		const last = this.#currentLearning()?.last;
+		return last && structuredClone(last);
+	}
+
+	#recall?: {
+		issue: NonNullable<ReturnType<typeof pinRecall>>;
+		origin?: RecallOrigin;
+		signal?: AbortSignal;
+		consumed?: boolean;
+		dispose?: () => void;
+	};
+
+	#clearRecall(): void {
+		const recall = this.#recall;
+		this.#recall = undefined;
+		try {
+			recall?.dispose?.();
+		} catch {
+			// Trust watcher cleanup cannot affect ordinary run settlement.
+		}
+	}
+
+	#startRecall(prompt: string): void {
+		try {
+			const manager = this._taskManager;
+			const run = this._foreground?.currentRunId;
+			const request = this.#authorizeCustomAgentProject;
+			const ui = this._extensionUIContext;
+			const model = this.model;
+			if (
+				!manager ||
+				!run ||
+				!request ||
+				!ui?.notify ||
+				!model ||
+				isVirtualModel(model) ||
+				!this.supportsDetachedSubagents ||
+				this._baseToolsOverride ||
+				!this.sessionManager.isPersisted()
+			)
+				return;
+			const notify = ui.notify;
+			const cwd = this._cwd;
+			const owner = this._ownerEpoch;
+			const edit = this._customEditEpoch;
+			const trust = this.settingsManager.projectTrustSignal;
+			const queue = this.agent.queuedInputSignal;
+			const project = loadCustomGeneration().authorize(cwd, request, () => this.settingsManager.isProjectTrusted());
+			if (!project) return;
+			const snapshot = structuredClone(model);
+			const runtime = this.modelRuntime;
+			const provider = runtime.getProvider(model.provider);
+			const current = () =>
+				this._isAgentRunActive &&
+				!this._agentRunAbortRequested &&
+				!this._retryAttempt &&
+				!this._shutdownDrain &&
+				!this._transitioning &&
+				this._reloadState === "ready" &&
+				!this._queueInputsInFlight &&
+				!this._promptPreflightCount &&
+				!this._pendingNextTurnMessages.length &&
+				!queue.aborted &&
+				!this.agent.hasQueuedMessages() &&
+				!this.isBashRunning &&
+				this._taskManager === manager &&
+				this.sessionId === manager.owner.sessionId &&
+				this._ownerEpoch === owner &&
+				this._customEditEpoch === edit &&
+				this._foreground?.currentRunId === run &&
+				this._cwd === cwd &&
+				!trust.aborted &&
+				project.current() &&
+				this.sessionManager.isPersisted() &&
+				this.effectiveSubagentExecution.mode === "managed" &&
+				this.effectiveSubagentExecution.tasks.recallLessons === true &&
+				this._resourceLoader.isContextEnabled?.() === true &&
+				this._extensionUIContext === ui &&
+				ui.notify === notify &&
+				this._shortcutResourcesReady &&
+				!this._shortcutOwners().has("learning") &&
+				this.model === model &&
+				isDeepStrictEqual(model, snapshot) &&
+				runtime === this.modelRuntime &&
+				!!provider &&
+				runtime.getProvider(model.provider) === provider &&
+				isDeepStrictEqual(runtime.getPhysicalModel(model.provider, model.id), snapshot);
+			const issue = pinRecall(this._subagentAgentDir, cwd, this.settingsManager, prompt, current, (notice) =>
+				ui.notify(notice, "info"),
+			);
+			if (issue) {
+				const unsubscribe = project.subscribe?.();
+				const offError = this._extensionRunner.onError(() => this.#clearRecall());
+				this.#recall = {
+					issue,
+					dispose: () => {
+						offError();
+						unsubscribe?.();
+					},
+				};
+			}
+		} catch {
+			this.#clearRecall();
+		}
+	}
+
+	/** @internal Bound only for a directly prompted root. */
+	get recallOrigin() {
+		return this.#recall?.origin;
+	}
+
+	/** @internal Only the first SDK stream belonging to this prepared root may obtain the adapter. */
+	takeLearningWire(signal: AbortSignal | undefined, messages: Message[], auditable: () => boolean) {
+		const recall = this.#recall;
+		if (!recall || recall.consumed) return;
+		recall.consumed = true;
+		const origin = recall.origin;
+		if (!signal || signal !== recall.signal || !origin?.matches(messages)) return;
+		try {
+			return recall.issue(() => this.#recall === recall && !signal.aborted && origin.current() && auditable());
+		} catch {
+			return;
+		}
+	}
+
+	#startLearning(): void {
+		const manager = this._taskManager;
+		const runId = this._foreground?.currentRunId;
+		const request = this.#authorizeCustomAgentProject;
+		if (!manager || !runId || !request || !this.supportsDetachedSubagents) return;
+		const cwd = this._cwd;
+		try {
+			const trust = this.settingsManager.projectTrustSignal;
+			const queue = this.agent.queuedInputSignal;
+			const project = loadCustomGeneration().authorize(cwd, request, () => this.settingsManager.isProjectTrusted());
+			if (!project) return;
+			const signal = AbortSignal.any([trust, queue, project.signal]);
+			const current = () =>
+				project.current() &&
+				!signal.aborted &&
+				this._taskManager === manager &&
+				this.sessionId === manager.owner.sessionId &&
+				this._cwd === cwd &&
+				this._foreground?.currentRunId === runId &&
+				!this._agentRunAbortRequested &&
+				!this._shutdownDrain &&
+				!this._transitioning &&
+				this._reloadState === "ready" &&
+				!this._queueInputsInFlight &&
+				!this._promptPreflightCount &&
+				!this._pendingNextTurnMessages.length &&
+				!this.isBashRunning &&
+				// These hooks can redact in place without returning a replacement. Don't retain
+				// copies of the dialogue or tool output just to compare before and after.
+				this.agent.transformContext === this.#learningTransform &&
+				!this.hasExtensionHandlers("message_start") &&
+				!this.hasExtensionHandlers("message_end") &&
+				!this.hasExtensionHandlers("tool_execution_end") &&
+				!this.hasExtensionHandlers("tool_result") &&
+				!this.hasExtensionHandlers("context") &&
+				!this.hasExtensionHandlers("context_with_system") &&
+				!this.hasExtensionHandlers("before_provider_request");
+			if (!current()) return;
+			const run = new LearningObservationRun();
+			let grantId: string | undefined;
+			if (this.effectiveSubagentExecution.tasks.captureLessons && this.sessionManager.isPersisted()) {
+				try {
+					const store = new LessonStore(this._subagentAgentDir, cwd);
+					if (store.trusted()) grantId = store.readAuthority().grantId;
+				} catch {
+					// Local reflection remains available, but this run cannot supply durable evidence.
+				}
+			}
+			const unsubscribe = project.subscribe?.();
+			const forget = () => this.#forgetLearning();
+			this.#learning = {
+				grantId,
+				active: { run, calls: new WeakMap(), capture: this.#prepareRecheckCapture() },
+				current,
+				dispose: () => {
+					signal.removeEventListener("abort", forget);
+					unsubscribe?.();
+				},
+			};
+			signal.addEventListener("abort", forget, { once: true });
+			this.#currentLearning();
+		} catch {
+			this.#forgetLearning();
+		}
+	}
+
+	#prepareRecheckCapture(): ((safe: () => boolean) => Promise<void>) | undefined {
+		const effective = this.effectiveSubagentExecution;
+		const ui = this._extensionUIContext;
+		const owner = this._ownerEpoch;
+		if (
+			!effective.tasks.reflectAfterRecheck ||
+			!effective.tasks.captureLessons ||
+			!this.sessionManager.isPersisted() ||
+			!ui?.notify ||
+			this._baseToolsOverride ||
+			!this._shortcutResourcesReady ||
+			this._shortcutOwners().has("learning")
+		)
+			return;
+		let store: LessonStore | undefined;
+		try {
+			// Pin the checkout and profile, and require consent before the first tool call.
+			store = new LessonStore(this._subagentAgentDir, this._cwd);
+			if (!store.trusted() || !store.readAuthority().granted) return;
+		} catch {
+			// Report unavailable storage only on an opted-in, successful match.
+			store = undefined;
+		}
+		const enabled = (settings?: SubagentExecutionSnapshot) =>
+			settings?.mode === "managed" &&
+			settings.tasks.observeLearning &&
+			settings.tasks.reflectAfterRecheck &&
+			settings.tasks.captureLessons;
+		const prior = this.settingsManager.preflightSubagentExecution().then(enabled, () => false);
+		return async (safe) => {
+			if (!(await prior)) return;
+			const current = () =>
+				ui === this._extensionUIContext &&
+				owner === this._ownerEpoch &&
+				effective === this.effectiveSubagentExecution &&
+				safe();
+			let reported = false;
+			if (store) {
+				await this.#withLearningHost(
+					current,
+					(host, preferences) => {
+						if (!enabled(preferences) || !host.last || !host.authorized() || !host.store.readAuthority().granted)
+							return;
+						const when = host.last.keywords.join(" ");
+						const result = runLearningCommand(
+							`/learning capture ${when} | @last | Repeat the same check after changes | The cause of the failure is unknown`,
+							host,
+						);
+						if (result.ok && host.authorized() && host.store.trusted() && host.store.readAuthority().granted) {
+							reported = true;
+							return ui.notify(result.message, "info");
+						}
+					},
+					undefined,
+					store,
+				).catch(() => undefined);
+			}
+			if (!reported && ui === this._extensionUIContext && owner === this._ownerEpoch)
+				await ui.notify("Automatic lesson capture skipped. Check /learning status and private storage.", "warning");
+		};
+	}
+
+	#finishLearning(completed: boolean): Promise<void> | undefined {
+		const learning = this.#currentLearning();
+		if (!learning?.active) return;
+		const { capture } = learning.active;
+		const summary = learning.active.run.summary();
+		learning.active.run.invalidate();
+		learning.active = undefined;
+		if (!summary.observations.length && !summary.omitted) {
+			this.#forgetLearning();
+			return;
+		}
+		learning.last = { ...summary, completed };
+		if (summary.match && this.effectiveSubagentExecution.tasks.reflectAfterRecheck)
+			return this.#notifyRecheck(learning.last, capture);
+	}
+
+	async #notifyRecheck(
+		summary: LearningSummary & { completed: boolean },
+		capture?: (safe: () => boolean) => Promise<void>,
+	): Promise<void> {
+		try {
+			const ui = this._extensionUIContext;
+			if (!ui?.notify) return;
+			const safe = () =>
+				summary.completed &&
+				this.#currentLearning()?.last === summary &&
+				!this._taskManager?.busy &&
+				this._isAgentRunActive &&
+				!this._manualSidetask &&
+				!this.isCompacting &&
+				!this.pendingMessageCount &&
+				!this._taskTools?.needsDeliveryControls &&
+				!this._taskManager
+					?.list()
+					.some(
+						(task) =>
+							(task.detached && task.required && !task.acknowledged) ||
+							(task.reportLost && !task.artifactsInspected),
+					) &&
+				this._shortcutResourcesReady &&
+				!this._shortcutOwners().has("learning");
+			if (safe()) {
+				await ui.notify(renderLearningReflection(summary), "info");
+				if (capture) await capture(safe);
+			} else
+				await ui.notify(
+					"Automatic reflection skipped: run incomplete, work pending or command unavailable.",
+					"warning",
+				);
+		} catch {
+			// Local delivery must never change the foreground outcome or prevent settlement.
+		}
+	}
 
 	get isManualWorkflowRunning(): boolean {
 		return !!this.#manualWorkflow;
@@ -920,6 +1280,8 @@ export class AgentSession {
 	}
 
 	private _projectionChanged = () => {
+		this.#clearRecall();
+		this.#forgetLearning();
 		this.#wrapCandidate = undefined;
 		this._requestProvenance?.invalidate(true);
 		if (this._taskTools?.trackingEvidence) this._taskTools.project(this.sessionManager.buildSessionProjection());
@@ -936,6 +1298,7 @@ export class AgentSession {
 			snapshot.tasks.sidetask || snapshot.tasks.backgroundExecution || snapshot.tasks.customAgents !== "off"
 				? new RequestProvenance(snapshot.tasks)
 				: undefined;
+		this.#lessonReviews.clear();
 		const manager = new SubagentTaskManager(
 			this.sessionId,
 			++this._ownerEpoch,
@@ -1070,6 +1433,7 @@ export class AgentSession {
 		this._installAgentBoundaryHooks();
 		this._installHiddenDeclarationsProjection();
 		this._installAgentForcedPromptProjection();
+		this.#learningTransform = this.agent.transformContext;
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -1236,7 +1600,30 @@ export class AgentSession {
 	 * happens here instead of in wrappers.
 	 */
 	private _installAgentToolHooks(): void {
-		this.agent.beforeToolCall = (context, signal) => this._beforeToolCall(context, signal);
+		this.agent.beforeToolCall = (context, signal) => {
+			const active = this.#learning?.active;
+			const permission = this._beforeToolCall(context, signal);
+			const { toolCall, args, assistantMessage } = context;
+			if (!active || !["bash", "write", "edit"].includes(toolCall.name)) return permission;
+			// Only agent-core enters here; nested calls go straight to _beforeToolCall. The same
+			// validated object reaches execute, so neither a copied ID nor a replay can admit a call.
+			return permission.then((decision) => {
+				if (active !== this.#learning?.active) return decision;
+				if (
+					decision?.block ||
+					signal?.aborted ||
+					assistantMessage !== this._lastAssistantMessage ||
+					!args ||
+					typeof args !== "object" ||
+					this.getToolDefinition(toolCall.name) !== this._baseToolDefinitions.get(toolCall.name) ||
+					(this.hasExtensionHandlers("tool_call") && !isDeepStrictEqual(toolCall.arguments, args)) ||
+					assistantMessage.content.filter((b) => b.type === "toolCall" && b.id === toolCall.id).length !== 1
+				)
+					this.#forgetLearning();
+				else active.calls.set(args, toolCall.name);
+				return decision;
+			});
+		};
 		this.agent.afterToolCall = (context) => this._afterToolCall(context);
 	}
 
@@ -1615,14 +2002,21 @@ export class AgentSession {
 		const previousPrepareRequest = this.agent.prepareRequest;
 		this.agent.prepareRequest = async (request, signal) => {
 			const failed = this._failedResponse;
+			if (this.#recall) {
+				if (failed || this._retryAttempt || previousPrepareRequest || this.#recall.signal || !signal)
+					this.#clearRecall();
+				else this.#recall.signal = signal;
+			}
 			this._failedResponse = undefined;
 			// Already taking a request: after turn commits and queued input, before projection and hooks.
 			if (!failed && !this._retryAttempt && !signal?.aborted && this._taskInbox?.size) this._flushTaskInbox();
 			const deliveryRequest = this._taskTools ? {} : undefined;
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
+				this.#recall?.origin?.project(projection, this._entryIdsByMessage);
 				const delivery = deliveryRequest && this._taskTools?.watch(projection, deliveryRequest);
 				if (previousPrepareRequest) {
+					this.#forgetLearning();
 					delivery?.observe([], false);
 					this._requestProvenance?.invalidate();
 				} else this._requestProvenance?.begin(projection, this._nativeResults, delivery);
@@ -2050,6 +2444,7 @@ export class AgentSession {
 	}
 
 	private async _emitAgentSettled(): Promise<void> {
+		this.#clearRecall();
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
 		this._isEmittingAgentSettled = true;
@@ -2163,6 +2558,7 @@ export class AgentSession {
 
 			if (event.message.role === "assistant") {
 				const assistantMsg = event.message as AssistantMessage;
+				if (assistantMsg.stopReason === "aborted") this.#forgetLearning();
 				this._lastAssistantMessage = assistantMsg;
 				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "length") {
 					this._overflowRecoveryAttempted = false;
@@ -2410,6 +2806,7 @@ export class AgentSession {
 		if (!this._movementLease) return this.abort();
 		const done = Promise.withResolvers<void>();
 		this._shutdownDrain = done.promise;
+		this.#forgetLearning();
 		this.#customIssuer?.rotate(false);
 		this.#customAgents?.dispose();
 		this.#customAgents = undefined;
@@ -3056,16 +3453,19 @@ export class AgentSession {
 		goal?: GoalRun,
 		userDirected = false,
 		directPrompt = false,
+		unaltered = false,
 	): Promise<void> {
 		this._assertRuntimeReady();
 		this._assertNoManualSidetask();
+		this.#forgetLearning();
 		this._foreground?.startRun(!!goal);
 		this._taskTools?.beginRun(this._foreground!.currentRunId);
 		const wrapRun =
 			userDirected &&
 			directPrompt &&
 			this.supportsDetachedSubagents &&
-			this.effectiveSubagentExecution.tasks.customAgents !== "off" &&
+			(this.effectiveSubagentExecution.tasks.nativeWrap ||
+				this.effectiveSubagentExecution.tasks.customAgents !== "off") &&
 			this.effectiveSubagentExecution.tasks.wrapAfterVerifiedTasks
 				? this._foreground?.currentRunId
 				: undefined;
@@ -3073,11 +3473,25 @@ export class AgentSession {
 		const priorLeaf = goal ? this.sessionManager.getLeafId() : null;
 		this._isAgentRunActive = true;
 		this._agentRunAbortRequested = false;
+		if (userDirected && directPrompt && unaltered && !goal && this.effectiveSubagentExecution.tasks.observeLearning)
+			this.#startLearning();
+		if (
+			userDirected &&
+			directPrompt &&
+			unaltered &&
+			!goal &&
+			trigger.messageType === "user" &&
+			!trigger.images?.length &&
+			this.effectiveSubagentExecution.tasks.recallLessons
+		)
+			this.#startRecall(trigger.prompt);
 		let messages: AgentMessage[];
 		try {
 			messages = await this._prepareRun(trigger);
 			if (this._movementLease) this._assertOpen();
 		} catch (error) {
+			this.#clearRecall();
+			this.#forgetLearning();
 			this._isAgentRunActive = false;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
@@ -3098,6 +3512,7 @@ export class AgentSession {
 		this._pendingToolNames.clear();
 		const tasks = this._taskTools;
 		let answer = false;
+		let completed = false;
 		if (userDirected) this._taskManager?.setRecoveryRun(this._foreground?.currentRunId);
 		try {
 			await this.agent.prompt(messages);
@@ -3152,7 +3567,11 @@ export class AgentSession {
 				)
 					break;
 				if (!extend && !(tasks?.hasRequirements && this.agent.hasQueuedMessages())) {
-					if (!goal || !response || !(await this._continueGoal(goal, priorLeaf, response))) break;
+					if (!goal || !response || !(await this._continueGoal(goal, priorLeaf, response))) {
+						if (this.#learning?.active && response?.stopReason === "stop")
+							completed = response.content.some((b) => b.type === "text" && b.text.trim().length > 0);
+						break;
+					}
 				}
 				if (this._agentRunAbortRequested || (goal?.signal.aborted && !this.agent.hasQueuedMessages())) break;
 				answer = false;
@@ -3190,10 +3609,13 @@ export class AgentSession {
 					answer && outcome.runId === wrapRun && outcome.outcome === "verified" && outcome.ids.length
 						? new Set(outcome.ids)
 						: undefined;
+				completed &&= outcome.outcome === "verified";
 				this._emit(outcome, true);
 				if (delivered && wrapRun) await this.#wrapVerifiedRun(wrapRun, delivered);
 				this.#wrapCandidate = undefined;
 			}
+			const reflection = this.#finishLearning(completed && !this._taskManager?.busy);
+			if (reflection) await reflection;
 			if (goal?.signal === this._goalController?.signal) this._goalController = undefined;
 			await this._emitAgentSettled();
 		}
@@ -3218,6 +3640,7 @@ export class AgentSession {
 		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
 		// which updates the live loadout instead. An explicit edit wins; otherwise the live
 		// loadout is authoritative, so a setActiveTools() call is not undone here.
+		if (result.messages.length || result.systemPromptOptions.forceSystemPrompt !== undefined) this.#forgetLearning();
 		const handlerEditedTools =
 			result.systemPromptOptions.selectedTools.length !== selectedToolsBefore.length ||
 			result.systemPromptOptions.selectedTools.some((name, index) => name !== selectedToolsBefore[index]);
@@ -3232,11 +3655,14 @@ export class AgentSession {
 			const normalized = await this._normalizePromptImages(trigger.images);
 			const text =
 				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
-			messages.push({
-				role: "user",
-				content: [{ type: "text", text }, ...normalized.images],
-				timestamp: Date.now(),
-			});
+			const block: TextContent = { type: "text", text };
+			const message: UserMessage = { role: "user", content: [block, ...normalized.images], timestamp: Date.now() };
+			messages.push(message);
+			if (this.#recall) {
+				if (result.messages.length || this._pendingNextTurnMessages.length || this._pendingCustomMessages.length)
+					this.#clearRecall();
+				else this.#recall.origin = new RecallOrigin(message, block);
+			}
 		}
 		// Inject any pending "nextTurn" messages as context alongside the starting message
 		messages.push(...this._pendingNextTurnMessages);
@@ -3441,15 +3867,33 @@ export class AgentSession {
 		const command = this.classifySubagentCommand(text);
 		if (command === "tasks") throw new Error("/tasks is local to the interactive UI. Use task APIs instead.");
 		if (command === "workflow") {
+			if (isPrivateInput(text)) {
+				const learning = directLearningCommand(text);
+				if (learning) {
+					const { ui } = this._manualCommandContext("learning", options);
+					if (learning === "reflect") {
+						const summary = this.getLastLearningSummary();
+						const message = summary ? renderLearningReflection(summary) : "No eligible learning observations.";
+						await ui.notify(message, "info");
+					} else {
+						await this.#runLearningControl(text, options, ui);
+					}
+					options?.preflightResult?.("handled");
+					return;
+				}
+				assertDirectWrap(text);
+			}
 			const name = shortcutCommand.exec(text)?.[1];
 			if (!isWorkflow(name)) throw new Error("Invalid workflow command.");
-			return this._runManualWorkflow(name, options, (lookup) => {
-				const { planWorkflow, runWorkflow, runSessionWrap } = loadWorkflows();
-				const args = text.trimStart().slice(name.length + 1);
-				if (name === "session-wrap") {
-					const input = args.trimStart();
-					const slug = /^\S*/u.exec(input)![0];
-					const notes = input.slice(slug.length).trimStart();
+			const args = text.trimStart().slice(name.length + 1);
+			if (name === "session-wrap") {
+				const input = args.trimStart();
+				const slug = /^\S*/u.exec(input)![0];
+				const notes = input.slice(slug.length).trimStart();
+				if (this.effectiveSubagentExecution.tasks.nativeWrap)
+					return this._runManualWorkflow(name, options, { slug, notes });
+				return this._runManualWorkflow(name, options, (lookup) => {
+					const { runSessionWrap } = loadWorkflows();
 					const receipts = this._manualWrapReceipts();
 					return async (runBatch, signal, canPublish) => {
 						try {
@@ -3465,11 +3909,20 @@ export class AgentSession {
 							});
 						} catch (error) {
 							// RPC has already received started. Report recipe refusal before settlement.
-							const message = error instanceof Error && !("code" in error) ? error.message : "Preflight failed";
+							const message =
+								error instanceof Error &&
+								["Supply session-wrap notes before continuing", "Session wrap no longer current"].includes(
+									error.message,
+								)
+									? error.message
+									: "Preflight failed";
 							return { ok: false, text: `/session-wrap: ${message}` };
 						}
 					};
-				}
+				});
+			}
+			return this._runManualWorkflow(name, options, (lookup) => {
+				const { planWorkflow, runWorkflow } = loadWorkflows();
 				const plan = planWorkflow(name, args, this._cwd, lookup);
 				return (batch) => runWorkflow(plan, batch);
 			});
@@ -3499,7 +3952,7 @@ export class AgentSession {
 				if (!this.supportsDetachedSubagents) throw new Error("Manual /agents run is unavailable in this host.");
 				return this._runManualResearch(task, "explicit", options, entry.id);
 			}
-			if (this._extensionRunner.getCommand("agents") || this.promptTemplates.some((item) => item.name === "agents"))
+			if (this._agentsCommandConflict())
 				throw new Error("/agents conflicts with an extension command or prompt template.");
 			const action = text.trim().slice("/agents".length).trim();
 			const command = /^(run|selected|fork)(?:\s|$)/u.exec(action)?.[1];
@@ -3514,38 +3967,7 @@ export class AgentSession {
 				return this._runManualResearch(match[2], mode, options, match[1]);
 			}
 			if (/^(model|thinking|reset)(?:\s|$)/u.test(action)) {
-				const generation = this.#customAgents;
-				const owner = this._ownerEpoch;
-				const edit = ++this._customEditEpoch;
-				this._customEditController ??= new AbortController();
-				const signal = options?.preflightSignal
-					? AbortSignal.any([this._customEditController.signal, options.preflightSignal])
-					: this._customEditController.signal;
-				await editCustomAgent(
-					action,
-					generation,
-					this._subagentAgentDir,
-					this._modelRuntime,
-					ui,
-					this._extensionMode,
-					signal,
-					() => {
-						this._assertRuntimeReady();
-						signal.throwIfAborted();
-						if (
-							generation !== this.#customAgents ||
-							owner !== this._ownerEpoch ||
-							edit !== this._customEditEpoch ||
-							ui !== this._extensionUIContext ||
-							this._extensionRunner.getCommand("agents") ||
-							this.promptTemplates.some((item) => item.name === "agents")
-						)
-							throw new Error("Stale /agents selection. Retry /agents.");
-						this._assertManualCommandIdle("agents");
-						const model = this.model;
-						return model && { model, thinkingLevel: this.thinkingLevel };
-					},
-				);
+				await this._editCustomRole(action, this.#customAgents, ui, options?.preflightSignal);
 				options?.preflightResult?.("handled");
 				return;
 			}
@@ -3695,6 +4117,7 @@ export class AgentSession {
 			goal,
 			trigger.messageType === "user" && options?.source !== "extension",
 			options?.expandPromptTemplates !== false && !options?.streamingBehavior,
+			trigger.messageType === "user" && trigger.prompt === text && trigger.images === options?.images,
 		);
 	}
 
@@ -3812,7 +4235,133 @@ export class AgentSession {
 		return this._executeRoleControl(name, action);
 	}
 
-	private async _executeRoleControl(name: SubagentProfileName, action: string): Promise<boolean> {
+	/** Local picker snapshot. Choosing one row consumes the snapshot, even on cancellation. */
+	listRolePreferences(): readonly RolePreferenceChoice[] {
+		this._assertRuntimeReady();
+		const ui = this._extensionUIContext;
+		if (!ui || !this._extensionRunner.hasUI() || ["worker", "print", "json"].includes(this.subagentHost)) return [];
+		const owner = this._ownerEpoch;
+		const session = this.sessionId;
+		const edit = this._customEditEpoch;
+		const registration = this._baseToolDefinitions;
+		const generation = this.#customAgents;
+		const available = (name: SubagentProfileName | "custom_agent") =>
+			!this._baseToolsOverride &&
+			this._isAllowedTool(name) &&
+			!this._disabledSubagents.has(name) &&
+			this._toolRegistry.has(name) &&
+			registration.has(name) &&
+			this.getToolDefinition(name) === registration.get(name) &&
+			(name !== "sidetask" || this.effectiveSubagentExecution.tasks.sidetask);
+		const check = (name: SubagentProfileName | "custom_agent", expected = edit) => {
+			this._assertRuntimeReady();
+			this._assertManualCommandIdle("settings");
+			if (
+				owner !== this._ownerEpoch ||
+				session !== this.sessionId ||
+				ui !== this._extensionUIContext ||
+				!this._extensionRunner.hasUI() ||
+				this._customEditEpoch !== expected ||
+				registration !== this._baseToolDefinitions ||
+				generation !== this.#customAgents ||
+				!available(name)
+			)
+				throw new Error("Stale role selection. Reopen /settings.");
+		};
+		const choices: RolePreferenceChoice[] = [];
+		for (const name of [...SUBAGENT_NAMES, "sidetask"] as const) {
+			if (!available(name)) continue;
+			for (const action of ["model", "globalmodel", "thinking"] as const) {
+				choices.push({
+					kind: "native",
+					name,
+					action,
+					choose: async () => {
+						check(name);
+						const current = ++this._customEditEpoch;
+						await this._executeRoleControl(name, action, () => check(name, current));
+					},
+				});
+			}
+		}
+		if (generation && available("custom_agent") && !this._agentsCommandConflict()) {
+			const { summaries } = generation.list();
+			for (const { id } of summaries) {
+				const entry = generation.lookup(id);
+				if (!entry) continue;
+				for (const action of ["model", "thinking"] as const) {
+					choices.push({
+						kind: "custom",
+						id,
+						action,
+						choose: async () => {
+							if (generation.lookup(id) !== entry)
+								throw new Error("Custom agent unavailable. Reopen /settings.");
+							check("custom_agent");
+							await this._editCustomRole({ setting: action, id }, generation, ui, undefined, (current) =>
+								check("custom_agent", current),
+							);
+						},
+					});
+				}
+			}
+			if (generation.summaries !== summaries) throw new Error("Custom agent catalog changed. Reopen /settings.");
+		}
+		return choices;
+	}
+
+	private _agentsCommandConflict(): boolean {
+		return (
+			!!this._extensionRunner.getCommand("agents") || this.promptTemplates.some((item) => item.name === "agents")
+		);
+	}
+
+	private async _editCustomRole(
+		action: string | CustomAgentEdit,
+		generation: CustomAgentGeneration,
+		ui: ExtensionUIContext,
+		preflightSignal?: AbortSignal,
+		checkSelection?: (current: number) => void,
+	): Promise<void> {
+		const owner = this._ownerEpoch;
+		const edit = ++this._customEditEpoch;
+		this._customEditController ??= new AbortController();
+		const signal = preflightSignal
+			? AbortSignal.any([this._customEditController.signal, preflightSignal])
+			: this._customEditController.signal;
+		const checkSession = () => {
+			this._assertRuntimeReady();
+			signal.throwIfAborted();
+			checkSelection?.(edit);
+			if (
+				generation !== this.#customAgents ||
+				owner !== this._ownerEpoch ||
+				edit !== this._customEditEpoch ||
+				ui !== this._extensionUIContext ||
+				this._agentsCommandConflict()
+			)
+				throw new Error("Stale /agents selection. Retry /agents.");
+			this._assertManualCommandIdle("agents");
+			const model = this.model;
+			return model && { model, thinkingLevel: this.thinkingLevel };
+		};
+		await editCustomAgent(
+			action,
+			generation,
+			this._subagentAgentDir,
+			this._modelRuntime,
+			ui,
+			this._extensionMode,
+			signal,
+			checkSession,
+		);
+	}
+
+	private async _executeRoleControl(
+		name: SubagentProfileName,
+		action: string,
+		checkSelection?: () => void,
+	): Promise<boolean> {
 		const notify = (message: string, level: "info" | "warning" = "info") =>
 			this._extensionUIContext?.notify(message, level);
 		if (name === "sidetask" && action === "config") {
@@ -3830,6 +4379,8 @@ export class AgentSession {
 		}
 		const setting = /^(model|globalmodel|thinking)(?:\s|$)/u.exec(action)?.[1];
 		if (setting) {
+			// A newer slash edit also supersedes any pending settings picker.
+			if (!checkSelection) this._customEditEpoch++;
 			const runner = this._extensionRunner;
 			const profile = { name, cwd: this._cwd, parentAgentDir: this._subagentAgentDir };
 			const argument = action.slice(setting.length).trim();
@@ -3841,16 +4392,18 @@ export class AgentSession {
 								profile,
 								argument,
 								ui && ((title, choices) => ui.select(title, choices)),
+								checkSelection,
 							)
 						: await configureSubagentModel(
 								profile,
 								argument,
 								setting === "globalmodel" ? "global" : "project",
 								ui && ((title, choices) => showSubagentModelPicker(title, choices, ui, this._extensionMode)),
+								checkSelection,
 							);
 				if (message) notify(message);
 			} catch (error) {
-				if (!runner.hasUI()) throw error;
+				if (checkSelection || !runner.hasUI()) throw error;
 				notify(error instanceof Error ? error.message : String(error), "warning");
 			}
 			return true;
@@ -3893,6 +4446,9 @@ export class AgentSession {
 			...this.promptTemplates.map(({ name }) => name),
 			...this._resourceLoader.getSkills().skills.map(({ name }) => `skill:${name}`),
 		];
+		for (const name of ["session-wrap", "learning"]) {
+			if (this.#customAgents?.claimsShortcut(name) || this._extensionRunner.getCommand(name)) names.push(name);
+		}
 		return new Set(names.map((name) => name.replace(/^\//, "").toLowerCase()));
 	}
 
@@ -3909,6 +4465,7 @@ export class AgentSession {
 
 	/** @internal Keep the legacy extension route, including its normal queue checks. */
 	classifySubagentCommand(text: string): "subagents" | "sidetask" | "tasks" | "agents" | "workflow" | undefined {
+		if (isPrivateInput(text)) return "workflow";
 		const effective = this.effectiveSubagentExecution;
 		if (effective.mode === "managed" && effective.tasks.customAgents !== "off" && agentsCommand.test(text))
 			return "agents";
@@ -3973,9 +4530,14 @@ export class AgentSession {
 		return expanded;
 	}
 
-	private _assertManualCommandIdle(command: string, settlingRun?: string): void {
+	private _assertManualCommandIdle(command: string, settlingRun?: string, owner?: AbortController): void {
 		if (
-			(settlingRun ? this.#wrapCandidate !== settlingRun || this.isCompacting : !this.isIdle) ||
+			this.isCompacting ||
+			(settlingRun
+				? this.#wrapCandidate !== settlingRun
+				: owner
+					? this._isAgentRunActive || this._manualSidetask !== owner
+					: !this.isIdle) ||
 			this._promptPreflightCount ||
 			this._queueInputsInFlight ||
 			this._goalController ||
@@ -4013,6 +4575,10 @@ export class AgentSession {
 		try {
 			if (!current()) throw new Error("Run changed");
 			const slug = `tasks-${createHash("sha256").update(runId).digest("hex").slice(0, 16)}`;
+			if (this.effectiveSubagentExecution.tasks.nativeWrap) {
+				await this._runManualWorkflow("session-wrap", undefined, { slug, delivered, current }, runId);
+				return;
+			}
 			await this._runManualWorkflow(
 				"session-wrap",
 				undefined,
@@ -4043,7 +4609,9 @@ export class AgentSession {
 			if (this._agentRunAbortRequested || this._shutdownDrain) return;
 			try {
 				await ui.notify(
-					"Automatic wrap skipped. Check /agents for retro and handoff and confirm /session-wrap is available before retrying when idle.",
+					this.effectiveSubagentExecution.tasks.nativeWrap
+						? "Automatic /session-wrap skipped. Check project trust, command conflicts and physical model; retry when idle."
+						: "Automatic wrap skipped. Check /agents for retro and handoff and confirm /session-wrap is available before retrying when idle.",
 					"warning",
 				);
 			} catch {
@@ -4073,34 +4641,327 @@ export class AgentSession {
 			});
 	}
 
-	private async _runManualWorkflow(
-		name: string,
-		options: PromptOptions | undefined,
-		plan: (
-			lookup: (key: string) => string | undefined,
-		) => (
-			batch: WorkflowBatch,
-			signal: AbortSignal,
-			canPublish: () => boolean,
-		) => Promise<{ ok: boolean; text: string }>,
-		settlingRun?: string,
-	): Promise<void> {
+	async #runLearningControl(text: string, options: PromptOptions | undefined, ui: ExtensionUIContext) {
+		const admitted = () => this._manualCommandContext("learning", options).ui === ui;
+		// A later show or correction during preflight must not redirect an earlier accept.
+		const reviews = text.startsWith("/learning accept ") ? new Map(this.#lessonReviews) : undefined;
+		const publish = async (host: LearningCommandHost) => {
+			const result = runLearningCommand(text, { ...host, reviews });
+			if (result.ok && text === "/learning revoke") {
+				this.#lessonReviews.clear();
+				this.#forgetLearning();
+			}
+			if (!host.current()) throw new Error("Private command no longer current.");
+			await ui.notify(result.message, result.ok ? "info" : "warning");
+			if (result.review && host.current()) rememberLessonReview(this.#lessonReviews, result);
+		};
+		const disclose = text === "/learning disclose";
+		if (!disclose && text !== "/learning silence" && text !== "/learning revoke")
+			return this.#withLearningHost(admitted, publish, options?.preflightSignal);
+
+		this.#disclosureController?.abort();
+		const store = new LessonStore(this._subagentAgentDir, this._cwd);
+		let project: ReturnType<LessonStore["readAuthority"]>;
+		try {
+			project = disclose ? store.read() : store.readAuthority();
+		} catch {
+			// Leave storage diagnostics and withdrawal handling to the local command.
+			return this.#withLearningHost(admitted, publish, options?.preflightSignal, store);
+		}
+		const grant = project.grantId;
+		if (grant) AgentSession.#pendingDisclosures.get(grant)?.abort();
+		if (!disclose || !grant) return this.#withLearningHost(admitted, publish, options?.preflightSignal, store);
+
+		const controller = new AbortController();
+		this.#disclosureController = controller;
+		AgentSession.#pendingDisclosures.set(grant, controller);
+		const signal = options?.preflightSignal
+			? AbortSignal.any([controller.signal, options.preflightSignal])
+			: controller.signal;
+		try {
+			const model = this.model;
+			const runtime = this.modelRuntime;
+			const provider = model && runtime.getProvider(model.provider);
+			const snapshot = model && structuredClone(model);
+			const context = this._resourceLoader.isContextEnabled?.() === true;
+			await this.#withLearningHost(
+				admitted,
+				async (host) => {
+					const eligible = () =>
+						host.saved &&
+						host.recallLessons === true &&
+						host.authorized() &&
+						store.trusted() &&
+						context &&
+						this._resourceLoader.isContextEnabled?.() === true &&
+						!!model &&
+						this.model === model &&
+						isDeepStrictEqual(model, snapshot) &&
+						runtime === this.modelRuntime &&
+						!!provider &&
+						runtime.getProvider(model.provider) === provider;
+					const permitted = () => {
+						if (!eligible()) return false;
+						const now = store.read();
+						return (
+							now.grantId === grant &&
+							now.consentRevision === project.consentRevision &&
+							isDeepStrictEqual(now.disclosure, project.disclosure)
+						);
+					};
+					if (!model || !permitted()) return publish(host);
+					// Display labels do not authorize destinations. Keep tagged and namespaced IDs intact.
+					const name = `${model.provider}/${model.id}`;
+					const label =
+						/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{1,191}$/.test(name) && !name.includes("://")
+							? name
+							: "selected physical model";
+					const binding = await runtime.learningDisclosure(model, undefined, signal);
+					if (!binding || !permitted()) return publish(host);
+					const savedRecall = async () => {
+						const saved = await this.settingsManager.preflightSubagentExecution();
+						return saved.mode === "managed" && saved.tasks.recallLessons;
+					};
+					if (!(await savedRecall()) || !permitted()) return publish(host);
+					const verified = await runtime.learningDisclosure(model, binding.salt, signal);
+					if (!isDeepStrictEqual(binding, verified) || !(await savedRecall()) || !permitted())
+						return publish(host);
+					return publish({
+						...host,
+						authorized: eligible,
+						disclosure: {
+							binding,
+							grant,
+							previous: project.disclosure?.salt,
+							consentRevision: project.consentRevision,
+							label,
+						},
+					});
+				},
+				signal,
+				store,
+			);
+		} catch {
+			throw new Error("Private disclosure unavailable. Check /learning status and retry with a verified account.");
+		} finally {
+			if (AgentSession.#pendingDisclosures.get(grant) === controller) AgentSession.#pendingDisclosures.delete(grant);
+			if (this.#disclosureController === controller) this.#disclosureController = undefined;
+		}
+	}
+
+	async #withLearningHost<T>(
+		admitted: () => boolean,
+		run: (host: LearningCommandHost, preferences?: SubagentExecutionSnapshot) => T,
+		signal?: AbortSignal,
+		pinnedStore?: LessonStore,
+	): Promise<T> {
+		const manager = this._taskManager;
+		const owner = this._ownerEpoch;
+		const ui = this._extensionUIContext;
+		const cwd = this._cwd;
+		const effective = this.effectiveSubagentExecution;
+		const saved = this.sessionManager.isPersisted();
+		// abort() invalidates outstanding local changes, including RPC requests without a preflight signal.
+		const edit = this._customEditEpoch;
+		const current = () => {
+			this._assertRuntimeReady();
+			return (
+				edit === this._customEditEpoch &&
+				!signal?.aborted &&
+				!!manager &&
+				manager === this._taskManager &&
+				manager.owner.sessionId === this.sessionId &&
+				owner === this._ownerEpoch &&
+				cwd === this._cwd &&
+				ui === this._extensionUIContext &&
+				effective === this.effectiveSubagentExecution &&
+				saved === this.sessionManager.isPersisted() &&
+				admitted()
+			);
+		};
+		const stale = "Private command unavailable. Retry in the current idle session.";
+		if (!current()) throw new Error(stale);
+		const store = pinnedStore ?? new LessonStore(this._subagentAgentDir, cwd);
+		const trust = this.settingsManager.projectTrustSignal;
+		const request = this.#authorizeCustomAgentProject;
+		const project =
+			request && loadCustomGeneration().authorize(cwd, request, () => this.settingsManager.isProjectTrusted());
+		const unsubscribe = project?.subscribe?.();
+		try {
+			// Failed or disabled saved settings cannot enable new learning. Local review and withdrawal remain available.
+			const preferences = await this.settingsManager.preflightSubagentExecution().catch(() => undefined);
+			const tasks = preferences?.mode === "managed" ? preferences.tasks : undefined;
+			if (!current()) throw new Error(stale);
+			return await run(
+				{
+					store,
+					saved,
+					captureLessons: effective.tasks.captureLessons && tasks?.captureLessons,
+					recallLessons: effective.tasks.recallLessons && tasks?.recallLessons,
+					current,
+					authorized: () => !!project?.current() && !trust.aborted && current(),
+					last: this.#learning?.grantId ? this.getLastLearningSummary()?.match : undefined,
+					lastGrant: this.#learning?.grantId,
+				},
+				preferences,
+			);
+		} finally {
+			unsubscribe?.();
+		}
+	}
+
+	private _manualCommandContext(name: string, options?: PromptOptions, settlingRun?: string) {
 		if (options?.streamingBehavior || options?.expandPromptTemplates === false || options?.source === "extension")
 			throw new Error(`Cannot queue or expand /${name}. Submit it directly when idle.`);
 		if (options?.images?.length) throw new Error(`/${name} accepts text only.`);
+		if (name === "session-wrap") {
+			const { mode, tasks } = this.effectiveSubagentExecution;
+			if (mode !== "managed" || (!tasks.nativeWrap && tasks.customAgents === "off"))
+				throw new Error("Custom /session-wrap is disabled.");
+		}
+		if (name === "learning" && this.effectiveSubagentExecution.mode !== "managed")
+			throw new Error("Manual /learning requires managed mode.");
 		this._assertNoManualSidetask();
 		this._assertManualCommandIdle(name, settlingRun);
-		const generation = this.#customAgents;
-		const issuer = this.#customIssuer;
 		const ui = this._extensionUIContext;
-		if (!this.supportsDetachedSubagents || !generation || !issuer || this._baseToolsOverride || !ui?.notify)
+		if (!this.supportsDetachedSubagents || this._baseToolsOverride || !ui?.notify)
 			throw new Error(`Manual /${name} unavailable in this host.`);
 		if (!this._shortcutResourcesReady) throw new Error("Wait for command discovery before using workflows.");
 		const owners = this._shortcutOwners();
 		if (owners.has(name)) throw new Error(`/${name} conflicts with an existing command.`);
+		return { ui, owners };
+	}
+
+	private async _runManualWorkflow(
+		name: string,
+		options: PromptOptions | undefined,
+		plan:
+			| { slug: string; notes?: string; delivered?: ReadonlySet<string>; current?: () => boolean }
+			| ((
+					lookup: (key: string) => string | undefined,
+			  ) => (
+					batch: WorkflowBatch,
+					signal: AbortSignal,
+					canPublish: () => boolean,
+			  ) => Promise<{ ok: boolean; text: string }>),
+		settlingRun?: string,
+	): Promise<void> {
+		const { ui, owners } = this._manualCommandContext(name, options, settlingRun);
+		const generation = this.#customAgents;
+		const issuer = this.#customIssuer;
 		this._assertManualUsage(name);
 		const model = this.model;
 		if (!model) throw new Error(formatNoModelSelectedMessage());
+		const controller = new AbortController();
+		const signal = options?.preflightSignal
+			? AbortSignal.any([controller.signal, options.preflightSignal])
+			: controller.signal;
+		const run = (execute: () => Promise<{ ok: boolean; text: string }>) =>
+			this._executeManualWorkflow(name, options, settlingRun, controller, signal, ui, execute);
+		if (typeof plan !== "function") {
+			const receipts = this._manualWrapReceipts(plan.delivered);
+			const cwd = this._cwd;
+			const session = this.sessionId;
+			const manager = this._taskManager;
+			const trust = this.settingsManager.projectTrustSignal;
+			const project =
+				this.#authorizeCustomAgentProject &&
+				loadCustomGeneration().authorize(cwd, this.#authorizeCustomAgentProject, () =>
+					this.settingsManager.isProjectTrusted(),
+				);
+			if (!project?.current() || trust.aborted) throw new Error("Native /session-wrap requires project trust.");
+			const runtime = this._modelRuntime;
+			const { provider, id, api, baseUrl } = model;
+			const physical = runtime.getPhysicalModel(provider, id);
+			const destination = runtime.getProvider(provider);
+			const matches = (candidate: typeof physical) =>
+				candidate?.provider === provider &&
+				candidate.id === id &&
+				candidate.api === api &&
+				candidate.baseUrl === baseUrl;
+			if (isVirtualModel(model) || !physical || !matches(physical) || !destination)
+				throw new Error("Select a physical model before native /session-wrap.");
+			return run(async () => {
+				const bounded = AbortSignal.any([signal, project.signal, trust, AbortSignal.timeout(90_000)]);
+				const current = () => {
+					this._assertManualCommandIdle(name, settlingRun, controller);
+					this._manualWrapReceipts(plan.delivered);
+					return (
+						project.current() &&
+						!bounded.aborted &&
+						!this._shutdownDrain &&
+						this._reloadState === "ready" &&
+						this._manualSidetask === controller &&
+						this._extensionUIContext === ui &&
+						this._cwd === cwd &&
+						this.sessionId === session &&
+						this._taskManager === manager &&
+						this._shortcutResourcesReady &&
+						!this._shortcutOwners().has(name) &&
+						!this.agent.hasQueuedMessages() &&
+						!this._pendingNextTurnMessages.length &&
+						(plan.current?.() ?? true) &&
+						this.model === model &&
+						matches(model) &&
+						matches(physical) &&
+						matches(runtime.getPhysicalModel(provider, id)) &&
+						runtime.getProvider(provider) === destination
+					);
+				};
+				let unsubscribe: (() => void) | undefined;
+				let reason =
+					"Use a lowercase hyphenated slug and supply up to 12000 characters of notes or completed task receipts. Check destination paths.";
+				try {
+					unsubscribe = project.subscribe?.();
+					return await loadWorkflows().runNativeWrap({
+						cwd,
+						slug: plan.slug,
+						notes: plan.notes,
+						receipts: plan.notes ? undefined : receipts,
+						signal: bounded,
+						canPublish: current,
+						reflect: async (context) => {
+							reason = "Check provider access, selected physical model and command ownership before retrying.";
+							let dispatched = false;
+							// Use completeSimple's stream directly so auth cannot silently change the destination.
+							const stream = runtime.streamSimple(
+								physical,
+								context,
+								{
+									signal: bounded,
+									timeoutMs: 90_000,
+									maxRetries: 0,
+									maxTokens: Math.min(2048, physical.maxTokens),
+								},
+								undefined,
+								(prepared, route) => {
+									if (!current() || route !== destination || !matches(prepared))
+										throw new Error("Route changed");
+									dispatched = true;
+								},
+							);
+							const response = await stream.result();
+							if (!dispatched) throw new Error("Dispatch refused");
+							reason = "Check provider output and retry with shorter notes when idle.";
+							this._appendUsage({ kind: "session-wrap", provider, model: id, usage: response.usage });
+							if (response.stopReason !== "stop" || response.content.some((block) => block.type === "toolCall"))
+								throw new Error("Incomplete reflection");
+							return response.content
+								.filter((block) => block.type === "text")
+								.map((block) => block.text)
+								.join("");
+						},
+					});
+				} catch {
+					if (bounded.aborted || !project.current())
+						reason = "Cancelled or timed out. Check project trust before retrying.";
+					return { ok: false, text: `/session-wrap: ${reason}` };
+				} finally {
+					unsubscribe?.();
+				}
+			});
+		}
+		if (!generation || !issuer) throw new Error(`Manual /${name} unavailable in this host.`);
 		const registered = this._taskTools;
 		const tools = registered ?? this._createTaskTools();
 		const native = this._customNativeCallable().filter((tool) => !this._excludedTools?.(tool));
@@ -4114,10 +4975,6 @@ export class AgentSession {
 			aliases.set(entry.id, key);
 			return entry.id;
 		});
-		const controller = new AbortController();
-		const signal = options?.preflightSignal
-			? AbortSignal.any([controller.signal, options.preflightSignal])
-			: controller.signal;
 		const route = { model, thinkingLevel: this.thinkingLevel };
 		const authorities: (() => boolean)[] = [];
 		const issue: ManualIssueFactory = (id, assignment) => {
@@ -4150,17 +5007,7 @@ export class AgentSession {
 			authorities.push(authority.active);
 			return { assistant, issue: authority };
 		};
-		this._customEditEpoch++;
-		this._manualSidetask = controller;
-		this.#manualWorkflow = name;
-		let started = false;
-		try {
-			signal.throwIfAborted();
-			if (!settlingRun) this._foreground?.startRun(false);
-			if (options?.source === "rpc" && options.preflightResult) {
-				options.preflightResult("started");
-				started = true;
-			}
+		return run(() => {
 			const batch: WorkflowBatch = (jobs) =>
 				tools.runManualGroup(jobs, signal, issue, (status) => {
 					if (name === "session-wrap") this.#wrapTasks.add(status.id);
@@ -4169,11 +5016,41 @@ export class AgentSession {
 					ui.notify(`/${name} [${status.id}] ${status.state}${detail}`, "info");
 				});
 			// One role can finish before a sibling drains. Recheck even the finished role before publishing.
-			const result = await execute(
+			return execute(
 				batch,
 				signal,
 				() => !this._shutdownDrain && !this._taskManager?.busy && authorities.every((active) => active()),
 			);
+		});
+	}
+
+	private async _executeManualWorkflow(
+		name: string,
+		options: PromptOptions | undefined,
+		settlingRun: string | undefined,
+		controller: AbortController,
+		signal: AbortSignal,
+		ui: ExtensionUIContext,
+		execute: () => Promise<{ ok: boolean; text: string }>,
+	): Promise<void> {
+		// A project authorizer may have re-entered the session during admission.
+		this._assertNoManualSidetask();
+		this._assertManualCommandIdle(name, settlingRun);
+		this._customEditEpoch++;
+		this._manualSidetask = controller;
+		this.#manualWorkflow = name;
+		let started = false;
+		try {
+			signal.throwIfAborted();
+			if (!settlingRun) {
+				this.#forgetLearning();
+				this._foreground?.startRun(false);
+			}
+			if (options?.source === "rpc" && options.preflightResult) {
+				options.preflightResult("started");
+				started = true;
+			}
+			const result = await execute();
 			const text = result.text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (ch) => (ch === "\n" ? ch : " "));
 			await ui.notify(text, result.ok ? "info" : "error");
 			signal.throwIfAborted();
@@ -4287,6 +5164,7 @@ export class AgentSession {
 				await ui.notify(warning, "info");
 				signal.throwIfAborted();
 			}
+			this.#forgetLearning();
 			this._foreground?.startRun(false);
 			// RPC waits only for foreground ownership, not hooks or the worker's execution deadline.
 			if (options?.source === "rpc" && options.preflightResult) {
@@ -4327,15 +5205,7 @@ export class AgentSession {
 	}
 
 	/** @internal Read verified preferences or save a single control without changing this generation. */
-	async subagentExecutionStatus(
-		change?:
-			| SubagentExecutionSnapshot["mode"]
-			| number
-			| boolean
-			| { backgroundExecution: boolean }
-			| { contextForking: boolean }
-			| { customAgents: SubagentExecutionSnapshot["tasks"]["customAgents"] },
-	) {
+	async subagentExecutionStatus(change?: SubagentExecutionChange) {
 		if (this.subagentHost === "worker") throw new Error("Subagent preferences belong to the parent session.");
 		const effective = this.effectiveSubagentExecution;
 		let saved: SubagentExecutionSnapshot;
@@ -4348,22 +5218,7 @@ export class AgentSession {
 				);
 			const gate = this.beginOwnerTransition("settings");
 			try {
-				saved = await this.settingsManager.saveSubagentExecution(
-					typeof change === "object"
-						? {
-								subagentTasks:
-									"customAgents" in change
-										? { customAgents: change.customAgents }
-										: "contextForking" in change
-											? { contextForking: change.contextForking }
-											: { backgroundExecution: change.backgroundExecution },
-							}
-						: typeof change === "boolean"
-							? { subagentTasks: { sidetask: change } }
-							: typeof change === "number"
-								? { subagentTasks: { maxConcurrentTasks: change } }
-								: { subagentExecutionMode: change },
-				);
+				saved = await this.settingsManager.saveSubagentExecution(subagentExecutionPatch(change));
 			} finally {
 				gate?.release();
 			}
@@ -4372,23 +5227,52 @@ export class AgentSession {
 			(effective.mode === "managed" && effective.tasks.customAgents !== "off") ||
 			(saved.mode === "managed" && saved.tasks.customAgents !== "off");
 		const showWrap = effective.tasks.wrapAfterVerifiedTasks || saved.tasks.wrapAfterVerifiedTasks;
-		const describe = ({ mode, tasks }: SubagentExecutionSnapshot) =>
-			mode === "legacy"
-				? "legacy"
-				: `managed (limit ${tasks.maxConcurrentTasks}, sidetask ${tasks.sidetask ? "on" : "off"}, background ${tasks.backgroundExecution ? "on" : "off"}${tasks.contextForking ? ", context forking on" : ""}${showCustom ? `, custom agents ${tasks.customAgents}` : ""}${showWrap ? `, automatic wrap ${tasks.wrapAfterVerifiedTasks ? "on" : "off"}` : ""})`;
-		const reload =
-			describe(effective) === describe(saved) ? "No /reload required." : "Run /reload or restart to apply.";
+		const flags = [
+			"nativeWrap",
+			"observeLearning",
+			"reflectAfterRecheck",
+			"captureLessons",
+			"recallLessons",
+		] as const;
+		const showFlags = flags.some((key) => effective.tasks[key] !== undefined || saved.tasks[key] !== undefined);
+		const describe = ({ mode, tasks }: SubagentExecutionSnapshot) => {
+			if (mode === "legacy") return "legacy";
+			const details = [
+				`limit ${tasks.maxConcurrentTasks}`,
+				`sidetask ${tasks.sidetask ? "on" : "off"}`,
+				`background ${tasks.backgroundExecution ? "on" : "off"}`,
+			];
+			if (tasks.contextForking) details.push("context forking on");
+			if (showCustom) details.push(`custom agents ${tasks.customAgents}`);
+			if (showWrap) details.push(`automatic wrap ${tasks.wrapAfterVerifiedTasks ? "on" : "off"}`);
+			if (showFlags || showCustom || showWrap) {
+				const route = tasks.nativeWrap ? "native" : tasks.customAgents !== "off" ? "custom" : "off";
+				details.push(`wrap route ${route}`);
+			}
+			if (showFlags) {
+				for (const key of flags) details.push(`${key} ${tasks[key] ? "on" : "off"}`);
+			}
+			return `managed (${details.join(", ")})`;
+		};
+		const effectiveDescription = describe(effective);
+		const savedDescription = describe(saved);
+		const reloadRequired = effectiveDescription !== savedDescription;
+		const reload = reloadRequired ? "Run /reload or restart to apply." : "No /reload required.";
 		const collision = this._extensionRunner.getCommand("subagents")
 			? " /subagents conflicts with an extension. Use /settings."
 			: "";
 		return {
 			mode: saved.mode,
+			...subagentFeatureFlags(saved.tasks),
+			effectiveMode: effective.mode,
+			effectiveFlags: subagentFeatureFlags(effective.tasks),
+			reloadRequired,
 			customAgents: effective.mode === "managed" ? saved.tasks.customAgents : undefined,
 			sidetask: effective.mode === "managed" ? saved.tasks.sidetask : undefined,
 			backgroundExecution: effective.mode === "managed" ? saved.tasks.backgroundExecution : undefined,
 			contextForking: effective.mode === "managed" ? saved.tasks.contextForking : undefined,
 			maxConcurrentTasks: effective.mode === "managed" ? saved.tasks.maxConcurrentTasks : undefined,
-			message: `Subagent execution: effective ${describe(effective)}, saved ${describe(saved)}. ${reload}${collision}`,
+			message: `Subagent execution: effective ${effectiveDescription}, saved ${savedDescription}. ${reload}${collision}`,
 		};
 	}
 
@@ -4599,7 +5483,7 @@ export class AgentSession {
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
 		const command = this._extensionRunner.getCommand(commandName);
 		const subagent = parseSubagentCommand(text);
-		if (subagent && this._baseToolDefinitions.has(subagent.name)) {
+		if (subagent && (this._baseToolDefinitions.has(subagent.name) || this._unloadedSubagents.has(subagent.name))) {
 			throw new Error(`Subagent command "/${subagent.name}" cannot be queued. Use prompt() instead.`);
 		}
 
@@ -4638,6 +5522,7 @@ export class AgentSession {
 			details: message.details,
 			timestamp: Date.now(),
 		} satisfies CustomMessage<T>;
+		this.#forgetLearning();
 		if (options?.deliverAs === "nextTurn") {
 			this._pendingNextTurnMessages.push(appMessage);
 		} else if (this.isStreaming && options?.triggerTurn !== false) {
@@ -4768,6 +5653,8 @@ export class AgentSession {
 	 * Abort current operation and wait for agent to become idle.
 	 */
 	async abort(): Promise<void> {
+		this.#disclosureController?.abort();
+		this.#forgetLearning();
 		this._customEditEpoch++;
 		this._customEditController?.abort();
 		this._customEditController = undefined;
@@ -6224,6 +7111,41 @@ export class AgentSession {
 		];
 	}
 
+	#observeNativeTool(name: "bash" | "write" | "edit", prefixed: boolean): void {
+		const tool = this._baseToolDefinitions.get(name)!;
+		const { execute } = tool;
+		tool.execute = async (id, args, signal, ...rest) => {
+			const active = this.#currentLearning()?.active;
+			const input = args as object;
+			if (!active || active.calls.get(input) !== name) return execute.call(tool, id, args, signal, ...rest);
+			active.calls.delete(input);
+			if (prefixed || this.getToolDefinition(name) !== tool) {
+				this.#forgetLearning();
+				return execute.call(tool, id, args, signal, ...rest);
+			}
+			const finish = active.run.begin(
+				name === "bash" ? { tool: name, command: (input as BashToolInput).command } : { tool: name },
+			);
+			try {
+				const result = await execute.call(tool, id, args, signal, ...rest);
+				finish(result.isError ? "failure" : "success");
+				return result;
+			} catch (error) {
+				// Only a normal nonzero shell exit establishes a failed check. Never infer one from output.
+				if (name !== "bash") finish("failure");
+				else if (
+					error instanceof Error &&
+					/(?:^|\n)Command timed out after [\d.]+ seconds(?:\..*)?$/u.test(error.message)
+				)
+					finish("timeout");
+				else finish("unknown");
+				throw error;
+			} finally {
+				if (signal?.aborted) this.#forgetLearning();
+			}
+		};
+	}
+
 	private _buildRuntime(options: {
 		candidate?: SubagentExecutionSnapshot;
 		activeToolNames?: string[];
@@ -6260,11 +7182,20 @@ export class AgentSession {
 		if (!this.settingsManager.getUseReadSubagent()) this._unloadedSubagents.add("readsubagent");
 		if (!this.settingsManager.getUseVettingAgents()) this._unloadedSubagents.add("vettingagents");
 		if (!this.settingsManager.getUseImplementationSubagent()) this._unloadedSubagents.add("implementationsubagent");
+		if (!this.settingsManager.getUseDebuggerSubagent()) this._unloadedSubagents.add("debuggersubagent");
+		if (!this.settingsManager.getUseVisualCritic()) this._unloadedSubagents.add("visual-critic");
 		for (const name of this._unloadedSubagents) this._pendingToolNames.delete(name);
 		if (!this._baseToolsOverride) {
 			const allowImplementationDebugging =
-				this._isAllowedTool("implementationsubagent") && this.settingsManager.getAllowImplementationDebugging();
+				this._isAllowedTool("implementationsubagent") &&
+				!this._unloadedSubagents.has("debuggersubagent") &&
+				this.settingsManager.getAllowImplementationDebugging();
 			this._foreground = this._taskManager ? createForegroundDispatch() : undefined;
+			if (this._foreground && this.supportsDetachedSubagents && candidate.tasks.observeLearning) {
+				this.#observeNativeTool("bash", !!shellCommandPrefix);
+				this.#observeNativeTool("edit", false);
+				this.#observeNativeTool("write", false);
+			}
 			this.#specialistDispatch = this.#specialistDelegation ? createForegroundDispatch() : undefined;
 			this.agent.isolateToolCalls = !!(this._foreground || this.#specialistDispatch);
 			const environment = (): ChildEnvironment => ({
@@ -6382,6 +7313,7 @@ export class AgentSession {
 		}
 		const finish = this._taskManager.fence();
 		this._transitioning = true;
+		this.#forgetLearning();
 		let held = true;
 		return {
 			drain: async () => {
@@ -6706,6 +7638,7 @@ export class AgentSession {
 	): Promise<BashResult> {
 		this._assertNoManualSidetask();
 		const abortController = new AbortController();
+		this.#forgetLearning();
 		this._bashAbortControllers.add(abortController);
 
 		// Apply command prefix if configured (e.g., "shopt -s expand_aliases" for alias support)

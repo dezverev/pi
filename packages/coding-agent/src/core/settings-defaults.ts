@@ -36,6 +36,8 @@ export const SETTINGS_DEFAULTS = {
 	useReadSubagent: true,
 	useVettingAgents: true,
 	useImplementationSubagent: true,
+	useDebuggerSubagent: true,
+	useVisualCritic: true,
 	subagentExecutionMode: "legacy",
 	subagentTasks: {
 		sidetask: false,

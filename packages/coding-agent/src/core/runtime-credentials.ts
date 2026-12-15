@@ -1,5 +1,7 @@
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 
+import { AuthStorage } from "./auth-storage.ts";
+
 /** Async credential store overlay for non-persistent runtime API keys. */
 export class RuntimeCredentials implements CredentialStore {
 	private readonly store: CredentialStore;
@@ -21,6 +23,12 @@ export class RuntimeCredentials implements CredentialStore {
 
 	hasRuntimeApiKey(providerId: string): boolean {
 		return this.overrides.has(providerId);
+	}
+
+	async readLiteral(providerId: string, signal: AbortSignal) {
+		if (this.overrides.has(providerId)) return;
+		const literal = await AuthStorage.readLiteral(this.store, providerId, signal);
+		return this.overrides.has(providerId) || signal.aborted ? undefined : literal;
 	}
 
 	async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {

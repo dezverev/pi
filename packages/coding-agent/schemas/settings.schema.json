@@ -515,6 +515,16 @@
       "description": "Load implementationsubagent at startup and on /reload. Agent-directory setting only.",
       "default": true
     },
+    "useDebuggerSubagent": {
+      "type": "boolean",
+      "description": "Load debuggersubagent at startup and on /reload. Agent-directory setting only.",
+      "default": true
+    },
+    "useVisualCritic": {
+      "type": "boolean",
+      "description": "Load visual-critic at startup and on /reload. Agent-directory setting only.",
+      "default": true
+    },
     "subagentExecutionMode": {
       "anyOf": [
         {
@@ -554,6 +564,31 @@
           "type": "boolean",
           "description": "Request a session wrap after verified runs with required detached tasks.",
           "default": false
+        },
+        "nativeWrap": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use native /session-wrap. Sends explicit notes to the selected model once and writes two project documents. No custom agents required."
+        },
+        "observeLearning": {
+          "type": "boolean",
+          "default": false,
+          "description": "Keep bounded native check and file-change outcomes for local /learning reflect."
+        },
+        "reflectAfterRecheck": {
+          "type": "boolean",
+          "default": false,
+          "description": "With observeLearning, reflect locally after a failed check, successful edit and matched recheck."
+        },
+        "captureLessons": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow saved sessions to capture candidates in the project's .zzpi/learning/lessons.json after explicit trust and /learning grant."
+        },
+        "recallLessons": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow relevant approved lessons in a verified root request after separate /learning disclose consent. Adds input tokens."
         },
         "customAgents": {
           "anyOf": [
@@ -597,7 +632,7 @@
     },
     "allowImplementationDebugging": {
       "type": "boolean",
-      "description": "Allow the implementation agent to debug failures. Agent-directory setting only.",
+      "description": "Allow the implementation agent to debug failures when useDebuggerSubagent is enabled. Agent-directory setting only.",
       "default": false
     },
     "defaultTools": {

@@ -373,6 +373,18 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.useImplementationSubagent,
 			}),
 		),
+		useDebuggerSubagent: Type.Optional(
+			Type.Boolean({
+				description: "Load debuggersubagent at startup and on /reload. Agent-directory setting only.",
+				default: SETTINGS_DEFAULTS.useDebuggerSubagent,
+			}),
+		),
+		useVisualCritic: Type.Optional(
+			Type.Boolean({
+				description: "Load visual-critic at startup and on /reload. Agent-directory setting only.",
+				default: SETTINGS_DEFAULTS.useVisualCritic,
+			}),
+		),
 		subagentExecutionMode: Type.Optional(
 			Type.Union([Type.Literal("legacy"), Type.Literal("managed")], {
 				description: "Subagent execution mode. Agent-directory setting only.",
@@ -400,6 +412,40 @@ export const SettingsSchema = Type.Object(
 							default: false,
 						}),
 					),
+					nativeWrap: Type.Optional(
+						Type.Boolean({
+							default: false,
+							description:
+								"Use native /session-wrap. Sends explicit notes to the selected model once and writes two project documents. No custom agents required.",
+						}),
+					),
+					observeLearning: Type.Optional(
+						Type.Boolean({
+							default: false,
+							description: "Keep bounded native check and file-change outcomes for local /learning reflect.",
+						}),
+					),
+					reflectAfterRecheck: Type.Optional(
+						Type.Boolean({
+							default: false,
+							description:
+								"With observeLearning, reflect locally after a failed check, successful edit and matched recheck.",
+						}),
+					),
+					captureLessons: Type.Optional(
+						Type.Boolean({
+							default: false,
+							description:
+								"Allow saved sessions to capture candidates in the project's .zzpi/learning/lessons.json after explicit trust and /learning grant.",
+						}),
+					),
+					recallLessons: Type.Optional(
+						Type.Boolean({
+							default: false,
+							description:
+								"Allow relevant approved lessons in a verified root request after separate /learning disclose consent. Adds input tokens.",
+						}),
+					),
 					customAgents: Type.Optional(
 						Type.Union([Type.Literal("off"), Type.Literal("global"), Type.Literal("global-and-project")], {
 							description:
@@ -419,7 +465,8 @@ export const SettingsSchema = Type.Object(
 		),
 		allowImplementationDebugging: Type.Optional(
 			Type.Boolean({
-				description: "Allow the implementation agent to debug failures. Agent-directory setting only.",
+				description:
+					"Allow the implementation agent to debug failures when useDebuggerSubagent is enabled. Agent-directory setting only.",
 				default: SETTINGS_DEFAULTS.allowImplementationDebugging,
 			}),
 		),

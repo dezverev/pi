@@ -7,6 +7,8 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
+import type { ContextEditableContent } from "./session-manager.ts";
+import { isPrivateInput } from "./subagents/private-input.ts";
 
 export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
 
@@ -146,6 +148,13 @@ export function createCustomMessage(
 	};
 }
 
+/** A legacy or imported transcript may predate the private command reservation. */
+export function privateUserContent(content: ContextEditableContent): boolean {
+	if (typeof content === "string") return isPrivateInput(content);
+	const parts = content.filter((part) => part.type === "text").map((part) => part.text);
+	return parts.some(isPrivateInput) || (parts.length > 1 && isPrivateInput(parts.join("")));
+}
+
 /**
  * Transform AgentMessages (including custom types) to LLM-compatible Messages.
  *
@@ -190,8 +199,9 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 						],
 						timestamp: m.timestamp,
 					};
-				case "system":
 				case "user":
+					return privateUserContent(m.content) ? undefined : m;
+				case "system":
 				case "assistant":
 				case "toolResult":
 					return m;

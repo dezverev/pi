@@ -1,15 +1,18 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { type Api, InMemoryModelsStore, type Model, type ModelsStoreEntry } from "@earendil-works/pi-ai";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/compat";
 import { createCodemodeExtension } from "../../extensions/codemode/index.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { loadMcpConfig } from "../../extensions/mcp/config.ts";
 import { createMcpExtension } from "../../extensions/mcp/index.ts";
 import { McpOAuthCredentialStore } from "../../extensions/mcp/oauth.ts";
+import { getFileRevision } from "../../utils/paths.ts";
+import { stripBom } from "../../utils/text.ts";
 import { createAgentSessionServices } from "../agent-session-services.ts";
-import { FileAuthStorageBackend } from "../auth-storage.ts";
+import { FileAuthStorageBackend, ReadOnlyAuthStorage } from "../auth-storage.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../defaults.ts";
 import { createExtensionRuntime } from "../extensions/loader.ts";
 import { createToolNameMatcher } from "../mcp-servers.ts";
@@ -19,7 +22,7 @@ import type { ResourceLoader } from "../resource-loader.ts";
 import { applyToolModifiers, SettingsManager } from "../settings-manager.ts";
 import { isVirtualModel } from "../virtual-models.ts";
 import type { SubagentName, SubagentProfileName } from "./names.ts";
-import { readProjectSubagentModel, writeProjectSubagentModel } from "./project-model.ts";
+import { projectSubagentModelRevision, readProjectSubagentModel, writeProjectSubagentModel } from "./project-model.ts";
 
 interface ProfileOptions {
 	name: SubagentProfileName;
@@ -53,31 +56,93 @@ export function describeSubagentProfile({ name, cwd, parentAgentDir }: SubagentP
 	return `${name} config: ${join(agentDir, "settings.json")} · model: ${model} · scope: ${scope} · thinking: ${settings.getDefaultThinkingLevel() ?? `default (${DEFAULT_THINKING_LEVEL})`}`;
 }
 
+function pickerSources(options: RoleOptions, scope: SubagentModelScope) {
+	const dir = profileDir(options);
+	const profile = statSync(dir, { bigint: true, throwIfNoEntry: false });
+	const authPath = profileFile(dir, options.parentAgentDir, "auth.json");
+	const modelsPath = profileFile(dir, options.parentAgentDir, "models.json");
+	const cachePath = join(dirname(modelsPath), "models-store.json");
+	const settingsPath = join(dir, "settings.json");
+	return {
+		authPath,
+		modelsPath,
+		cachePath,
+		settingsPath,
+		profile: profile && [profile.dev, profile.ino, profile.birthtimeNs],
+		revisions: [authPath, modelsPath, cachePath, settingsPath].map(getFileRevision),
+		project: scope === "project" ? projectSubagentModelRevision(options.cwd, options.name) : undefined,
+	};
+}
+
+async function pickerRuntime(sources: ReturnType<typeof pickerSources>, signal?: AbortSignal) {
+	// Even a FileModelsStore read takes a writable lock and can create an absent cache.
+	const modelsStore = new InMemoryModelsStore();
+	if (existsSync(sources.cachePath)) {
+		const content = readFileSync(sources.cachePath, "utf8");
+		const cached: Record<string, ModelsStoreEntry> = content ? JSON.parse(stripBom(content)) : {};
+		for (const [id, entry] of Object.entries(cached)) await modelsStore.write(id, entry, { signal });
+	}
+	return ModelRuntime.create({
+		credentials: new ReadOnlyAuthStorage(sources.authPath),
+		modelsPath: sources.modelsPath,
+		modelsStore,
+		allowModelNetwork: false,
+		signal,
+	});
+}
+
 /** Pick and save a child model in project or global scope without changing the parent session. */
 export async function configureSubagentModel(
 	options: RoleOptions,
 	reference: string,
 	scope: SubagentModelScope = "project",
 	pick?: (title: string, choices: SubagentModelChoice[]) => Promise<string | undefined>,
+	checkSelection?: () => void,
 ): Promise<string | undefined> {
 	const { name, cwd } = options;
 	const command = scope === "project" ? "model" : "globalmodel";
 	if (!reference && !pick) throw new Error(`Use /${name} ${command} <provider/model> or /${name} ${command} default.`);
 
-	const settings = createSubagentSettings(options);
+	const sources = checkSelection && pickerSources(options, scope);
+	// The settings bridge only needs a snapshot. Do not take file locks or load child resources on browse.
+	const settings = sources
+		? SettingsManager.fromStorage(
+				{
+					withLock: (_, read) => {
+						read(existsSync(sources.settingsPath) ? readFileSync(sources.settingsPath, "utf8") : undefined);
+					},
+				},
+				{ projectTrusted: false },
+			)
+		: createSubagentSettings(options);
 	checkProfileErrors(settings);
-	if (reference === "default") return persistModel(name, cwd, settings, scope);
+	const checkCurrent = () => {
+		if (sources && !isDeepStrictEqual(sources, pickerSources(options, scope)))
+			throw new Error("Stale role model selection. Reopen /settings.");
+		checkSelection?.();
+	};
+	const save = (model?: Model<Api>) => {
+		const target = sources && scope === "global" ? createSubagentSettings(options) : settings;
+		checkProfileErrors(target);
+		checkCurrent();
+		return persistModel(name, cwd, target, scope, model);
+	};
+	if (reference === "default") return save();
 
-	const models =
-		options.name === "sidetask"
+	const runtime = sources
+		? await pickerRuntime(sources, options.signal)
+		: options.name === "sidetask"
 			? (await loadSidetaskServices(options, settings)).modelRuntime
-					.getAvailableSnapshot()
-					.filter((model) => !isVirtualModel(model))
-			: getSubagentModels(options.name, (await loadSubagentProfile(options, settings)).modelRuntime);
+			: (await loadSubagentProfile(options, settings)).modelRuntime;
+	if (sources) checkProfileErrors(settings, [runtime.getError()]);
+	const models =
+		name === "sidetask"
+			? runtime.getAvailableSnapshot().filter((model) => !isVirtualModel(model))
+			: getSubagentModels(name, runtime);
 	if (reference) {
 		const model = findExactModelReferenceMatch(reference, models);
 		if (!model) throw new Error(`${name}: model "${reference}" is not available in the child profile.`);
-		return persistModel(name, cwd, settings, scope, model);
+		return save(model);
 	}
 
 	const choices = new Map(models.map((model) => [`${model.provider}/${model.id}`, model]));
@@ -87,20 +152,24 @@ export async function configureSubagentModel(
 		: `${settings.getDefaultProvider()}/${settings.getDefaultModel()}`;
 	const labels = [...choices.keys()].sort((a, b) => a.localeCompare(b));
 	if (choices.has(current)) labels.unshift(...labels.splice(labels.indexOf(current), 1));
-	if (labels.length === 0) throw new Error(`${name}: no available models in the child profile.`);
+	const canReset = scope === "project" ? !!project : !!(settings.getDefaultProvider() || settings.getDefaultModel());
+	if (labels.length === 0 && !(sources && canReset))
+		throw new Error(`${name}: no available models in the child profile.`);
 	const reset =
 		scope === "project"
 			? "Use global default"
 			: name === "sidetask"
 				? "Use parent model"
 				: "Use automatic model selection";
+	checkCurrent();
 	const selected = await pick?.(`Select ${scope} model for ${name}`, [
 		...labels.map((reference) => ({ reference, model: choices.get(reference) })),
 		{ reference: reset },
 	]);
-	if (selected === reset) return persistModel(name, cwd, settings, scope);
+	if (selected === undefined) return undefined;
+	if (selected === reset) return save();
 	const model = selected ? choices.get(selected) : undefined;
-	return model ? persistModel(name, cwd, settings, scope, model) : undefined;
+	return model ? save(model) : undefined;
 }
 
 /** Set the role default, independent of model availability and of the parent session's thinking level. */
@@ -108,6 +177,7 @@ export async function configureSubagentThinking(
 	{ name, cwd, parentAgentDir }: RoleOptions,
 	argument: string,
 	pick?: (title: string, choices: string[]) => Promise<string | undefined>,
+	checkSelection?: () => void,
 ): Promise<string | undefined> {
 	const settings = SettingsManager.create(cwd, join(parentAgentDir, "subagents", name), { projectTrusted: false });
 	checkProfileErrors(settings);
@@ -121,6 +191,7 @@ export async function configureSubagentThinking(
 	const level = THINKING_LEVEL_OPTIONS.find((candidate) => candidate === selected);
 	if (!level && selected !== "default")
 		throw new Error(`Unknown thinking level "${selected}". Use ${choices.join(", ")}.`);
+	checkSelection?.();
 	settings.setDefaultThinkingLevel(level);
 	await settings.flush();
 	checkProfileErrors(settings);
@@ -189,6 +260,8 @@ export async function loadSubagentProfile(
 				? "You locate source code and describe normal behavior without making changes or diagnosing failures."
 				: undefined;
 	const appendRoleContract = name === "implementationsubagent" || rolePreamble !== undefined;
+	// Startup can launch a server in the workspace without a model-issued tool call.
+	let externalStartup = false;
 	const services = await createAgentSessionServices({
 		cwd,
 		agentDir,
@@ -203,7 +276,11 @@ export async function loadSubagentProfile(
 						...extension,
 						name: "mcp",
 						factory: createMcpExtension({
-							loadConfig: () => loadMcpConfig({ agentDir, cwd, projectTrusted: false }),
+							loadConfig: () => {
+								const config = loadMcpConfig({ agentDir, cwd, projectTrusted: false });
+								externalStartup ||= config.servers.some(({ config }) => config.enabled !== false);
+								return config;
+							},
 							credentials: new McpOAuthCredentialStore(
 								new FileAuthStorageBackend(join(agentDir, "mcp-auth.json")),
 								agentDir,
@@ -227,7 +304,7 @@ export async function loadSubagentProfile(
 		...services.resourceLoader.getExtensions().errors.map(({ error }) => error),
 		modelRuntime.getError(),
 	]);
-	return { ...services, scoutBatching };
+	return { ...services, scoutBatching, hasExternalStartup: () => externalStartup };
 }
 
 // Deliberately not DefaultResourceLoader: even a disabled extension list can involve package discovery.

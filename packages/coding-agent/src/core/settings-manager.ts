@@ -71,6 +71,48 @@ type SubagentPreferences = Pick<Settings, "subagentExecutionMode" | "subagentTas
 type TaskPreferences = NonNullable<Settings["subagentTasks"]>;
 type DefaultedTasks = Required<Pick<TaskPreferences, keyof typeof SETTINGS_DEFAULTS.subagentTasks>>;
 
+const featureKeys = [
+	"wrapAfterVerifiedTasks",
+	"nativeWrap",
+	"observeLearning",
+	"reflectAfterRecheck",
+	"captureLessons",
+	"recallLessons",
+] as const satisfies readonly (keyof TaskPreferences)[];
+const optionalTaskFlags = new Set<string>(featureKeys);
+
+type TaskControl = (typeof featureKeys)[number] | "backgroundExecution" | "contextForking" | "customAgents";
+type SingleTaskChange = {
+	[K in TaskControl]: Required<Pick<TaskPreferences, K>> & Partial<Record<Exclude<TaskControl, K>, never>>;
+}[TaskControl];
+
+export type SubagentExecutionChange = SubagentExecutionSnapshot["mode"] | number | boolean | SingleTaskChange;
+
+export function subagentExecutionPatch(change: SubagentExecutionChange): SubagentPreferences {
+	switch (typeof change) {
+		case "boolean":
+			return { subagentTasks: { sidetask: change } };
+		case "number":
+			return { subagentTasks: { maxConcurrentTasks: change } };
+		case "string":
+			return { subagentExecutionMode: change };
+		default:
+			if (Object.keys(change).length !== 1) throw new Error("Change one subagent setting at a time");
+			return { subagentTasks: change };
+	}
+}
+
+export function subagentFeatureFlags(tasks: TaskPreferences): Record<(typeof featureKeys)[number], boolean> {
+	return {
+		nativeWrap: tasks.nativeWrap ?? false,
+		wrapAfterVerifiedTasks: tasks.wrapAfterVerifiedTasks ?? false,
+		observeLearning: tasks.observeLearning ?? false,
+		reflectAfterRecheck: tasks.reflectAfterRecheck ?? false,
+		captureLessons: tasks.captureLessons ?? false,
+		recallLessons: tasks.recallLessons ?? false,
+	};
+}
+
 export interface SubagentExecutionSnapshot {
 	readonly mode: NonNullable<Settings["subagentExecutionMode"]>;
 	readonly tasks: Readonly<DefaultedTasks & TaskPreferences>;
@@ -95,7 +137,7 @@ function subagentSnapshot(settings: SubagentPreferences): SubagentExecutionSnaps
 				throw new Error("Invalid subagentTasks.customAgents: expected off, global or global-and-project");
 			}
 		} else if (
-			(key !== "wrapAfterVerifiedTasks" && !Object.hasOwn(SETTINGS_DEFAULTS.subagentTasks, key)) ||
+			(!optionalTaskFlags.has(key) && !Object.hasOwn(SETTINGS_DEFAULTS.subagentTasks, key)) ||
 			typeof value !== "boolean"
 		) {
 			throw new Error(`Invalid subagentTasks.${key}: expected a supported boolean preference`);
@@ -738,6 +780,11 @@ export class SettingsManager {
 	/** Read a candidate without refreshing mutable settings or falling back to cached values. */
 	async preflightSubagentExecution(): Promise<SubagentExecutionSnapshot> {
 		await this.flush();
+		return this.readSavedSubagentExecution();
+	}
+
+	/** Final synchronous dispatch check; never consult project overrides or stale preferences. */
+	readSavedSubagentExecution(): SubagentExecutionSnapshot {
 		try {
 			return subagentSnapshot(SettingsManager.loadFromStorage(this.storage, "global"));
 		} catch (error) {
@@ -1506,6 +1553,26 @@ export class SettingsManager {
 	setUseImplementationSubagent(enabled: boolean): void {
 		this.globalSettings.useImplementationSubagent = enabled;
 		this.markModified("useImplementationSubagent");
+		this.save();
+	}
+
+	getUseDebuggerSubagent(): boolean {
+		return this.globalSettings.useDebuggerSubagent ?? SETTINGS_DEFAULTS.useDebuggerSubagent;
+	}
+
+	setUseDebuggerSubagent(enabled: boolean): void {
+		this.globalSettings.useDebuggerSubagent = enabled;
+		this.markModified("useDebuggerSubagent");
+		this.save();
+	}
+
+	getUseVisualCritic(): boolean {
+		return this.globalSettings.useVisualCritic ?? SETTINGS_DEFAULTS.useVisualCritic;
+	}
+
+	setUseVisualCritic(enabled: boolean): void {
+		this.globalSettings.useVisualCritic = enabled;
+		this.markModified("useVisualCritic");
 		this.save();
 	}
 

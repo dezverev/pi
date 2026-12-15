@@ -70,7 +70,22 @@ export function recordChildUsage(
 	}
 }
 
-/** Private execution evidence, never reconstructed from mutable or bounded display history. */
+interface TracedCall {
+	name: string;
+	phase: "issued" | "running" | "done";
+	parent?: string;
+	reads: number;
+	childId?: string;
+}
+
+type TracePolicy = { ledgerTarget: (path: string) => boolean } | { defaultBatching: () => boolean };
+
+/** The caller checks the default scout profile and exact model-disabled builtin executor identity. */
+export function scoutTrace(native: (name: string) => boolean, defaultBatching: () => boolean) {
+	const { record, verified } = executionTrace(native, { defaultBatching });
+	return { record, verified };
+}
+
 export function ledgerOnlyTrace(
 	cwd: string,
 	ledger: { path: string; absolute: string },
@@ -78,7 +93,13 @@ export function ledgerOnlyTrace(
 ) {
 	// The artifact reader rechecks both spellings; the worker cwd itself may be an alias.
 	const targets = new Set([ledger.absolute, resolve(cwd, ledger.path)]);
-	const calls = new Map<string, { name: string; phase: "issued" | "running" | "done" }>();
+	return executionTrace(native, { ledgerTarget: (path) => targets.has(resolveToCwd(path, cwd)) });
+}
+
+/** Private execution evidence, never reconstructed from mutable or bounded display history. */
+function executionTrace(native: (name: string) => boolean, policy: TracePolicy) {
+	const calls = new Map<string, TracedCall>();
+	const children = new Set<string>();
 	let valid = true;
 	let wrote = false;
 	return {
@@ -87,25 +108,64 @@ export function ledgerOnlyTrace(
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				for (const block of event.message.content) {
 					if (block.type !== "toolCall") continue;
-					if (!block.id || calls.has(block.id)) valid = false;
-					calls.set(block.id, { name: block.name, phase: "issued" });
+					if (!block.id?.trim() || calls.has(block.id)) valid = false;
+					calls.set(block.id, { name: block.name, phase: "issued", reads: 0 });
 				}
 				return;
 			}
-			if (event.type !== "tool_execution_start" && event.type !== "tool_execution_end") return;
-			const call = calls.get(event.toolCallId);
-			const name = event.toolName;
-			if (!call || call.name !== name || !native(name)) {
+			if (
+				event.type !== "tool_execution_start" &&
+				event.type !== "tool_execution_update" &&
+				event.type !== "tool_execution_end"
+			)
+				return;
+			const { toolCallId: id, toolName: name, parentToolCallId: parent } = event;
+			const read = ["read", "grep", "find", "ls"].includes(name);
+			const trusted = name === "codemode" ? "defaultBatching" in policy && policy.defaultBatching() : native(name);
+			if (!trusted || !id?.trim()) {
 				valid = false;
 				return;
 			}
+			// Nested calls have no assistant issuance. Only a live top-level batch can issue them.
+			if (parent !== undefined) {
+				const batch = calls.get(parent);
+				if (!read || batch?.name !== "codemode" || batch.phase !== "running" || batch.parent !== undefined) {
+					valid = false;
+					return;
+				}
+				if (event.type === "tool_execution_start" && !calls.has(id)) {
+					calls.set(id, { name, phase: "issued", parent, reads: 0 });
+					batch.reads++;
+				}
+			}
+			const call = calls.get(id);
+			if (!call || call.name !== name || call.parent !== parent) {
+				valid = false;
+				return;
+			}
+			if (event.type === "tool_execution_update") {
+				valid = call.phase === "running";
+				return;
+			}
 			if (event.type === "tool_execution_end") {
-				valid = call.phase === "running" && event.isError === false && event.durationMs !== undefined;
+				valid =
+					call.phase === "running" &&
+					event.isError === false &&
+					event.durationMs !== undefined &&
+					Number.isFinite(event.durationMs) &&
+					event.durationMs >= 0 &&
+					(name !== "codemode" || call.reads > 0) &&
+					(name !== "readsubagent" || call.childId !== undefined);
 				call.phase = "done";
 				return;
 			}
 			valid = call.phase === "issued";
 			call.phase = "running";
+			if (read || name === "codemode") return;
+			if (!("ledgerTarget" in policy)) {
+				valid = false;
+				return;
+			}
 			if (name === "write" || name === "edit") {
 				const args: unknown = event.args;
 				if (
@@ -113,14 +173,33 @@ export function ledgerOnlyTrace(
 					typeof args !== "object" ||
 					!("path" in args) ||
 					typeof args.path !== "string" ||
-					!targets.has(resolveToCwd(args.path, cwd))
+					!policy.ledgerTarget(args.path)
 				)
 					valid = false;
 				wrote = true;
-			} else if (!["read", "grep", "find", "ls"].includes(name)) valid = false;
+			} else if (name !== "readsubagent") valid = false;
+		},
+		/** Called only by the trusted host after successful child verification and cleanup. */
+		attestScout(toolCallId: string, childId: string): boolean {
+			const call = calls.get(toolCallId);
+			if (
+				!valid ||
+				call?.name !== "readsubagent" ||
+				call.phase !== "running" ||
+				call.childId !== undefined ||
+				!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(childId) ||
+				children.has(childId)
+			) {
+				valid = false;
+				return false;
+			}
+			children.add(childId);
+			call.childId = childId;
+			return true;
 		},
 		verified() {
-			return valid && wrote && [...calls.values()].every((call) => call.phase === "done");
+			const evidence = "ledgerTarget" in policy ? wrote : calls.size > 0;
+			return valid && evidence && [...calls.values()].every((call) => call.phase === "done");
 		},
 	};
 }

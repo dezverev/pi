@@ -36,8 +36,10 @@ function modelChoices(runtime: ModelRuntime) {
 	});
 }
 
+export type CustomAgentEdit = { setting: "model" | "thinking"; id: string };
+
 export async function editCustomAgent(
-	action: string,
+	action: string | CustomAgentEdit,
 	generation: CustomAgentGeneration,
 	agentDir: string,
 	runtime: ModelRuntime,
@@ -46,7 +48,8 @@ export async function editCustomAgent(
 	signal: AbortSignal,
 	checkSession: () => CustomAgentRoute | undefined,
 ): Promise<void> {
-	const [setting, id, argument, extra] = action.split(/\s+/u);
+	const [setting, id, argument, extra] =
+		typeof action === "string" ? action.split(/\s+/u) : [action.setting, action.id];
 	if (!id || extra || (setting === "reset" && argument)) {
 		throw new Error(
 			"Usage: /agents model <id> [provider/model|default], thinking <id> [level|default] or reset <id>",

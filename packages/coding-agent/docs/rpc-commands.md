@@ -167,6 +167,19 @@ An active shortcut such as `/perf-audit Compare costs` uses the same explicit as
 
 Submit [parent workflows](subagents.md#parent-workflows) (`/fanout`, `/closeout-audit`, `/asset-review`, `/session-wrap`) the same way. They return `started`, then progress and a combined result through UI notifications, followed by `agent_settled`. A `started` response is not a successful audit. While a foreground group is running, list, inspect and cancel also work without background execution. Foreground reports are delivered in the notification, not retained by inspection. An opted-in automatic wrap runs between the verified `task_run_outcome` and settlement.
 
+## Private learning controls
+
+Use a direct idle `prompt` with text only in a managed long-lived root. [Native wrap](subagents.md#session-wrap) and [local learning](subagents.md#local-learning) need neither custom agents nor background execution. Do not send private commands as `steer`, `follow_up`, templates, startup input or ordinary retries. They are reserved even when unavailable and are not extension commands in `get_commands`.
+
+```jsonl
+{"id":"check","type":"prompt","message":"/learning status"}
+{"id":"review","type":"prompt","message":"/learning list"}
+```
+
+Submit one at a time. Inspect the `notify` message and `notifyType` for success or refusal. Local controls return `handled`, not a task ID; `handled` alone does not establish that a write succeeded. Preflight can also return an error. An applicable recalled lesson appears in a private notice before dispatch. A local recheck reflection does not start a second run. Use a saved session. Before starting RPC, enable the desired features in the terminal's `/settings`, run `/reload` and explicitly confirm `/trust` under the same agent directory. These steps do not grant learning access or authorize disclosure.
+
+`/learning grant` writes only private consent. Capture stores project records under `<project-root>/.zzpi/learning/lessons.json`. Use `/learning silence` or `/learning revoke` to withdraw consent even when the checkout file is unavailable. Do not try to repair damaged records by replaying commands. See [interrupted lesson writes](security.md#interrupted-lesson-writes).
+
 ## Subagent tasks
 
 These commands require a long-lived RPC root with effective `subagentExecutionMode: "managed"` and `subagentTasks.backgroundExecution: true`. They are user operations, independent of the model's enabled tools. Use `id` for request correlation and the opaque `taskId` for a task in the current generation. Invalid, expired or foreign handles return `success: false`. See [task events](rpc.md#run-lifecycle).

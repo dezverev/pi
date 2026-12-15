@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `Editor.resetAfterSubmit()` to clear a submitted draft and its undo history without invoking the submit callback. Pi uses it for private commands.
+
 ## [1.10.2] - 2026-12-14
 
 ## [1.10.1] - 2026-12-14

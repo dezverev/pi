@@ -10,8 +10,11 @@ import {
 	SettingsList,
 	Spacer,
 	Text,
+	truncateToWidth,
+	visibleWidth,
 	type WheelScrollLines,
 } from "@earendil-works/pi-tui";
+import type { RolePreferenceChoice } from "../../../core/agent-session.ts";
 import { formatHttpIdleTimeoutMs, HTTP_IDLE_TIMEOUT_CHOICES } from "../../../core/http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "../../../core/settings-defaults.ts";
 import {
@@ -23,7 +26,7 @@ import {
 	type MermaidRenderingMode,
 	type QuietStartup,
 	type SessionShareDestination,
-	type SubagentExecutionSnapshot,
+	type SubagentExecutionChange,
 	type TuiMode,
 	type WarningSettings,
 } from "../../../core/settings-manager.ts";
@@ -35,6 +38,7 @@ import {
 	theme,
 } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import { type ExecutionStatus, executionSettings } from "./execution-settings.ts";
 import { keyDisplayText } from "./keybinding-hints.ts";
 import { SelectSubmenu, SteppedSubmenu, type SteppedSubmenuStep } from "./settings-submenu.ts";
 
@@ -60,8 +64,6 @@ const DEFAULT_PROJECT_TRUST_BY_LABEL = new Map(
 	Object.entries(DEFAULT_PROJECT_TRUST_LABELS).map(([value, label]) => [label, value as DefaultProjectTrust]),
 );
 
-type CustomAgentScope = SubagentExecutionSnapshot["tasks"]["customAgents"];
-
 export interface SettingsConfig {
 	autoCompact: boolean;
 	defaultModel: string;
@@ -72,18 +74,13 @@ export interface SettingsConfig {
 	autoResizeImages: boolean;
 	blockImages: boolean;
 	enableSkillCommands: boolean;
+	rolePreferences?: readonly RolePreferenceChoice[];
 	useReadSubagent: boolean;
 	useVettingAgents: boolean;
 	useImplementationSubagent: boolean;
-	subagentExecution?: {
-		mode: SubagentExecutionSnapshot["mode"];
-		maxConcurrentTasks?: number;
-		sidetask?: boolean;
-		backgroundExecution?: boolean;
-		contextForking?: boolean;
-		customAgents?: CustomAgentScope;
-		message: string;
-	};
+	useDebuggerSubagent: boolean;
+	useVisualCritic: boolean;
+	subagentExecution?: ExecutionStatus;
 	implementationGuidance: ImplementationGuidance;
 	allowImplementationDebugging: boolean;
 	steeringMode: "all" | "one-at-a-time";
@@ -128,18 +125,14 @@ export interface SettingsCallbacks {
 	onAutoResizeImagesChange: (enabled: boolean) => void;
 	onBlockImagesChange: (blocked: boolean) => void;
 	onEnableSkillCommandsChange: (enabled: boolean) => void;
+	onRolePreference?: (choice: RolePreferenceChoice) => void;
 	onUseReadSubagentChange: (enabled: boolean) => void;
 	onUseVettingAgentsChange: (enabled: boolean) => void;
 	onUseImplementationSubagentChange: (enabled: boolean) => void;
-	onSubagentExecutionChange: (
-		change:
-			| SubagentExecutionSnapshot["mode"]
-			| number
-			| boolean
-			| { backgroundExecution: boolean }
-			| { contextForking: boolean }
-			| { customAgents: CustomAgentScope },
-	) => Promise<SettingsConfig["subagentExecution"]>;
+	onUseDebuggerSubagentChange: (enabled: boolean) => void;
+	onUseVisualCriticChange: (enabled: boolean) => void;
+	onSubagentExecutionChange: (change: SubagentExecutionChange) => Promise<ExecutionStatus | undefined>;
+	requestRender: () => void;
 	onImplementationGuidanceChange: (guidance: ImplementationGuidance) => void;
 	onAllowImplementationDebuggingChange: (enabled: boolean) => void;
 	onSteeringModeChange: (mode: "all" | "one-at-a-time") => void;
@@ -514,60 +507,11 @@ export class SettingsSelectorComponent extends Container {
 		const currentDefaultModelKey = defaultModelByValue.has(config.defaultModel) ? config.defaultModel : undefined;
 		const currentModelKey = config.currentModel ? modelSettingKey(config.currentModel) : undefined;
 
-		const executionItems: SettingItem[] = [];
-		const customNotice =
-			"Project agents require a trusted project. Selected tools can read or change files outside the project and run commands with your permissions.";
-		let execution = config.subagentExecution;
-		let savingExecution = false;
-		if (execution) {
-			executionItems.push({
-				id: "subagent-execution-mode",
-				label: "Subagent execution mode",
-				description: execution.message,
-				currentValue: execution.mode,
-				values: ["legacy", "managed"],
-			});
-			if (execution.customAgents !== undefined)
-				executionItems.push({
-					id: "custom-agents",
-					label: "Custom agents",
-					description: `${customNotice} ${execution.message}`,
-					currentValue: execution.customAgents,
-					values: ["off", "global", "global-and-project"],
-				});
-			if (execution.sidetask !== undefined)
-				executionItems.push({
-					id: "use-sidetask",
-					label: "Use sidetask",
-					description: execution.message,
-					currentValue: String(execution.sidetask),
-					values: ["false", "true"],
-				});
-			if (execution.contextForking !== undefined)
-				executionItems.push({
-					id: "context-forking",
-					label: "Subagent context forking",
-					description: `Copies potentially sensitive text and costs input tokens. ${execution.message}`,
-					currentValue: String(execution.contextForking),
-					values: ["false", "true"],
-				});
-			if (execution.backgroundExecution !== undefined)
-				executionItems.push({
-					id: "background-execution",
-					label: "Background subagent tasks",
-					description: execution.message,
-					currentValue: String(execution.backgroundExecution),
-					values: ["false", "true"],
-				});
-			if (execution.maxConcurrentTasks !== undefined)
-				executionItems.push({
-					id: "max-concurrent-tasks",
-					label: "Max concurrent subagent tasks",
-					description: `Top-level calls per session. ${execution.message}`,
-					currentValue: String(execution.maxConcurrentTasks),
-					values: Array.from({ length: 16 }, (_, i) => String(i + 1)),
-				});
-		}
+		const execution = executionSettings(
+			config.subagentExecution,
+			callbacks.onSubagentExecutionChange,
+			callbacks.requestRender,
+		);
 		const items: SettingItem[] = [
 			{
 				id: "autocompact",
@@ -576,7 +520,7 @@ export class SettingsSelectorComponent extends Container {
 				currentValue: config.autoCompact ? "true" : "false",
 				values: ["true", "false"],
 			},
-			...executionItems,
+			...execution.items,
 			{
 				id: "use-readsubagent",
 				label: "Use readsubagent",
@@ -585,8 +529,14 @@ export class SettingsSelectorComponent extends Container {
 				values: ["true", "false"],
 			},
 			{
+				id: "rust-symbols",
+				label: "Rust symbols",
+				description: "Per-checkout consent for rust-analyzer: /readsubagent rust on|off|status",
+				currentValue: "per checkout",
+			},
+			{
 				id: "use-vetting-agents",
-				label: "Use vettingsubagents",
+				label: "Use vettingagents",
 				description: "Load the vettingagents tool (takes effect after /reload)",
 				currentValue: config.useVettingAgents ? "true" : "false",
 				values: ["true", "false"],
@@ -596,6 +546,20 @@ export class SettingsSelectorComponent extends Container {
 				label: "Use implementationsubagent",
 				description: "Load the implementationsubagent tool (takes effect after /reload)",
 				currentValue: config.useImplementationSubagent ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
+				id: "use-debugger-subagent",
+				label: "Use debuggersubagent",
+				description: "Load the debuggersubagent tool (takes effect after /reload)",
+				currentValue: config.useDebuggerSubagent ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
+				id: "use-visual-critic",
+				label: "Use visual-critic",
+				description: "Load the visual-critic tool (takes effect after /reload)",
+				currentValue: config.useVisualCritic ? "true" : "false",
 				values: ["true", "false"],
 			},
 			{
@@ -997,6 +961,50 @@ export class SettingsSelectorComponent extends Container {
 			values: ["true", "false"],
 		});
 
+		const choices = config.rolePreferences;
+		const selectRole = callbacks.onRolePreference;
+		if (choices?.length && selectRole) {
+			const label = "Agent models and thinking";
+			const nativeActions = { model: "Project model", globalmodel: "Global role model", thinking: "Role thinking" };
+			// SelectList omits descriptions in narrow terminals. Keep the action visible even for long IDs.
+			const options = choices.map((choice, index) => {
+				const role = choice.kind === "native" ? choice.name : choice.id;
+				const action = choice.kind === "native" ? nativeActions[choice.action] : `Custom ${choice.action}`;
+				return { value: String(index), role, action, label: `${role}  ${action}` };
+			});
+			const index = items.findIndex((item) => item.id === "use-readsubagent");
+			items.splice(index, 0, {
+				id: "role-preferences",
+				label,
+				currentValue: "choose…",
+				description: "Set a native role preference or a custom agent override.",
+				submenu: (_, done) =>
+					new SelectSubmenu(
+						label,
+						"Select a preference to open its picker. Custom overrides apply per definition. Choose default to reset.",
+						options,
+						"0",
+						(value) => {
+							done();
+							selectRole(choices[Number(value)]);
+						},
+						() => done(),
+						undefined,
+						{
+							searchable: true,
+							layout: {
+								truncatePrimary: ({ item, maxWidth }) => {
+									const { role, action } = options[Number(item.value)];
+									const space = maxWidth - visibleWidth(action) - 2;
+									if (space < 1) return truncateToWidth(action, maxWidth);
+									return `${truncateToWidth(role, space)}  ${action}`;
+								},
+							},
+						},
+					),
+			});
+		}
+
 		// Add borders
 		this.addChild(new DynamicBorder());
 
@@ -1005,6 +1013,7 @@ export class SettingsSelectorComponent extends Container {
 			10,
 			getSettingsListTheme(),
 			(id, newValue) => {
+				if (execution.change(id, newValue)) return;
 				switch (id) {
 					case "autocompact":
 						callbacks.onAutoCompactChange(newValue === "true");
@@ -1024,74 +1033,6 @@ export class SettingsSelectorComponent extends Container {
 					case "skill-commands":
 						callbacks.onEnableSkillCommandsChange(newValue === "true");
 						break;
-					case "custom-agents":
-					case "context-forking":
-					case "background-execution":
-					case "use-sidetask":
-					case "subagent-execution-mode":
-					case "max-concurrent-tasks":
-						if (!execution) break;
-						// SettingsList cycles optimistically. Keep the verified value until readback succeeds.
-						this.settingsList.updateValue(
-							id,
-							id === "context-forking"
-								? String(execution.contextForking)
-								: id === "background-execution"
-									? String(execution.backgroundExecution)
-									: id === "use-sidetask"
-										? String(execution.sidetask)
-										: id === "max-concurrent-tasks"
-											? String(execution.maxConcurrentTasks)
-											: id === "custom-agents"
-												? String(execution.customAgents)
-												: execution.mode,
-						);
-						if (savingExecution) break;
-						savingExecution = true;
-						void callbacks
-							.onSubagentExecutionChange(
-								id === "context-forking"
-									? { contextForking: newValue === "true" }
-									: id === "background-execution"
-										? { backgroundExecution: newValue === "true" }
-										: id === "use-sidetask"
-											? newValue === "true"
-											: id === "max-concurrent-tasks"
-												? Number(newValue)
-												: id === "custom-agents"
-													? { customAgents: newValue as CustomAgentScope }
-													: (newValue as SubagentExecutionSnapshot["mode"]),
-							)
-							.then((saved) => {
-								savingExecution = false;
-								if (!saved) return;
-								execution = saved;
-								for (const item of executionItems) {
-									if (item.id === "custom-agents") {
-										item.currentValue = String(saved.customAgents);
-										item.description = `${customNotice} ${saved.message}`;
-										continue;
-									}
-									const limit = item.id === "max-concurrent-tasks";
-									item.currentValue =
-										item.id === "context-forking"
-											? String(saved.contextForking)
-											: item.id === "background-execution"
-												? String(saved.backgroundExecution)
-												: item.id === "use-sidetask"
-													? String(saved.sidetask)
-													: limit
-														? String(saved.maxConcurrentTasks)
-														: saved.mode;
-									item.description =
-										item.id === "context-forking"
-											? `Copies potentially sensitive text and costs input tokens. ${saved.message}`
-											: limit
-												? `Top-level calls per session. ${saved.message}`
-												: saved.message;
-								}
-							});
-						break;
 					case "use-readsubagent":
 						callbacks.onUseReadSubagentChange(newValue === "true");
 						break;
@@ -1100,6 +1041,12 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "use-implementation-subagent":
 						callbacks.onUseImplementationSubagentChange(newValue === "true");
+						break;
+					case "use-debugger-subagent":
+						callbacks.onUseDebuggerSubagentChange(newValue === "true");
+						break;
+					case "use-visual-critic":
+						callbacks.onUseVisualCriticChange(newValue === "true");
 						break;
 					case "implementation-guidance":
 						callbacks.onImplementationGuidanceChange(newValue as ImplementationGuidance);

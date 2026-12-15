@@ -45,7 +45,7 @@ function boundary(cwd: string) {
 	return { canonical, root, directory: identity(directory), marker };
 }
 
-function authorize(cwd: string, request: AuthorizeCustomAgentProject, trusted: () => boolean) {
+export function authorize(cwd: string, request: AuthorizeCustomAgentProject, trusted: () => boolean) {
 	try {
 		if (!trusted()) return;
 		const initial = boundary(cwd);
