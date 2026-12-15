@@ -1,54 +1,62 @@
 # zzpi
 
-zzpi is an opinionated fork of [Pi](https://github.com/earendil-works/pi). It installs as `@dezverev/zzpi` and runs as `zzpi` so it can live alongside upstream `pi`, while keeping Pi's `.pi/` configuration, extensions, and SDK compatibility.
+zzpi is an agentic fork of [Pi](https://github.com/earendil-works/pi) for software engineering. You give one coding agent a task. It can send a scout to map the code, delegate one approved change at a time, and ask three independent reviewers to check the result against the actual project. The main agent integrates the work and verifies the outcome.
 
-Unlike upstream Pi, zzpi ships with five built-in engineering subagents (`readsubagent`, `vettingagents`, `implementationsubagent`, `debuggersubagent`, `visual-critic`), `/goal` multi-reviewer completion loops, local MCP export for `readsubagent` and optional `implementationsubagent` (`zzpi subagents-mcp`), Pi-only skill/context discovery with a global `disableSkills` switch, Sixel inline images in Windows Terminal, and checksum-verified GitHub Release installers (`zzpi update --self`). It also drops `pi.dev` install pings and removes novelty commands and examples. See [Built-in subagents](docs/subagents.md) and the [root README](https://github.com/dezverev/pi#what-differs-from-upstream-pi) for the full list of differences.
-
-Customize zzpi with [extensions](docs/extensions.md), [skills](docs/skills.md), [prompt templates](docs/prompt-templates.md), and [themes](docs/themes.md), or bundle them as [Pi packages](docs/packages.md). Use it [interactively](docs/usage.md), automate it in [print or JSON mode](docs/cli.md), control it over [RPC](docs/rpc.md), or build apps with the [Pi TypeScript SDK](docs/sdk.md).
+Use zzpi if you want that workflow built in, without assembling a collection of extensions. For example, `/goal` lets you specify how a fix should be tested and have fresh reviewers check the evidence before the agent declares it done. Specialist calls take time and use additional tokens. See [what differs from upstream Pi](https://github.com/dezverev/pi#what-differs-from-upstream-pi).
 
 ## Getting started
 
-Install the standalone GitHub Release from the [fork's install instructions](https://github.com/dezverev/pi#getting-started). No Node.js or npm installation is required.
+Install the [latest standalone release](https://github.com/dezverev/pi/releases/latest) on macOS, Linux or Windows (x64 or ARM64). The installers check the archive against `SHA256SUMS`. No Node.js or npm installation required.
 
-Run `zzpi` in your project. It uses existing Pi settings, credentials, sessions, and extensions in `~/.pi/agent` and the project's `.pi/` directory. If you don't already have a provider configured, run `/login` to connect one.
+**macOS or Linux** — requires `curl`, `tar`, `awk` and either `sha256sum` or `shasum`.
 
-See the [Pi documentation](docs/index.md) for usage and configuration. Replace `pi` with `zzpi` in the CLI examples.
+```sh
+curl -fsSL https://raw.githubusercontent.com/dezverev/pi/main/install.sh | sh
+```
 
-## Share your OSS coding agent sessions
+**Windows PowerShell** — if your Windows profile path contains non-ASCII characters, set `$env:ZZPI_INSTALL_ROOT` to a writable ASCII-only path before installing.
 
-If you use Pi for open source work, please share your coding agent sessions.
+```powershell
+irm https://raw.githubusercontent.com/dezverev/pi/main/install.ps1 | iex
+```
 
-Public OSS session data helps improve models, prompts, tools, and evaluations using real development workflows.
+Open a new terminal if `zzpi` isn't found. On macOS or Linux, check that `~/.local/bin` is on your `PATH`. Run `zzpi --version`, then `zzpi` in your project. Use `/login` to connect a [provider](docs/providers.md), `/model` to choose a model and `/thinking` to set its reasoning level. Update a standalone installation with `zzpi update --self`.
 
-For the full explanation, see [this post on X](https://x.com/badlogicgames/status/2037811643774652911).
+The `zzpi` command leaves `pi` in place. They share `~/.pi/agent` settings, credentials, sessions and extensions by default. See [using an existing Pi setup](https://github.com/dezverev/pi#using-an-existing-pi-setup) to use a separate profile.
 
-To publish sessions, use [`badlogic/pi-share-hf`](https://github.com/badlogic/pi-share-hf) using a Hugging Face account and the Hugging Face CLI.
+## Choose a workflow
 
-- [Demo video](https://x.com/badlogicgames/status/2041151967695634619) on how to publish Pi sessions
-- Published Pi development sessions: [`badlogicgames/pi-mono` on Hugging Face](https://huggingface.co/datasets/badlogicgames/pi-mono).
+Start with an ordinary request, such as `Trace how this project parses CSV files and identify missing tests. Cite files and lines. Don't edit anything.` The main agent can call the built-in scout, implementation worker, debugger, review panel and visual critic without you naming each one. Visual review requires an image-capable model and unblocked images.
+
+| I want to… | What to do |
+|---|---|
+| Use specialists directly | Keep **Subagent execution mode** on `legacy` (the default). [All five specialists](docs/subagents.md) are available by default. |
+| Limit concurrent work | In `/settings`, choose **Subagent execution mode** → `managed`. Run `/reload`, then `/subagents mode status`. The default is three top-level tasks per session. |
+| Delegate approved edits | Use `/implementation-mode on`. The worker follows a [written design](docs/subagents.md#delegate-an-implementation-piece), runs checks and records evidence. `/implementation-mode off` leaves edits to the main agent. |
+| Verify an outcome | Try `/goal Fix CSV export and test empty input and embedded newlines`. Three reviewers check each round. `/goal off` stops automatic continuation. [Goal mode](docs/subagents.md#goal-mode) works with either execution mode. |
+| Choose a specialist's model | In `/settings` → **Agent models and thinking**, select a role and its project model, global role model or thinking level. [Role configuration](docs/subagents.md#configure-each-role) |
+
+After switching to managed mode, reopen `/settings`. These options are independent and off by default. Run `/reload` after changing them.
+
+- **Background subagent tasks** lets the main agent overlap independent work. Use `/tasks` to inspect or cancel jobs. Enable **Use sidetask** for an additional [read-only second opinion](docs/subagents.md#sidetask).
+- **Custom agents** loads [Markdown roles](docs/subagents.md#custom-agents) from your profile or trusted projects. List them with `/agents`. Run several together manually with [`/fanout`](docs/subagents.md#parent-workflows).
+- **Native session wrap** lets `/session-wrap` write a retrospective and handoff without custom agents. Explicit notes go to the selected model and into both files. [Automatic wrap](docs/subagents.md#session-wrap) requires verified delivery of required background work.
+- **Learning** separates in-memory observation and reflection from project lesson capture and recall. Records live in `.zzpi/learning/lessons.json`. Enabling a setting does not grant trust, approve advice or authorize sharing. Follow [Try one lesson](docs/subagents.md#try-one-lesson) to set up consent.
+
+zzpi runs with your operating-system permissions. Project trust and role instructions are not a sandbox. Read [Run Pi safely](docs/security.md) before enabling tools in an unfamiliar project.
+
+## Documentation
+
+- [Terminal usage](docs/usage.md) · [Settings](docs/settings.md) · [Slash commands](docs/slash-commands.md) · [Subagents](docs/subagents.md)
+- [Print and JSON modes](docs/cli.md) · [RPC](docs/rpc.md) · [TypeScript SDK](docs/sdk.md) · [Documentation index](docs/index.md)
+- [Extensions](docs/extensions.md) · [Skills](docs/skills.md) · [Prompt templates](docs/prompt-templates.md) · [Themes](docs/themes.md) · [Packages](docs/packages.md)
+
+Use `zzpi` instead of `pi` in CLI examples. For installation, use the fork's instructions above, not the upstream `pi.dev` installer.
 
 ## Development
 
-Clone the repository, install its dependencies, and run Pi from source:
-
-```bash
-git clone https://github.com/dezverev/pi
-cd pi
-npm install --ignore-scripts
-./pi-test.sh
-```
-
-`pi-test.sh` can be called from any directory and preserves the caller's working directory.
-
-Before submitting changes, run:
-
-```bash
-npm run check
-./test.sh
-```
-
-Read [CONTRIBUTING.md](https://github.com/earendil-works/pi/blob/main/CONTRIBUTING.md) before opening an issue or pull request. It defines the contribution gate, issue quality bar, and required checks. Read [AGENTS.md](https://github.com/earendil-works/pi/blob/main/AGENTS.md) for repository-specific implementation, testing, dependency, and release rules.
+Follow the [source build instructions](https://github.com/dezverev/pi#development) from the repository root. `./pi-test.sh` runs zzpi from source. Before submitting changes, run `npm run check` and `./test.sh`. See [CONTRIBUTING.md](https://github.com/dezverev/pi/blob/main/CONTRIBUTING.md) and [AGENTS.md](https://github.com/dezverev/pi/blob/main/AGENTS.md).
 
 ## License
 
-MIT
+[MIT](https://github.com/dezverev/pi/blob/main/LICENSE)

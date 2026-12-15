@@ -1,128 +1,247 @@
 # zzpi
 
-zzpi is an opinionated fork of [Pi](https://github.com/earendil-works/pi). It keeps Pi's extensible terminal agent harness, shared `.pi/` configuration, and SDK compatibility, while adding built-in engineering subagents, `/goal` review loops, local MCP export for `readsubagent` and optional `implementationsubagent`, stricter skill/context isolation, and standalone GitHub Release installers.
+**An agentic fork of [Pi](https://github.com/earendil-works/pi) for software engineering.** You work with one coding agent in the terminal. It can delegate research, hand off a bounded change, ask three independent reviewers to challenge the result, and use their findings to decide what to fix next.
 
-It installs as `@dezverev/zzpi` and runs as `zzpi`, leaving any existing `pi` command in place.
+The idea is simple: **parallelize investigation and review, keep implementation focused, and make the main agent responsible for the result.** All five specialists are enabled by default. You don't need an orchestration plugin or custom agent files.
 
-Customize zzpi with [extensions](packages/coding-agent/docs/extensions.md), [skills](packages/coding-agent/docs/skills.md), [prompt templates](packages/coding-agent/docs/prompt-templates.md), and [themes](packages/coding-agent/docs/themes.md), or bundle them as [Pi packages](packages/coding-agent/docs/packages.md). Use it [interactively](packages/coding-agent/docs/usage.md), automate it in [print or JSON mode](packages/coding-agent/docs/cli.md), control it over [RPC](packages/coding-agent/docs/rpc.md), or embed it with the [Pi TypeScript SDK](packages/coding-agent/docs/sdk.md).
+[Install](#getting-started) · [Choose a mode](#choose-a-mode) · [Configure agents](#configure-your-agents) · [Project lessons](#project-lessons) · [Documentation](packages/coding-agent/docs/index.md) · [Releases](https://github.com/dezverev/pi/releases)
 
 ## What differs from upstream Pi
 
-Upstream Pi deliberately leaves subagents and review loops to external packages. zzpi builds those workflows into the CLI and trims parts of the repo unrelated to it:
+Upstream Pi gives you a small, extensible coding agent and leaves workflows like subagent delegation to extensions. zzpi keeps the terminal, model support, sessions and extension system, but builds an engineering workflow into the agent itself.
 
-- **Five built-in engineering subagents** ([docs](packages/coding-agent/docs/subagents.md)):
-  - `readsubagent` — read-only scout for source orientation, focused read plans, and cited factual lookups. Uses restricted [codemode](packages/coding-agent/docs/codemode.md) batching by default and supports opt-in per-checkout Rust symbol lookup via `rust-analyzer` (`/readsubagent rust on`).
-  - `vettingagents` — runs three independent review sessions in parallel (grounding, live-tree feasibility, and consistency/severity) and returns structured verdicts and findings.
-  - `implementationsubagent` — implements one bounded design piece at a time under `docs/artifacts/implementationdocs/`, maintains a persistent progress ledger, and verifies confidence checkpoints before handoff (`/implementation-mode` or `Ctrl+Alt+I`).
-  - `debuggersubagent` — investigates one scoped unexplained failure with read-only shell/code checks and proposes the smallest fix without editing files.
-  - `visual-critic` — blind review of rendered screenshots against positive (and optional rejected) references with a general default rubric or repo-supplied structured rubrics (custom instructions, passing score thresholds, and fatal-defect caps).
-- **Per-role configuration and cost tracking**: Each subagent has its own profile directory (`~/.pi/agent/subagents/<tool>/`), independent `/<tool> model` and `/<tool> thinking` controls, session/startup toggles (`/<tool> on|off|toggle|status` and `/settings`), and reported token/cost usage folded into parent session totals.
-- **Goal mode (`/goal`)** ([docs](packages/coding-agent/docs/subagents.md#goal-mode)): Run `/goal <prompt>` or `/goal @file` to keep working until three independent `vettingagents` confirm the goal is verified and ready to hand over, with adaptive retry guidance and stall detection.
-- **Expose subagents over local MCP** ([docs](packages/coding-agent/docs/subagents.md#use-the-scout-from-another-mcp-client)): Run `zzpi subagents-mcp --cwd <dir>` so other MCP clients (such as Claude Code) can call zzpi's `readsubagent` profile by default, or pass `--implementation` (when enabled in zzpi settings) to also opt into `implementationsubagent` with verified handoff metadata and usage totals.
-- **Isolated skill and context discovery**: Automatically discovers skills only in Pi's own configuration directories (not `.agents/skills/`), removes the `CLAUDE.md` fallback context file (`AGENTS.md` and `AGENTS.override.md` still load), and adds a global `disableSkills` setting.
-- **Windows Terminal inline images**: Renders inline image previews via Sixel in Sixel-capable Windows Terminal sessions without extra setup.
-- **Standalone GitHub Release installers and side-by-side updates**: Ships checksum-verified `zzpi` binaries for macOS, Linux, and Windows from `dezverev/pi` with `zzpi update --self` (ignoring upstream `selfUpdateCommand` / `PI_SELF_UPDATE_COMMAND` in favor of `ZZPI_SELF_UPDATE_COMMAND`).
-- **Leaner fork surface**: Stops sending install/update pings to `pi.dev`, drops unused non-CLI workspaces (`p2`, `chord`, `durable`, `env`), and removes novelty commands and game/gimmick examples (`/arminsayshi`, `/dementedelves`, Snake, tic-tac-toe, DOOM, rainbow editor, pirate prompt).
+For example, suppose you ask for CSV export. The code works on a sample file, but what happens when a field contains a newline? In zzpi, a scout can locate the existing serializer, an implementation worker can add the export and tests, and fresh reviewers can compare the diff against your requirements and point out the untested case. With `/goal`, that finding can send the main agent back to work before it hands you the result.
 
-Note: Capabilities such as MCP client support, codemode, deferred tool search, `llama.cpp` management, extensions, and the SDK come from upstream Pi and continue to work as documented in the [Pi documentation](packages/coding-agent/docs/index.md).
+| Built-in specialist | What it contributes |
+|---|---|
+| `readsubagent` | Maps unfamiliar code and returns relevant files, symbols and line numbers rather than a dump of everything it read. |
+| `implementationsubagent` | Implements one approved piece, runs focused checks and records progress and evidence in a project ledger. |
+| `debuggersubagent` | Investigates a specific failure and recommends the smallest fix without editing the code. |
+| `vettingagents` | Runs three reviews in parallel: do the claims match the evidence, does the change work in this checkout, and how serious are any inconsistencies? |
+| `visual-critic` | Compares rendered captures with reference images and your brief, without seeing the author's explanation. Requires an image-capable model and unblocked images. |
+
+The main agent chooses specialists as needed. It still handles small edits, design decisions, integration and final verification. **Only one implementation worker runs at a time per zzpi process.** Independent checks can run in parallel without several implementation workers editing the same project.
+
+Choose zzpi if you want repeatable delegation and a second opinion without assembling your own plugins. Choose upstream Pi if you prefer to build your own workflow around a minimal core. Specialist calls use additional tokens and take time. Check `/session` for reported usage and cost.
 
 ## Getting started
 
-Install the latest standalone release on macOS or Linux:
+The standalone installers support **macOS, Linux and Windows** on x64 and ARM64. They verify the archive against `SHA256SUMS` from the [latest GitHub release](https://github.com/dezverev/pi/releases/latest). You don't need Node.js, npm or an existing Pi installation.
 
-```bash
+**macOS or Linux** — requires `curl`, `tar`, `awk` and either `sha256sum` or `shasum`.
+
+```sh
 curl -fsSL https://raw.githubusercontent.com/dezverev/pi/main/install.sh | sh
 ```
 
-On Windows PowerShell:
+**Windows PowerShell** — if your Windows profile path contains non-ASCII characters, set `$env:ZZPI_INSTALL_ROOT` to a writable ASCII-only path before installing.
 
 ```powershell
 irm https://raw.githubusercontent.com/dezverev/pi/main/install.ps1 | iex
 ```
 
-The installer verifies the matching GitHub Release archive against `SHA256SUMS`. No Node.js or npm installation is required. By default it installs under `~/.local/share/zzpi` and adds a launcher to `~/.local/bin` on Unix, or under `%LOCALAPPDATA%\Programs\zzpi` on Windows and adds that launcher's `bin` directory to the user `PATH`.
+Open a new terminal if `zzpi` isn't found. On macOS or Linux, check that `~/.local/bin` is on your `PATH`. From your project directory, run:
 
-Run `zzpi --version`. To repair or update the standalone installation, run the installer again or use `zzpi update --self`.
+```sh
+zzpi --version
+zzpi
+```
 
-Then run `zzpi` in your project. Use `/login` to connect a provider if you don't already have one configured. For development from source, continue using the workspace build and local tarball workflow. The pi.dev installer installs **upstream Pi**, not zzpi.
+1. Run `/login` to connect a [provider](packages/coding-agent/docs/providers.md) if you haven't configured one. Choose the model with `/model` and its reasoning level with `/thinking`.
+2. Try a read-only first request: `Map the main entry points in this project. Show me where to add a test and cite the files and lines. Don't edit anything.`
+3. Open `/settings` and type part of a setting's name to filter the list. [Choose a mode](#choose-a-mode) below, or keep the defaults and start coding.
+
+Run `zzpi update --self` to update a standalone install, or rerun the installer to repair it. The `pi.dev` installer installs **upstream Pi**, not zzpi.
 
 ### Using an existing Pi setup
 
-Both commands use `~/.pi/agent` and project `.pi/` files by default. Settings, credentials, sessions, and extensions are shared, not copied. Existing `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` overrides still work, and extensions can keep their Pi SDK imports. To use a separate global profile for one invocation, run `PI_CODING_AGENT_DIR="$HOME/.pi/zzpi" zzpi`; project `.pi/` files still apply.
+`zzpi` installs alongside `pi` without replacing it. By default they **share** settings, credentials, sessions and extensions in `~/.pi/agent` and use the project's `.pi/` files. Nothing is copied. To try zzpi with a separate global profile on macOS or Linux:
 
-`zzpi update --self` checks GitHub Releases from `dezverev/pi`, not npm or the upstream Pi release feed. It ignores the shared `selfUpdateCommand` setting and `PI_SELF_UPDATE_COMMAND`; use `ZZPI_SELF_UPDATE_COMMAND` for a fork-specific updater.
-
-The [Pi documentation](packages/coding-agent/docs/index.md) covers usage and configuration. Use `zzpi` in place of `pi` in CLI examples.
-
-## Run with Nix
-
-```bash
-nix run .
-nix profile install .
+```sh
+PI_CODING_AGENT_DIR="$HOME/.pi/zzpi" zzpi
 ```
 
-The profile install exposes `zzpi`. Use `nix build .` to produce `result/bin/zzpi`. The flake supports ARM64 and x86-64 on Linux and macOS.
+Project configuration still applies. `PI_CODING_AGENT_SESSION_DIR` can override session storage. The standalone updater uses `dezverev/pi` releases and `ZZPI_SELF_UPDATE_COMMAND`, not Pi's shared `selfUpdateCommand` or `PI_SELF_UPDATE_COMMAND`.
 
-Nix and GitHub release builds use two reviewed pi.dev catalog revisions. `nix/model-catalog.json` supplies the base; `nix/openai-model-catalog.json` supplies only the backported GPT-6 Responses models. This keeps unrelated providers on metadata compatible with the fork. At runtime, Pi still overlays newer catalog data from pi.dev as usual. To evaluate a newer base pin by hand:
+<details>
+<summary>Install paths and Nix</summary>
 
-```bash
-npm run update:model-catalog-pin
+The Unix installer puts versions in `~/.local/share/zzpi` and the launcher in `~/.local/bin`. The Windows installer uses `%LOCALAPPDATA%\Programs\zzpi` and adds its `bin` directory to your user `PATH`.
+
+On Linux or macOS with Nix flakes, run the stable release or install it into your profile:
+
+```sh
+nix run github:dezverev/pi/stable
+nix profile install github:dezverev/pi/stable
 ```
 
-## Packages
+From a checkout, `nix run .` runs the local flake and `nix build .` creates `result/bin/zzpi`.
 
-This monorepo contains the Pi CLI and its supporting libraries.
+</details>
 
-| Package | Description |
-|---------|-------------|
-| **[@earendil-works/pi-telemetry](packages/telemetry)** | Vendor-neutral telemetry contracts, reference adapter, conformance tests, and typed schemas |
-| **[@earendil-works/pi-ai](packages/ai)** | Unified multi-provider LLM API (OpenAI, Anthropic, Google, etc.) |
-| **[@earendil-works/pi-agent-core](packages/agent)** | Agent runtime with tool calling and state management |
-| **[@dezverev/zzpi](packages/coding-agent)** | Interactive coding agent CLI |
-| **[@earendil-works/pi-tui](packages/tui)** | Terminal UI library with differential rendering |
+## Choose a mode
 
-For Slack/chat automation and workflows see [earendil-works/pi-chat](https://github.com/earendil-works/pi-chat).
+**Legacy and managed control how specialists run.** Implementation mode controls who writes the code. Goal mode controls when the main agent stops. You can use implementation and goal mode with either execution mode.
 
-## Permissions & Containerization
+### Direct calls — the default
 
-Pi does not include a built-in permission system for restricting filesystem, process, network, or credential access. By default, it runs with the permissions of the user and process that launched it.
+Leave **Subagent execution mode** on `legacy`. The main agent calls specialists directly and waits for their reports. All five are loaded by default, including the three-way parallel review. Try `Review my current diff for regressions and missing tests. Don't change any files.`
 
-If you need stronger boundaries, containerize or sandbox Pi. See [packages/coding-agent/docs/containerization.md](packages/coding-agent/docs/containerization.md) for three patterns:
+### Managed execution — recommended for multi-step work
 
-- **Gondolin extension**: keep `pi` and provider auth on the host while routing built-in tools and `!` commands into a local Linux micro-VM.
-- **Plain Docker**: run the whole `pi` process in a local container for simple isolation.
-- **OpenShell**: run the whole `pi` process in a policy-controlled sandbox.
+In `/settings`, change **Subagent execution mode** to `managed`, then run `/reload`. Or enter these commands one at a time:
 
-## Contributing
+```text
+/subagents mode managed
+/reload
+/subagents mode status
+```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [AGENTS.md](AGENTS.md) for project-specific rules (for both humans and agents).  Longer term plans for Pi can also be found in [RFCs](https://rfc.earendil.com/keyword/pi).
+Reopen `/settings` to see the managed controls. **Max concurrent subagent tasks** defaults to `3` (range `1`–`16`). A three-reviewer vetting call uses one task slot. Managed mode alone doesn't start background work, enable custom agents or save lessons.
+
+**Suggested setup:** start with managed execution, the default concurrency limit and **Implementation guidance** set to `medium`. Leave background tasks off until you have independent work you want to overlap. To go back, run `/subagents mode legacy` and `/reload` after outstanding work finishes.
+
+### Implementation mode — delegate one piece at a time
+
+```text
+/implementation-mode status
+/implementation-mode on
+```
+
+Ask zzpi to write a design and review it with you before implementation. For example:
+
+> Design CSV export for the existing reports page. Cover empty reports, quoting and embedded newlines. Write the plan under `docs/artifacts/implementationdocs/` and wait for my approval.
+
+Once approved, ask zzpi to implement the plan one piece at a time. Each worker gets acceptance criteria and focused checks. It records progress in `docs/artifacts/implementationdocs/ledgers/`. The main agent checks the diff, test results and ledger before moving on. A worker's confidence score alone isn't proof.
+
+Use `/implementation-mode off` to keep implementation with the main agent on this branch. This is **not** a read-only mode. To let a worker investigate failures and retry fixes within its assignment, enable **Allow implementation agent to debug** in `/settings`, keep **Use debuggersubagent** on and run `/reload`.
+
+### Goal mode — ask for a verified outcome
+
+With `vettingagents` enabled, start from an idle session:
+
+```text
+/goal Implement the approved CSV export plan. Prove that empty reports, quotes and embedded newlines work.
+```
+
+You can also point to a brief with `/goal @docs/export.md`. When the main agent would normally finish, three independent reviewers check the result. All three must agree it's ready. Otherwise zzpi can continue with a concrete next step or stop as **stalled, not verified** if progress runs out.
+
+Each round costs three reviewer runs. `/goal` shows the current goal. `/goal off` stops automatic review and continuation; `Escape` aborts the current run. [Goal mode details](packages/coding-agent/docs/subagents.md#goal-mode)
+
+## Configure your agents
+
+Open `/settings` and search for **Agent models and thinking**. For example, you can use a fast model for source lookups and a stronger reasoning model for review without changing the main conversation's model.
+
+- **Project model** applies to this checkout and takes precedence over **Global role model**. **Role thinking** sets that role's default reasoning level. Choose the default option in a picker to reset just that preference.
+- Search **Use** to load or unload a specialist across sessions, then `/reload`. A command such as `/readsubagent off` changes the active selection instead. It doesn't unload the role from other workers.
+- The scout can batch lookups with restricted [codemode](packages/coding-agent/docs/codemode.md). For Rust, install `rust-analyzer` and Cargo, then use `/readsubagent rust on` in a trusted Cargo workspace. This is a separate per-checkout opt-in.
+
+See [role profiles](packages/coding-agent/docs/subagents.md#configure-each-role) for model selection, credentials, tools and instructions.
+
+## Optional managed workflows
+
+Enable only the controls you need in `/settings`, then `/reload`. In a saved session, send one ordinary message before starting a manual sidetask, custom agent run or wrap. Submit each command while idle.
+
+### Background tasks and second opinions
+
+Enable **Background subagent tasks** to let the main agent launch independent jobs while it keeps working. Enable **Use sidetask** separately if you want a read-only second opinion:
+
+```text
+/sidetask run Compare streaming CSV output with building the entire file in memory. Recommend one for large reports.
+```
+
+With both settings on, the command returns a task ID. Without background execution it waits for the report. Use `/tasks` to inspect progress, `/tasks <id>` to view a job and `/tasks cancel <id>` to cancel it. Cancellation doesn't undo changes or charges. Collect reports before reloading or quitting.
+
+### Custom agents and review panels
+
+Set **Custom agents** to `global` for roles in `~/.pi/agent/custom-agents/`. For the project example below, choose `global-and-project` and ensure [trust](packages/coding-agent/docs/security.md#custom-agent-discovery) covers both the checkout root and working directory. Save this as `.zzpi/agents/test-reviewer.md` at the checkout root:
+
+```markdown
+---
+name: test-reviewer
+description: Find gaps in test coverage.
+tools: [read, grep, find, ls]
+---
+Compare the implementation with its tests. Cite the uncovered branch and suggest the smallest test that would exercise it.
+```
+
+Run `/reload`, then `/agents` to see the available IDs. Try `/agents run project:test-reviewer Check the CSV export tests`. Custom roles receive the assignment, not your conversation history, by default.
+
+If you also define `project:api-reviewer`, run both with one manual command:
+
+```text
+/fanout project:test-reviewer,project:api-reviewer -- Review CSV export for compatibility risks
+```
+
+`/fanout` returns a combined foreground report. You don't need it for built-in vetting. See [custom agents](packages/coding-agent/docs/subagents.md#custom-agents) and [parent workflows](packages/coding-agent/docs/subagents.md#parent-workflows) for shortcuts, context sharing, `/closeout-audit` and `/asset-review`.
+
+### Session wrap
+
+Enable **Native session wrap** to write a retrospective and a handoff without defining custom roles. In a trusted project, select a provider model and run:
+
+```text
+/session-wrap csv-export Quoting tests pass. Large reports still need a memory benchmark.
+```
+
+Explicit notes go to the model in one tool-free request and into both files under `docs/architecture/retrospectives/` and `docs/handoffs/`. Omit notes to use available task receipts locally. **Automatic session wrap** requires background execution and verified delivery of required tasks. It doesn't run on every exit. [Wrap options](packages/coding-agent/docs/subagents.md#session-wrap)
+
+### Project lessons
+
+zzpi can bring an approved lesson into a future request without training the model. Use a saved session, a private profile outside the checkout and a filesystem that supports POSIX ownership and owner-only permissions.
+
+1. In `/settings`, set **Subagent execution mode** to `managed` and enable **Learning: capture lessons** and **Learning: recall lessons**. Run `/reload`.
+2. Confirm `/trust` for the project root and working directory after opting in. Check `/learning status`, then run `/learning grant`.
+3. Propose a lesson: `/learning capture csv export | Quoted fields lost newlines | Test multiline fields on round trip | Other formats untested`.
+4. Use the returned ID with `/learning show <id>`. If the wording is right, run `/learning accept <id>`.
+5. Select the intended model and account. Only if you want to share approved matches, run `/learning disclose`. A later prompt like `Review CSV export` can now receive this advice on a [supported destination](packages/coding-agent/docs/subagents.md#recall-limits).
+
+Project records live in the Git-ignored plaintext file `.zzpi/learning/lessons.json` at the checkout root, or in the working directory outside Git. Consent and the file digest stay in your private profile. `/learning silence` stops future disclosure. `/learning revoke` also withdraws the checkout grant without deleting records.
+
+**Learning: observe checks** and **Learning: reflect after recheck** are separate switches. They can show a failed check, an edit and a successful rerun in memory. With capture enabled and granted, that sequence can propose a lesson, never approve one. [Learning and privacy](packages/coding-agent/docs/security.md#local-lessons)
+
+## Other ways to run zzpi
+
+| Interface | Command |
+|---|---|
+| Interactive terminal | `zzpi` |
+| Continue the last session in this directory | `zzpi --continue` |
+| One-shot text response | `zzpi -p "Summarize this repository"` |
+| JSON event stream | `zzpi --mode json "Summarize this repository"` |
+| [RPC subprocess](packages/coding-agent/docs/rpc.md) | `zzpi --mode rpc` |
+| [Local MCP server](packages/coding-agent/docs/subagents.md#use-the-scout-from-another-mcp-client) | `zzpi subagents-mcp --cwd /absolute/project/path` exposes the scout. Add `--implementation` to expose the enabled implementation worker too. |
+
+zzpi retains Pi's [extensions](packages/coding-agent/docs/extensions.md), [skills](packages/coding-agent/docs/skills.md), [prompt templates](packages/coding-agent/docs/prompt-templates.md), [themes](packages/coding-agent/docs/themes.md), [packages](packages/coding-agent/docs/packages.md) and [TypeScript SDK](packages/coding-agent/docs/sdk.md). Use `zzpi` instead of `pi` in the [CLI examples](packages/coding-agent/docs/cli.md).
+
+Automatic skill discovery is limited to Pi's own configuration directories. zzpi reads `AGENTS.md` and `AGENTS.override.md` without falling back to `CLAUDE.md`. It also supports inline previews in Sixel-capable Windows Terminal sessions.
+
+## Permissions and isolation
+
+zzpi runs with your operating-system permissions. Tools can read and change files outside the project, execute commands and send data to providers. **Project trust and role instructions are not a sandbox.** Review unfamiliar projects and custom agents before enabling them. Use [a container or VM](packages/coding-agent/docs/containerization.md) for stronger isolation. See the [security guide](packages/coding-agent/docs/security.md).
 
 ## Development
 
-```bash
-npm install --ignore-scripts  # Install all dependencies without running lifecycle scripts
-npm run build         # Refresh model data, then build all packages
-npm run build:offline # Rebuild using existing model data without network access
-npm run check         # Lint, format, and type check
-./test.sh            # Run tests (skips LLM-dependent tests without API keys)
-./pi-test.sh         # Run zzpi from source (can be run from any directory)
+From the repository root with Node.js 22.19 or newer:
+
+```sh
+npm ci --ignore-scripts
+node scripts/hydrate-pinned-model-catalog.mjs
+npm run build:offline
+./pi-test.sh
 ```
+
+`./pi-test.sh` launches zzpi from source in the caller's working directory. Run `npm run check` for formatting, lint and types, and `./test.sh` for the isolated test suite. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before contributing.
+
+<details>
+<summary>Packages, local installs and release builds</summary>
+
+The [zzpi CLI](packages/coding-agent) uses Pi's [agent runtime](packages/agent), [provider API](packages/ai), [terminal UI](packages/tui) and [telemetry contracts](packages/telemetry). Direct registry dependencies and internal workspace pins use exact versions. Install with `--ignore-scripts`. The root lockfile drives the [coding-agent install lock](packages/coding-agent/install-lock/) used for Nix builds.
 
 ### Using local packages outside the monorepo
 
-Build every public package into one coherent local artifact set:
+Build one set of local tarballs. Add `--offline-model-data` to use already hydrated data instead of refreshing it.
 
-```bash
+```sh
 npm run pack:packages -- --out .artifacts/pi-packages
-```
-
-This refreshes model data before building `pi-ai`. To avoid network access when
-model data is already hydrated, pass `--offline-model-data`.
-
-Then configure an external project to consume one package and resolve all of
-its Pi dependencies from the same artifact set. npm is the default:
-
-```bash
 node scripts/use-local-packages.mjs \
   --manifest .artifacts/pi-packages/manifest.json \
   --consumer ../my-project \
@@ -131,73 +250,23 @@ cd ../my-project
 npm install --ignore-scripts
 ```
 
-For a pnpm project, point `--consumer` at the workspace root:
+For pnpm, add `--package-manager pnpm` to the `node` command from the workspace root and use `pnpm install --ignore-scripts` in the consumer. Repeat `--package` for additional direct dependencies. Keep the artifact directory available: the consumer's overrides point to local tarballs.
 
-```bash
-node scripts/use-local-packages.mjs \
-  --manifest .artifacts/pi-packages/manifest.json \
-  --consumer ../my-project \
-  --package @earendil-works/pi-agent-core \
-  --package-manager pnpm
-cd ../my-project
-pnpm install --ignore-scripts
-```
+### Building standalone binaries from release source
 
-Repeat `--package` for each direct dependency. The command updates the
-consumer's `package.json` with content-addressed local `file:` references. It
-writes transitive overrides to `package.json` for npm or `pnpm-workspace.yaml`
-for pnpm. Keep the artifact directory available while installing or updating
-the consumer. Re-run both commands after changing Pi source.
+Building standalone binaries requires Node.js 22.19+, npm and Bun. Download the versioned source archive from [GitHub Releases](https://github.com/dezverev/pi/releases) and verify it against `SHA256SUMS`. The archive includes the release model data and native prebuilds.
 
-## Building standalone binaries from release source
-
-GitHub releases include a versioned source archive covered by the release's `SHA256SUMS` file. Extract it and run the same build script used for the official standalone binaries:
-
-```bash
+```sh
 VERSION="<release-version>"
 tar -xzf "pi-${VERSION}-source.tar.gz"
 cd "pi-${VERSION}"
 ./scripts/build-binaries.sh --offline-model-data --platform linux-x64 --out "$PWD/out"
 ```
 
-The archive includes release model data and native prebuilds. `--offline-model-data` uses that model data without refreshing provider catalogs. The script installs dependencies and builds the executable with its runtime assets; pass `--skip-install` if dependencies are already provided.
+Nix and release builds use [the base model catalog](nix/model-catalog.json) and [the OpenAI Responses pin](nix/openai-model-catalog.json). `npm run build` refreshes model data; `npm run build:offline` uses existing data. `npm run update:model-catalog-pin` evaluates a newer base pin.
 
-## Supply-chain hardening
-
-We treat npm dependency changes as reviewed code changes.
-
-- Direct external dependencies are pinned to exact versions. Internal workspace packages remain version-ranged.
-- `.npmrc` sets `save-exact=true` and `min-release-age=2` to avoid same-day dependency releases during npm resolution.
-- `package-lock.json` is the dependency ground truth. Pre-commit blocks accidental lockfile commits unless `PI_ALLOW_LOCKFILE_CHANGE=1` is set.
-- `npm run check` verifies pinned direct deps, native TypeScript import compatibility, and the generated coding-agent install lock.
-- The Nix build uses `packages/coding-agent/install-lock/`, generated from the root lockfile, to pin transitive deps. The npm package does not pin transitive deps.
-- Local release smoke tests and npm publication use the same tarball packer; npm publishes the validated tarballs rather than repacking workspace directories.
-- Local release installs, documented npm installs, and `pi update --self` use `--ignore-scripts` where supported.
-- CI installs with `npm ci --ignore-scripts`, and a scheduled GitHub workflow runs `npm audit --omit=dev` plus `npm audit signatures --omit=dev`.
-- Install lock generation has an explicit allowlist for dependency lifecycle scripts; new lifecycle-script deps fail checks until reviewed.
-
-## Share your OSS coding agent sessions
-
-If you use Pi or other coding agents for open source work, please share your sessions.
-
-Public OSS session data helps improve coding agents with real-world tasks, tool use, failures, and fixes instead of toy benchmarks.
-
-For the full explanation, see [this post on X](https://x.com/badlogicgames/status/2037811643774652911).
-
-To publish sessions, use [`badlogic/pi-share-hf`](https://github.com/badlogic/pi-share-hf). Read its README.md for setup instructions. All you need is a Hugging Face account, the Hugging Face CLI, and `pi-share-hf`.
-
-You can also watch [this video](https://x.com/badlogicgames/status/2041151967695634619), where I show how I publish my `pi-mono` sessions.
-
-I regularly publish my own `pi-mono` work sessions here:
-
-- [badlogicgames/pi-mono on Hugging Face](https://huggingface.co/datasets/badlogicgames/pi-mono)
+</details>
 
 ## License
 
-MIT
-
-<p align="center">
-  <a href="https://pi.dev">pi.dev</a> domain graciously donated by
-  <br /><br />
-  <a href="https://exe.dev"><img src="packages/coding-agent/docs/images/exy.png" alt="Exy mascot" width="48" /><br />exe.dev</a>
-</p>
+[MIT](LICENSE). zzpi is based on [Pi](https://github.com/earendil-works/pi) by Mario Zechner and contributors.
