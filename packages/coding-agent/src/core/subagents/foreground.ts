@@ -117,7 +117,7 @@ export class ForegroundDispatch {
 
 	issue({ assistantMessage, toolCall, args }: BeforeToolCallContext): void {
 		const research = toolCall.name === "sidetask";
-		if ((!research && !this.services.subagentName(toolCall.name)) || !args || typeof args !== "object") return;
+		if ((!research && !this.services.specialistName(toolCall.name)) || !args || typeof args !== "object") return;
 		const turnId = this.turn(assistantMessage);
 		this.calls.set(args, {
 			turnId,
@@ -275,14 +275,17 @@ export class ForegroundDispatch {
 	}
 
 	private register(tool: ToolDef, prepare: NativeTarget["prepare"], contextForking = false): ToolDef {
-		this.targets.set(tool.name, {
-			tool,
-			prepare,
-			contextForking,
-			// Match the native exception in the host module graph, not the lazy loader's cache.
-			preflightError:
-				tool.name === "implementationsubagent" ? this.services.ImplementationPreflightError : undefined,
-		});
+		// Goal settlement uses foreground admission but is never a detached or manual target.
+		if (tool.name !== "goalanalyzer") {
+			this.targets.set(tool.name, {
+				tool,
+				prepare,
+				contextForking,
+				// Match the native exception in the host module graph, not the lazy loader's cache.
+				preflightError:
+					tool.name === "implementationsubagent" ? this.services.ImplementationPreflightError : undefined,
+			});
+		}
 		return {
 			...tool,
 			execute: async (callId, args, signal, onUpdate, ctx) => {
@@ -526,23 +529,25 @@ export class ForegroundDispatch {
 		current: () => { manager: SubagentTaskManager | undefined; leafId: string | null; callable: boolean },
 	): ToolDef {
 		const {
-			subagentName,
+			specialistName,
 			createSubagentSettings,
 			createRoleRuntime,
 			getSubagentModels,
 			readProjectSubagentModel,
 			selectModel,
 			workerThinking,
+			createGoalAnalyzerTool,
 			createSubagentTools,
 		} = this.services;
-		const role = subagentName(tool.name);
+		const role = specialistName(tool.name);
 		if (!role || role !== tool.name) throw new Error("Unknown specialist");
 		return this.register(tool, (callId, input, turnId, _assistant, detached, _issue, group) => {
 			const { manager, leafId, callable } = current();
 			if (!manager || !callable) throw new Error(`${role} is no longer callable`);
 			const env = environment();
 			if (detached && env.taskContext) throw new Error("Nested task not allowed");
-			const host = !env.taskContext && role !== "visual-critic" ? this.customHost : undefined;
+			const host =
+				!env.taskContext && role !== "visual-critic" && role !== "goalanalyzer" ? this.customHost : undefined;
 			const ceiling = host?.current().nativeCallable;
 			const customHost =
 				host && ceiling?.has("custom_agent")
@@ -659,9 +664,12 @@ export class ForegroundDispatch {
 						},
 					};
 					if (role === "implementationsubagent" && !token) throw new Error("Missing implementation reservation");
-					const native = createSubagentTools(() => invocation, guidance, token ? { token } : undefined).find(
-						(candidate) => candidate.name === role,
-					)!;
+					const native =
+						role === "goalanalyzer"
+							? createGoalAnalyzerTool(() => invocation)
+							: createSubagentTools(() => invocation, guidance, token ? { token } : undefined).find(
+									(candidate) => candidate.name === role,
+								)!;
 					const value = await native.execute(
 						callId,
 						input,

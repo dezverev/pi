@@ -116,6 +116,7 @@ const ROLE_TOOLS: Record<SubagentName, readonly string[]> = {
 	implementationsubagent: ["read", "bash", "edit", "write", "grep", "find", "ls", "readsubagent"],
 	debuggersubagent: ["read", "bash", "grep", "find", "ls", "readsubagent"],
 	"visual-critic": [],
+	goalanalyzer: [], // Only the restricted profile's concrete tools, never the raw role settings.
 };
 
 type SidetaskAuthority = Pick<Parameters<typeof loadSidetaskProfile>[0], "parentModel" | "parentThinking"> & {
@@ -585,7 +586,12 @@ async function loadSpecialist(
 		readProjectModel(environment.cwd, task.name),
 		environment.model,
 	);
-	return { services: { ...services, model }, tools, canDebug, rustTool };
+	return {
+		services: { ...services, model },
+		tools: task.name === "goalanalyzer" ? (services.settingsManager.getDefaultTools() ?? []) : tools,
+		canDebug,
+		rustTool,
+	};
 }
 
 async function executeChild(
@@ -610,6 +616,7 @@ async function executeChild(
 			if (cleanup) cleanup.flush = () => runtime.settleCredentialWrites();
 		};
 		const isImplementation = task.name === "implementationsubagent";
+		const analyzer = task.name === "goalanalyzer";
 		const research = "load" in task;
 		const { services, tools, canDebug, rustTool } = research
 			? await task.load(signal, track)
@@ -646,6 +653,7 @@ async function executeChild(
 			(("scoutBatching" in services && services.scoutBatching && tools.includes("codemode")) ||
 				isImplementation ||
 				isDebugger ||
+				analyzer ||
 				research) &&
 			!tools.includes("tool_search") &&
 			!tools.some((name) => name.startsWith("mcp__"))
@@ -661,7 +669,7 @@ async function executeChild(
 		const sessionCwd = environment.requireIsolation ? resolve("/") : cwd;
 		const sessionDir = settingsManager.getSessionDir();
 		const sessionManager =
-			environment.persist && task.name !== "visual-critic"
+			environment.persist && !analyzer && task.name !== "visual-critic"
 				? SessionManager.create(cwd, sessionDir ? resolve(cwd, sessionDir) : getDefaultSessionDir(cwd, agentDir))
 				: SessionManager.inMemory(sessionCwd);
 		if (cleanup) {
@@ -689,6 +697,7 @@ async function executeChild(
 		}
 		const delegation =
 			!research &&
+			!analyzer &&
 			task.name !== "visual-critic" &&
 			environment.taskContext &&
 			environment.customHost &&
@@ -729,7 +738,7 @@ async function executeChild(
 		const { session } = await createAgentSession({
 			subagentHost: "worker",
 			specialistDelegation: delegation,
-			sidetaskWorker: task.name === "sidetask",
+			sidetaskWorker: task.name === "sidetask" || analyzer,
 			explicitWorker:
 				task.name === "custom_agent"
 					? {

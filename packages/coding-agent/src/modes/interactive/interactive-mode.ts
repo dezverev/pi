@@ -5320,7 +5320,7 @@ export class InteractiveMode {
 		if (!text.startsWith("/")) return false;
 		if (this.session.classifySubagentCommand(text) === "subagents") return true;
 		// Like extension commands, native goal controls must not wait in the compaction queue.
-		if (text === "/goal" || /^\/goal\s+off$/u.test(text)) return true;
+		if (text === "/goal" || /^\/goal\s+off$/u.test(text) || /^\/goalanalyzer(?:\s|$)/u.test(text)) return true;
 
 		const extensionRunner = this.session.extensionRunner;
 

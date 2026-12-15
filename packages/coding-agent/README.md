@@ -2,7 +2,7 @@
 
 zzpi is an agentic fork of [Pi](https://github.com/earendil-works/pi) for software engineering. You give one coding agent a task. It can send a scout to map the code, delegate one approved change at a time, and ask three independent reviewers to check the result against the actual project. The main agent integrates the work and verifies the outcome.
 
-Use zzpi if you want that workflow built in, without assembling a collection of extensions. For example, `/goal` lets you specify how a fix should be tested and have fresh reviewers check the evidence before the agent declares it done. Specialist calls take time and use additional tokens. See [what differs from upstream Pi](https://github.com/dezverev/pi#what-differs-from-upstream-pi).
+Use zzpi if you want that workflow built in, without assembling a collection of extensions. For example, `/goal` lets you specify how a fix should be tested and have an independent goal analyzer check the evidence before the agent declares it done. Specialist calls take time and use additional tokens. See [what differs from upstream Pi](https://github.com/dezverev/pi#what-differs-from-upstream-pi).
 
 ## Getting started
 
@@ -33,7 +33,8 @@ Start with an ordinary request, such as `Trace how this project parses CSV files
 | Use specialists directly | Keep **Subagent execution mode** on `legacy` (the default). [All five specialists](docs/subagents.md) are available by default. |
 | Limit concurrent work | In `/settings`, choose **Subagent execution mode** → `managed`. Run `/reload`, then `/subagents mode status`. The default is three top-level tasks per session. |
 | Delegate approved edits | Use `/implementation-mode on`. The worker follows a [written design](docs/subagents.md#delegate-an-implementation-piece), runs checks and records evidence. `/implementation-mode off` leaves edits to the main agent. |
-| Verify an outcome | Try `/goal Fix CSV export and test empty input and embedded newlines`. Three reviewers check each round. `/goal off` stops automatic continuation. [Goal mode](docs/subagents.md#goal-mode) works with either execution mode. |
+| Verify an outcome | Try `/goal Fix CSV export and test empty input and embedded newlines`. One [goal analyzer](docs/subagents.md#goal-mode) checks each round, even when `vettingagents` is off. Use `/goal off` to stop automatic continuation. |
+| Configure goal checks | Use `/goalanalyzer model` and `/goalanalyzer thinking` to open the pickers. `/goalanalyzer` shows the current settings. If you use an explicit `--tools` list, include `goalanalyzer`. |
 | Choose a specialist's model | In `/settings` → **Agent models and thinking**, select a role and its project model, global role model or thinking level. [Role configuration](docs/subagents.md#configure-each-role) |
 
 After switching to managed mode, reopen `/settings`. These options are independent and off by default. Run `/reload` after changing them.

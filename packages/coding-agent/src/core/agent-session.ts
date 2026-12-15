@@ -209,7 +209,7 @@ import type {
 	TaskSummary,
 } from "./subagents/task-manager.ts";
 import type { TaskBatchSummary, TaskTools } from "./subagents/task-tools.ts";
-import { createSubagentTools } from "./subagents/tools.ts";
+import { createGoalAnalyzerTool, createSubagentTools } from "./subagents/tools.ts";
 import {
 	buildSystemPrompt,
 	buildSystemPromptSections,
@@ -219,7 +219,7 @@ import {
 } from "./system-prompt.ts";
 import { type BashOperations, type BashToolInput, createLocalBashOperations } from "./tools/bash.ts";
 import { allToolNames, createAllToolDefinitions } from "./tools/index.ts";
-import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
+import { createToolDefinitionFromAgentTool, wrapToolDefinition } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
 import {
 	findLatestResponse,
@@ -1091,6 +1091,7 @@ export class AgentSession {
 	/** Registration settings are applied only when building the runtime, not when /settings saves them. */
 	private readonly _unloadedSubagents = new Set<string>();
 	private _disabledSubagents = new Set<string>();
+	#goalAnalyzer?: ToolDefinition;
 	private _goalController?: AbortController;
 	private _goalReviewController?: AbortController;
 	private readonly _goalInputs = new Set<Promise<unknown>>();
@@ -3724,23 +3725,32 @@ export class AgentSession {
 		return !this._agentRunAbortRequested && this.agent.hasQueuedMessages();
 	}
 
+	private _requireGoalAnalyzer(): ToolDefinition {
+		if (!this.#goalAnalyzer) throw new Error("Goal mode requires goalanalyzer to be available.");
+		return this.#goalAnalyzer;
+	}
+
 	private async _continueGoal(goal: GoalRun, priorLeaf: string | null, response: AssistantMessage): Promise<boolean> {
 		if (goal.signal.aborted || this._agentRunAbortRequested || this._lastActivityOutcome !== "completed")
 			return false;
-		this._extensionUIContext?.notify("Checking the goal with three vetting agents…", "info");
+		this._extensionUIContext?.notify("Checking the goal with goalanalyzer…", "info");
 		const controller = new AbortController();
 		this._goalReviewController = controller;
 		// Reviewer usage receipts can advance the leaf, but new work or edits supersede the decision.
 		const reviewBoundary = this._taskTools?.guarded ? this.sessionManager.getBranch().length : undefined;
 		let decision: Awaited<ReturnType<typeof reviewGoal>> | Error;
 		try {
+			const runner = this._extensionRunner;
+			const analyzer = wrapToolDefinition(this._requireGoalAnalyzer(), (id, signal) =>
+				runner.createToolContext(id, signal),
+			);
 			decision = await reviewGoal(
 				goal,
 				this.sessionManager,
 				priorLeaf,
 				{
 					assistantMessage: response,
-					tools: this._getCallableTools(),
+					tools: [analyzer],
 					context: { messages: this.messages, tools: this.agent.state.tools },
 					beforeToolCall: (context) => this._beforeToolCall(context),
 					afterToolCall: (context) => this._afterToolCall(context),
@@ -3769,7 +3779,7 @@ export class AgentSession {
 		}
 		if (this._taskTools?.hasRequirements && this._taskTools.outcome(false, true).outcome !== "verified") return false;
 		if (!(decision instanceof Error) && decision.status === "done") {
-			this._extensionUIContext?.notify("Goal complete: all three vetting agents approved.", "info");
+			this._extensionUIContext?.notify(`Goal complete: ${decision.message}`, "info");
 			return false;
 		}
 		this._appendCustomMessage({
@@ -4046,8 +4056,7 @@ export class AgentSession {
 			}
 			if (!this.isIdle || this._promptPreflightCount || this._goalController)
 				throw new Error("Start a goal when the session is idle.");
-			if (!this.getCallableToolNames().includes("vettingagents"))
-				throw new Error("Goal mode requires vettingagents to be enabled.");
+			this._requireGoalAnalyzer();
 			const brief = readGoal(argument, this._cwd);
 			const controller = new AbortController();
 			this._goalController = controller;
@@ -4209,8 +4218,9 @@ export class AgentSession {
 			notify(`${name} is disabled in /settings. Enable it there and run /reload.`, "warning");
 			return true;
 		}
-		if (!this._baseToolDefinitions.has(name) && name !== "implementationsubagent") return false;
-		if (!this._toolRegistry.has(name)) {
+		if (name !== "goalanalyzer" && !this._baseToolDefinitions.has(name) && name !== "implementationsubagent")
+			return false;
+		if (name === "goalanalyzer" ? !this.#goalAnalyzer : !this._toolRegistry.has(name)) {
 			notify(`${name} is unavailable in this session's tool selection.`, "warning");
 			return true;
 		}
@@ -4223,7 +4233,10 @@ export class AgentSession {
 			}
 			return true;
 		}
-		if (name === "implementationsubagent" && action === "config") {
+		if (
+			(name === "implementationsubagent" && action === "config") ||
+			(name === "goalanalyzer" && action === "status")
+		) {
 			try {
 				notify(describeSubagentProfile({ name, cwd: this._cwd, parentAgentDir: this._subagentAgentDir }));
 			} catch (error) {
@@ -4245,14 +4258,18 @@ export class AgentSession {
 		const edit = this._customEditEpoch;
 		const registration = this._baseToolDefinitions;
 		const generation = this.#customAgents;
-		const available = (name: SubagentProfileName | "custom_agent") =>
-			!this._baseToolsOverride &&
-			this._isAllowedTool(name) &&
-			!this._disabledSubagents.has(name) &&
-			this._toolRegistry.has(name) &&
-			registration.has(name) &&
-			this.getToolDefinition(name) === registration.get(name) &&
-			(name !== "sidetask" || this.effectiveSubagentExecution.tasks.sidetask);
+		const available = (name: SubagentProfileName | "custom_agent") => {
+			if (name === "goalanalyzer") return !!this.#goalAnalyzer;
+			return (
+				!this._baseToolsOverride &&
+				this._isAllowedTool(name) &&
+				!this._disabledSubagents.has(name) &&
+				this._toolRegistry.has(name) &&
+				registration.has(name) &&
+				this.getToolDefinition(name) === registration.get(name) &&
+				(name !== "sidetask" || this.effectiveSubagentExecution.tasks.sidetask)
+			);
+		};
 		const check = (name: SubagentProfileName | "custom_agent", expected = edit) => {
 			this._assertRuntimeReady();
 			this._assertManualCommandIdle("settings");
@@ -4269,7 +4286,7 @@ export class AgentSession {
 				throw new Error("Stale role selection. Reopen /settings.");
 		};
 		const choices: RolePreferenceChoice[] = [];
-		for (const name of [...SUBAGENT_NAMES, "sidetask"] as const) {
+		for (const name of [...SUBAGENT_NAMES, "goalanalyzer", "sidetask"] as const) {
 			if (!available(name)) continue;
 			for (const action of ["model", "globalmodel", "thinking"] as const) {
 				choices.push({
@@ -4408,6 +4425,10 @@ export class AgentSession {
 			}
 			return true;
 		}
+		if (name === "goalanalyzer") {
+			notify(`Usage: /${name} ${subagentArgumentHint(name)}`, "warning");
+			return true;
+		}
 		const active = this.getActiveToolNames();
 		const enabled = active.includes(name);
 		switch (action) {
@@ -4507,6 +4528,8 @@ export class AgentSession {
 	}
 
 	private _assertOrdinaryInput(text: string): void {
+		if (/^\s*\/goalanalyzer(?:\s|$)/u.test(text))
+			throw new Error('Subagent command "/goalanalyzer" cannot be queued or expanded. Use prompt() instead.');
 		const command = this.classifySubagentCommand(text);
 		if (command === "tasks") throw new Error("Cannot queue or expand /tasks. Use the interactive UI or task APIs.");
 		if (command) throw new Error(`Cannot queue or expand /${command}. Use prompt() directly instead.`);
@@ -6824,7 +6847,9 @@ export class AgentSession {
 		}
 		const allCustomTools = candidates.filter(
 			({ definition: { name } }) =>
-				this._isAllowedTool(name) && !(subagentName(name) && this._baseToolDefinitions.has(name)),
+				name !== "goalanalyzer" &&
+				this._isAllowedTool(name) &&
+				!(subagentName(name) && this._baseToolDefinitions.has(name)),
 		);
 		const definitionRegistry = new Map<string, ToolDefinitionEntry>(
 			Array.from(this._baseToolDefinitions.entries())
@@ -7178,6 +7203,7 @@ export class AgentSession {
 		this._baseToolDefinitions = new Map(
 			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition]),
 		);
+		this.#goalAnalyzer = undefined;
 		this._unloadedSubagents.clear();
 		if (!this.settingsManager.getUseReadSubagent()) this._unloadedSubagents.add("readsubagent");
 		if (!this.settingsManager.getUseVettingAgents()) this._unloadedSubagents.add("vettingagents");
@@ -7215,6 +7241,21 @@ export class AgentSession {
 			const guidance = this.settingsManager.getImplementationGuidance();
 			// SDK callers can retain execute across reloads. Each build owns a distinct registration map.
 			const registration = this._baseToolDefinitions;
+			// Private settlement capability, not part of the public defaultTools or active loadout.
+			if (
+				this.subagentHost !== "worker" &&
+				(this._usesDefaultTools || this._allowedTools) &&
+				this._isAllowedTool("goalanalyzer") &&
+				applyToolModifiers(["goalanalyzer"], this._defaultToolModifiers).includes("goalanalyzer")
+			) {
+				const analyzer = createGoalAnalyzerTool(environment);
+				this.#goalAnalyzer =
+					this._foreground?.wrap(analyzer, environment, guidance, () => ({
+						manager: this._taskManager,
+						leafId: this.sessionManager.getLeafId(),
+						callable: registration === this._baseToolDefinitions,
+					})) ?? analyzer;
+			}
 			for (const tool of createSubagentTools(environment, guidance)) {
 				if (this._unloadedSubagents.has(tool.name)) continue;
 				const dispatch: ToolDefinition =

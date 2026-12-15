@@ -42,6 +42,8 @@ const controls = InteractiveMode.prototype as unknown as {
 	submitAgentsCommand(text: string): Promise<void>;
 	submitStreamingInput(text: string, behavior: "steer" | "followUp"): Promise<void>;
 	submitPendingInput(text: string): Promise<void>;
+	isExtensionCommand(text: string): boolean;
+	queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	rejectBusySubmission(text: string): boolean;
 	handleFollowUp(this: SubmitContext): Promise<void>;
@@ -215,6 +217,71 @@ describe("InteractiveMode /agents", () => {
 		expect(dormant.isExtensionCommand).toHaveBeenCalledWith(run);
 		expect(dormant.session.prompt).toHaveBeenCalledExactlyOnceWith(run);
 		expect(dormant.editor.addToHistory).toHaveBeenCalledWith(run);
+	});
+});
+
+describe("InteractiveMode goal controls during compaction", () => {
+	function setup() {
+		const context = Object.assign(createSubmitContext(), {
+			isExtensionCommand: controls.isExtensionCommand,
+			rejectBusySubmission: controls.rejectBusySubmission,
+			queueCompactionMessage: controls.queueCompactionMessage,
+			compactionQueuedMessages: [] as { text: string; mode: "steer" | "followUp" }[],
+			updatePendingMessagesDisplay: vi.fn(),
+			showStatus: vi.fn(),
+			showError: vi.fn(),
+		});
+		const session = Object.assign(context.session, {
+			isCompacting: true,
+			classifySubagentCommand: () => undefined,
+			extensionRunner: { getCommand: () => undefined },
+			steer: vi.fn(),
+			followUp: vi.fn(),
+			clearQueue: vi.fn(),
+		});
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		return { context, session };
+	}
+
+	it.each(["Enter", "Alt+Enter"])("dispatches only exact local controls immediately via %s", async (key) => {
+		const { context, session } = setup();
+		const local = [
+			"/goalanalyzer",
+			"/goalanalyzer model",
+			"/goalanalyzer globalmodel reset",
+			"/goalanalyzer\tthinking high",
+			"/goal",
+			"/goal off",
+		];
+		const queued = ["/goalanalyzer-extra model", "/goalanalyzers", "/goal build the app"];
+		for (const text of [...local, ...queued]) {
+			Object.assign(context.editor, { getText: () => text });
+			if (key === "Enter") await context.defaultEditor.onSubmit?.(text);
+			else await controls.handleFollowUp.call(context);
+		}
+		expect(vi.mocked(session.prompt).mock.calls).toEqual(local.map((text) => [text]));
+		expect(context.compactionQueuedMessages).toEqual(
+			queued.map((text) => ({ text, mode: key === "Enter" ? "steer" : "followUp" })),
+		);
+		expect(session.steer).not.toHaveBeenCalled();
+		expect(session.followUp).not.toHaveBeenCalled();
+	});
+
+	it("dispatches previously queued analyzer controls without losing later steering on retry", async () => {
+		const { context, session } = setup();
+		context.compactionQueuedMessages.push({ text: "/goalanalyzer model", mode: "steer" });
+		await context.defaultEditor.onSubmit?.("/goalanalyzer thinking high");
+		await context.defaultEditor.onSubmit?.("continue here");
+		expect(session.prompt).toHaveBeenCalledExactlyOnceWith("/goalanalyzer thinking high");
+
+		session.isCompacting = false;
+		await controls.flushCompactionQueue.call(context, { willRetry: true });
+		expect(session.prompt).toHaveBeenCalledTimes(2);
+		expect(session.prompt).toHaveBeenLastCalledWith("/goalanalyzer model");
+		expect(session.steer).toHaveBeenCalledExactlyOnceWith("continue here");
+		expect(session.followUp).not.toHaveBeenCalled();
+		expect(session.clearQueue).not.toHaveBeenCalled();
+		expect(context.compactionQueuedMessages).toEqual([]);
 	});
 });
 

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Dedicated goal analyzer](docs/subagents.md#goal-mode):** `/goal` now uses one specialized evaluator instead of three vetting agents. Choose its model and reasoning level with `/goalanalyzer model` and `/goalanalyzer thinking`. The analyzer checks the evidence, suggests one concrete next step or explains what's blocking completion. Repeated answers no longer count as progress.
+
+### Breaking Changes
+
+- For automatic goal checks, include `goalanalyzer` in explicit `--tools` lists and match `goalanalyzer` instead of `vettingagents` in `tool_call` and `tool_result` hooks. To disable automatic goal checks, use `--exclude-tools goalanalyzer`. Ordinary three-way vetting remains separate.
+
 ## [1.11.0] - 2026-12-15
 
 ### New Features

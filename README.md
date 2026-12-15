@@ -4,13 +4,13 @@
 
 The idea is simple: **parallelize investigation and review, keep implementation focused, and make the main agent responsible for the result.** All five specialists are enabled by default. You don't need an orchestration plugin or custom agent files.
 
-[Install](#getting-started) · [Choose a mode](#choose-a-mode) · [Configure agents](#configure-your-agents) · [Project lessons](#project-lessons) · [Documentation](packages/coding-agent/docs/index.md) · [Releases](https://github.com/dezverev/pi/releases)
+[Install](#getting-started) · [Choose a mode](#choose-a-mode) · [Goal mode](#goal-mode--ask-for-a-verified-outcome) · [Configure agents](#configure-your-agents) · [Project lessons](#project-lessons) · [Documentation](packages/coding-agent/docs/index.md) · [Releases](https://github.com/dezverev/pi/releases)
 
 ## What differs from upstream Pi
 
 Upstream Pi gives you a small, extensible coding agent and leaves workflows like subagent delegation to extensions. zzpi keeps the terminal, model support, sessions and extension system, but builds an engineering workflow into the agent itself.
 
-For example, suppose you ask for CSV export. The code works on a sample file, but what happens when a field contains a newline? In zzpi, a scout can locate the existing serializer, an implementation worker can add the export and tests, and fresh reviewers can compare the diff against your requirements and point out the untested case. With `/goal`, that finding can send the main agent back to work before it hands you the result.
+For example, suppose you ask for CSV export. The code works on a sample file, but what happens when a field contains a newline? In zzpi, a scout can locate the existing serializer, an implementation worker can add the export and tests, and fresh reviewers can compare the diff against your requirements and point out the untested case. In `/goal` mode, a separate goal analyzer checks whether the requested cases are covered and can send the main agent back to work.
 
 | Built-in specialist | What it contributes |
 |---|---|
@@ -118,15 +118,24 @@ Use `/implementation-mode off` to keep implementation with the main agent on thi
 
 ### Goal mode — ask for a verified outcome
 
-With `vettingagents` enabled, start from an idle session:
+Start from an idle session and name the evidence you want:
 
 ```text
 /goal Implement the approved CSV export plan. Prove that empty reports, quotes and embedded newlines work.
 ```
 
-You can also point to a brief with `/goal @docs/export.md`. When the main agent would normally finish, three independent reviewers check the result. All three must agree it's ready. Otherwise zzpi can continue with a concrete next step or stop as **stalled, not verified** if progress runs out.
+You can also point to a brief with `/goal @docs/export.md`. When the main agent would normally finish, one fresh `goalanalyzer` checks the result against the goal. It confirms completion, gives the same agent one concrete next step, or explains why work is blocked. Automatic continuation stops after two retries without material progress.
 
-Each round costs three reviewer runs. `/goal` shows the current goal. `/goal off` stops automatic review and continuation; `Escape` aborts the current run. [Goal mode details](packages/coding-agent/docs/subagents.md#goal-mode)
+The analyzer has its own settings. Changing them leaves the main agent and `vettingagents` alone.
+
+| Command | Effect |
+|---|---|
+| `/goalanalyzer` | Show the analyzer's model, where it was set and its thinking level. |
+| `/goalanalyzer model` | Pick a model for this project. Use `/goalanalyzer globalmodel` for the default across projects. |
+| `/goalanalyzer thinking` | Pick a reasoning level, or set it directly with `/goalanalyzer thinking high`. |
+| `/goal` or `/goal off` | Check status or stop automatic checks without interrupting the worker. Press `Escape` to abort the run. |
+
+**Upgrading from three-reviewer goal mode?** You no longer need to enable `vettingagents` for `/goal`. If you use an explicit `--tools` list, include `goalanalyzer`. [Goal mode details](packages/coding-agent/docs/subagents.md#goal-mode)
 
 ## Configure your agents
 

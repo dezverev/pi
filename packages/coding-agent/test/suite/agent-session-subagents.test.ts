@@ -69,6 +69,7 @@ describe("built-in subagents", () => {
 				{ id: "parent", input: ["text"] },
 				{ id: "scout", input: ["text"], reasoning: true },
 				{ id: "vetter", name: "Granite Large", input: ["text"] },
+				{ id: "analyzer", input: ["text"], reasoning: true },
 				{ id: "critic", input: ["text", "image"] },
 			],
 		});
@@ -93,6 +94,7 @@ describe("built-in subagents", () => {
 		);
 		profile("readsubagent", "scout");
 		profile("vettingagents", "vetter");
+		profile("goalanalyzer", "analyzer", { defaultThinkingLevel: "low" });
 		profile("implementationsubagent", "scout");
 		profile("debuggersubagent", "vetter");
 		profile("visual-critic", "critic");
@@ -1153,7 +1155,19 @@ describe("built-in subagents", () => {
 			expect(notify).toHaveBeenCalledWith(expect.stringContaining(`${name} is disabled in /settings`), "warning");
 		}
 		expect(session.messages).toEqual([]);
-		await expect(session.prompt("/goal Check the results")).rejects.toThrow("requires vettingagents");
+		// Reload clears the test provider registration. Goal analysis still works without vetting.
+		const transport = registerFauxProvider({ api: harness.faux.api, models: harness.models });
+		try {
+			transport.setResponses([fauxAssistantMessage("Results checked"), goalDone("The results were checked.")]);
+			await session.prompt("/goal Check the results");
+			expect(notify).toHaveBeenCalledWith("Goal complete: The results were checked.", "info");
+			expect(session.getLastAssistantText()).toBe("Results checked");
+			expect(session.sessionManager.getEntries().filter((e) => e.type === "usage")).toMatchObject([
+				{ note: "goalanalyzer", model: "analyzer" },
+			]);
+		} finally {
+			transport.unregister();
+		}
 
 		session.settingsManager.setUseReadSubagent(true);
 		await session.reload();
@@ -1831,7 +1845,7 @@ describe("built-in subagents", () => {
 						});
 					},
 				],
-				[...taskNames, "readsubagent", "vettingagents"],
+				[...taskNames, "readsubagent", "goalanalyzer"],
 			);
 			const { session } = run;
 			const manager = session.subagentTaskManager!;
@@ -1911,13 +1925,13 @@ describe("built-in subagents", () => {
 						pi.on("tool_call", async (event) => {
 							if (event.toolName === "task_result" && kind === "switched")
 								dropped = installDroppingProvider(session, "extension");
-							if (event.toolName === "vettingagents") reviews++;
+							if (event.toolName === "goalanalyzer") reviews++;
 							if (event.toolName === "readsubagent" && event.parentToolCallId === "fail")
 								return { block: true, reason: "fixture failure" };
 						});
 						if (kind === "stale")
 							pi.on("tool_result", async (event) => {
-								if (event.toolName === "vettingagents" && reviews === 1)
+								if (event.toolName === "goalanalyzer" && reviews === 1)
 									await session.steer("updated goal input");
 							});
 						if (kind === "redacted" || kind === "stale")
@@ -1928,7 +1942,7 @@ describe("built-in subagents", () => {
 							});
 					},
 				],
-				[...taskNames, "readsubagent", "vettingagents"],
+				[...taskNames, "readsubagent", "goalanalyzer"],
 			);
 			const { session } = run;
 			const manager = session.subagentTaskManager!;
@@ -1972,9 +1986,7 @@ describe("built-in subagents", () => {
 						{ stopReason: "toolUse" },
 					),
 				fauxAssistantMessage(kind === "empty" ? "   " : "finished"),
-				...Array.from({ length: 3 }, () =>
-					fauxAssistantMessage(JSON.stringify({ verdict: "DONE", findings: [], verificationGaps: [] })),
-				),
+				goalDone("The answer incorporates the required report."),
 				...(kind === "stale" ? [fauxAssistantMessage("revised answer")] : []),
 			]);
 			await session.prompt("/goal verify results");
@@ -1985,6 +1997,7 @@ describe("built-in subagents", () => {
 			if (kind === "retry")
 				expect(JSON.stringify(requests.mock.calls[2][1].messages)).not.toContain("Retrieve required reports");
 			expect(reviews).toBe(verified || kind === "stale" ? 1 : 0);
+			expect(run.getPendingResponseCount()).toBe(1 - reviews);
 			const tasks = manager.list().filter((t) => t.detached);
 			if (kind === "switched") expect(dropped).toHaveLength(1);
 			const hidden = kind === "redacted" || kind === "switched";
@@ -2025,7 +2038,7 @@ describe("built-in subagents", () => {
 						});
 					},
 				],
-				[...taskNames, "readsubagent", "vettingagents"],
+				[...taskNames, "readsubagent", "goalanalyzer"],
 			);
 			const { session } = run;
 			const manager = session.subagentTaskManager!;
@@ -5414,8 +5427,8 @@ describe("built-in subagents", () => {
 		},
 	);
 
-	test("reviews a goal document in separate sessions and continues the same worker until unanimous approval", async () => {
-		const run = await start();
+	bothModes("%s uses a fresh analyzer per goal review and continues the same worker until approval", async (mode) => {
+		const run = await start({ mode });
 		const notify = vi.fn();
 		await run.session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
 		const path = join(root, "design brief.md");
@@ -5426,19 +5439,16 @@ describe("built-in subagents", () => {
 			expect(request).toContain("Test empty CSV input");
 			expect(request).toContain("CSV implemented");
 			expect(request).not.toMatch(/private history|mutated brief/);
-			const missing = request.startsWith("Assigned lens: Research") && !request.includes("Test passes");
+			const packet = JSON.parse(request);
+			if (packet.latestWorkerResponse === "Test passes") return goalDone("The empty-input regression passes.");
+			expect(packet.latestWorkerResponse).toBe("CSV implemented");
 			return fauxAssistantMessage(
 				JSON.stringify({
-					verdict: missing ? "CONTINUE" : "DONE",
-					findings: [],
-					verificationGaps: missing ? ["The empty-input regression is unverified."] : [],
-					...(missing && {
-						goal: {
-							progress: "unchanged",
-							evidence: "No focused CSV test was run.",
-							nextAction: { step: "Add an empty-input regression test.", repeatsEarlierAttempt: false },
-						},
-					}),
+					verdict: "CONTINUE",
+					progress: "unchanged",
+					evidence: "No focused CSV test was run.",
+					gap: "The empty-input regression is unverified.",
+					nextAction: { step: "Add an empty-input regression test.", repeatsEarlierAttempt: false },
 				}),
 			);
 		};
@@ -5449,44 +5459,53 @@ describe("built-in subagents", () => {
 				return fauxAssistantMessage("CSV implemented");
 			},
 			review,
-			review,
-			review,
 			(ctx) => {
 				expect(JSON.stringify(ctx.messages)).toContain("private history");
 				expect(JSON.stringify(ctx.messages.at(-1))).toContain("Add an empty-input regression test.");
 				return fauxAssistantMessage("Test passes");
 			},
 			review,
-			review,
-			review,
 			fauxAssistantMessage("ordinary reply"),
 		]);
 		await run.session.prompt("unrelated turn");
 		await run.session.prompt("/goal @design brief.md");
-		expect(notify).toHaveBeenCalledWith(expect.stringContaining("all three vetting agents approved"), "info");
-		expect(
-			run.session.sessionManager.getEntries().filter((e) => e.type === "usage" && e.model === "vetter"),
-		).toHaveLength(6);
+		expect(notify).toHaveBeenCalledWith("Goal complete: The empty-input regression passes.", "info");
+		expect(run.session.getLastAssistantText()).toBe("Test passes");
+		const usage = { kind: "subagent", note: "goalanalyzer", model: "analyzer" };
+		expect(run.session.sessionManager.getEntries().filter((e) => e.type === "usage")).toMatchObject([usage, usage]);
+		if (mode === "managed") {
+			const tasks = run.session.subagentTaskManager!.list();
+			const analyzer = {
+				role: "goalanalyzer",
+				model: "faux/analyzer",
+				thinking: "low",
+				childCount: 1,
+				state: "completed",
+				goalId: expect.any(String),
+			};
+			expect(tasks).toMatchObject([analyzer, analyzer]);
+			expect(tasks[0].goalId).toBe(tasks[1].goalId);
+			expect(tasks[0].id).not.toBe(tasks[1].id);
+		}
 		await run.session.prompt("ordinary turn");
 		expect(run.getPendingResponseCount()).toBe(0);
 	});
 
 	bothModes("%s incomplete goal reviews never approve or restart the worker", async (mode) => {
 		const run = await start({ mode });
-		run.setResponses([
-			fauxAssistantMessage("Finished"),
-			...Array.from({ length: 3 }, () => fauxAssistantMessage("malformed")),
-		]);
+		run.setResponses([fauxAssistantMessage("Finished"), fauxAssistantMessage("malformed")]);
 		await expect(run.session.prompt("/goal Finish the design")).rejects.toThrow("Goal not verified");
 		if (mode === "managed")
 			expect(run.session.subagentTaskManager?.list()).toMatchObject([
-				{ role: "vettingagents", childCount: 3, state: "failed", goalId: expect.any(String) },
+				{ role: "goalanalyzer", childCount: 1, state: "failed", goalId: expect.any(String) },
 			]);
 		expect(run.session.isIdle).toBe(true);
 		expect(run.session.getLastAssistantText()).toBe("Finished");
 	});
 
-	const goalDone = () => fauxAssistantMessage(JSON.stringify({ verdict: "DONE", findings: [], verificationGaps: [] }));
+	function goalDone(evidence = "The worker answer meets the requested conditions.") {
+		return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", evidence }));
+	}
 	const goalContinue = (
 		progress: "answer" | "toolEvidence" | "unchanged",
 		evidence: string,
@@ -5496,9 +5515,10 @@ describe("built-in subagents", () => {
 		fauxAssistantMessage(
 			JSON.stringify({
 				verdict: "CONTINUE",
-				findings: [],
-				verificationGaps: ["The requested check is still incomplete."],
-				goal: { progress, evidence, nextAction: step ? { step, repeatsEarlierAttempt } : undefined },
+				progress,
+				evidence,
+				gap: "The requested check is still incomplete.",
+				nextAction: step ? { step, repeatsEarlierAttempt } : undefined,
 			}),
 		);
 
@@ -5511,7 +5531,7 @@ describe("built-in subagents", () => {
 					createCodemodeExtension(),
 					(pi) => {
 						pi.on("tool_call", async (event) => {
-							if (event.toolName === "vettingagents") reviews.push(String(event.input.task));
+							if (event.toolName === "goalanalyzer") reviews.push(String(event.input.task));
 						});
 						if (kind === "redact")
 							pi.on("context", async (event) => {
@@ -5520,7 +5540,7 @@ describe("built-in subagents", () => {
 							});
 					},
 				],
-				[...taskNames, "readsubagent", "codemode", "vettingagents"],
+				[...taskNames, "readsubagent", "codemode", "goalanalyzer"],
 			);
 			const { session } = run;
 			const manager = session.subagentTaskManager!;
@@ -5544,7 +5564,6 @@ describe("built-in subagents", () => {
 			};
 			const worker = () => fauxAssistantMessage("private worker report");
 			const again = ["repeat", "equivalent", "changed", "request"].includes(kind);
-			const next = () => goalContinue("toolEvidence", "First attempt", "Inspect another source file");
 			const prior = kind === "foreign" || kind === "discard";
 			if (prior) {
 				run.setResponses([startTask(), worker(), fauxAssistantMessage("prior turn")]);
@@ -5556,9 +5575,7 @@ describe("built-in subagents", () => {
 				fauxAssistantMessage("answer"),
 				...(again
 					? [
-							next(),
-							next(),
-							next(),
+							goalContinue("toolEvidence", "First attempt", "Inspect another source file"),
 							...(kind === "repeat"
 								? []
 								: [
@@ -5573,8 +5590,6 @@ describe("built-in subagents", () => {
 							fauxAssistantMessage("next answer"),
 						]
 					: []),
-				goalDone(),
-				goalDone(),
 				goalDone(),
 			]);
 			await session.prompt("/goal check evidence");
@@ -5601,10 +5616,10 @@ describe("built-in subagents", () => {
 				[
 					(pi) => {
 						pi.on("tool_call", async (event) => {
-							if (event.toolName === "vettingagents") reviews.push(String(event.input.task));
+							if (event.toolName === "goalanalyzer") reviews.push(String(event.input.task));
 						});
 						pi.on("tool_result", async (event) => {
-							if (event.toolName !== "vettingagents") return;
+							if (event.toolName !== "goalanalyzer") return;
 							if (kind === "off") await session.prompt("/goal off");
 							if (kind === "edit")
 								session.sessionManager.appendContextEdit(
@@ -5614,7 +5629,7 @@ describe("built-in subagents", () => {
 						});
 					},
 				],
-				[...taskNames, "visual-critic", "implementationsubagent", "vettingagents"],
+				[...taskNames, "visual-critic", "implementationsubagent", "goalanalyzer"],
 			);
 			const { session } = run;
 			const events = settlements(session);
@@ -5664,7 +5679,10 @@ describe("built-in subagents", () => {
 					required,
 				),
 			);
-			const next = () => goalContinue("toolEvidence", "report", "Inspect missing file");
+			const review =
+				kind === "off" || kind === "edit"
+					? goalContinue("toolEvidence", "report", "Inspect missing file")
+					: goalDone();
 			run.setResponses([
 				fauxAssistantMessage([fauxToolCall("task_start", { role, request, required: !optional })], {
 					stopReason: "toolUse",
@@ -5674,11 +5692,7 @@ describe("built-in subagents", () => {
 						stopReason: "toolUse",
 					}),
 				fauxAssistantMessage("answer"),
-				...(!accepted
-					? []
-					: kind === "off" || kind === "edit"
-						? [next(), next(), next()]
-						: [goalDone(), goalDone(), goalDone()]),
+				...(accepted ? [review] : []),
 				fauxAssistantMessage("must not run"),
 			]);
 			await session.prompt("/goal verify gate");
@@ -5709,11 +5723,11 @@ describe("built-in subagents", () => {
 				(pi) => {
 					pi.on("tool_call", async (event) => {
 						if (event.toolName === "readsubagent") await release.promise;
-						if (event.toolName === "vettingagents") reviews.push(String(event.input.task));
+						if (event.toolName === "goalanalyzer") reviews.push(String(event.input.task));
 					});
 				},
 			],
-			[...taskNames, "readsubagent", "vettingagents"],
+			[...taskNames, "readsubagent", "goalanalyzer"],
 		);
 		const { session } = run;
 		const manager = session.subagentTaskManager!;
@@ -5721,8 +5735,6 @@ describe("built-in subagents", () => {
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("task_start", optionalLaunch)], { stopReason: "toolUse" }),
 			fauxAssistantMessage("answer"),
-			goalDone(),
-			goalDone(),
 			goalDone(),
 			fauxAssistantMessage("optional outcome"),
 			fauxAssistantMessage("unexpected continuation"),
@@ -5757,8 +5769,6 @@ describe("built-in subagents", () => {
 		run.setResponses([
 			fauxAssistantMessage("The normal case works."),
 			review,
-			goalDone(),
-			goalDone(),
 			(ctx) => {
 				expect(JSON.stringify(ctx.messages.at(-1))).toContain(action);
 				return fauxAssistantMessage([fauxToolCall("write", { path: "export.csv", content: "id\n" })], {
@@ -5767,16 +5777,12 @@ describe("built-in subagents", () => {
 			},
 			fauxAssistantMessage("Header type now specified in the fixture."),
 			review,
-			review,
-			goalDone(),
 			(ctx) => {
 				const feedback = JSON.stringify(ctx.messages.at(-1));
 				expect(feedback).toContain(nextStep);
 				expect(feedback).not.toContain("No material progress");
 				return fauxAssistantMessage("The required CSV fixtures are now ready.");
 			},
-			goalDone(),
-			goalDone(),
 			goalDone(),
 		]);
 		await run.session.prompt("/goal Check the results");
@@ -5790,18 +5796,15 @@ describe("built-in subagents", () => {
 			expect(JSON.stringify(ctx.messages.at(-1))).not.toContain("No material progress");
 			return fauxAssistantMessage(answer);
 		};
-		const review = (evidence: string, action: string) =>
-			Array.from({ length: 3 }, () => goalContinue("answer", evidence, action));
+		const review = (evidence: string, action: string) => goalContinue("answer", evidence, action);
 		run.setResponses([
 			fauxAssistantMessage("Design: cache up to 100 rows."),
-			...review("The proposal specifies a capacity.", "Add an eviction algorithm and a worked example."),
+			review("The proposal specifies a capacity.", "Add an eviction algorithm and a worked example."),
 			followUp("Use LRU: inserting row 101 evicts the least recently accessed row."),
-			...review("The answer now specifies and illustrates eviction.", "Specify what to return for a cache miss."),
+			review("The answer now specifies and illustrates eviction.", "Specify what to return for a cache miss."),
 			followUp("On a miss, load the row from disk and insert it using LRU."),
-			...review("The design now covers cache misses.", "Explain how concurrent misses for the same key are merged."),
+			review("The design now covers cache misses.", "Explain how concurrent misses for the same key are merged."),
 			followUp("Keep a shared in-flight promise per key until the disk read settles."),
-			goalDone(),
-			goalDone(),
 			goalDone(),
 		]);
 		await run.session.prompt("/goal Write a complete cache design in this reply");
@@ -5837,40 +5840,30 @@ describe("built-in subagents", () => {
 					const novel = behavior === "noisy check" ? '["bash"]' : "[]";
 					expect(request).toContain(`"newWorkerToolResults":${novel}`);
 				}
-				const noisyLens = request.startsWith("Assigned lens: Research");
-				// One lens misreads timing noise as evidence; for identical results even a majority cannot reset the guard.
-				const progress = behavior !== "noisy check" || noisyLens ? "toolEvidence" : "unchanged";
+				// The analyzer discounts timing noise; the local guard rejects unsupported claims of tool progress.
+				const progress = behavior === "noisy check" ? "unchanged" : "toolEvidence";
 				return goalContinue(
 					progress,
 					`Attempt ${attempt}: the same required live check is unobserved.`,
 					attempt === 0
 						? "Inspect the native launcher for a built-in smoke mode."
-						: noisyLens
-							? "Look through the desktop launcher for a smoke-test switch."
-							: "Run the input-mapping test in isolation to narrow the unverified behavior.",
-					attempt > 0 && noisyLens,
+						: "Run the input-mapping test in isolation to narrow the unverified behavior.",
 				);
 			};
 			const [lastAction, ...lastStatus] = worker(2);
 			run.setResponses([
 				...worker(0),
 				review(0),
-				review(0),
-				review(0),
 				...worker(1),
-				review(1),
-				review(1),
 				review(1),
 				(ctx) => {
 					const feedback = JSON.stringify(ctx.messages.at(-1));
 					expect(feedback).toContain("No material progress in the last attempt. Change tactics");
 					expect(feedback).toContain("Next action: Run the input-mapping test in isolation");
-					expect(feedback).not.toContain("Look through the desktop launcher");
+					expect(feedback).not.toContain("Inspect the native launcher");
 					return lastAction;
 				},
 				...lastStatus,
-				review(2),
-				review(2),
 				review(2),
 				fauxAssistantMessage("Must not be called"),
 			]);
@@ -5886,24 +5879,24 @@ describe("built-in subagents", () => {
 		},
 	);
 
-	test("does not redispatch a worker when reviewers cannot name an authorized next action", async () => {
+	test.each(["missing", "repeated", "blocked"])("does not redispatch the worker for a %s action", async (kind) => {
 		const run = await start();
+		const evidence = "The required machine is unavailable and no substitute is in scope.";
+		const step = kind === "repeated" ? "Check the original machine again." : undefined;
 		run.setResponses([
 			fauxAssistantMessage("The original machine is unavailable."),
-			goalContinue("unchanged", "The required machine is unavailable and no substitute is in scope."),
-			goalContinue("unchanged", "No authorized action can verify the machine-specific behavior now."),
-			goalDone(),
+			kind === "blocked"
+				? fauxAssistantMessage(JSON.stringify({ verdict: "BLOCKED", evidence }))
+				: goalContinue("unchanged", evidence, step, kind === "repeated"),
 			fauxAssistantMessage("Must not be called"),
 		]);
 		await run.session.prompt("/goal Verify the behavior on the original machine");
-		expect(run.session.messages.at(-1)).toMatchObject({
-			role: "custom",
-			content: expect.stringContaining("no useful authorized action"),
-		});
+		const reason = kind === "blocked" ? `Goal blocked, not verified: ${evidence}` : "no useful authorized action";
+		expect(run.session.messages.at(-1)).toMatchObject({ role: "custom", content: expect.stringContaining(reason) });
 		expect(run.getPendingResponseCount()).toBe(1);
 	});
 
-	test("does not send replaced answers or cached reviews of removed evidence to later reviewers", async () => {
+	test("does not send replaced answers or cached reviews of removed evidence to the next analyzer", async () => {
 		let firstResponseId: string | undefined;
 		const run = await start({
 			extensions: [
@@ -5945,11 +5938,7 @@ describe("built-in subagents", () => {
 		run.setResponses([
 			fauxAssistantMessage("Private path"),
 			firstReview,
-			firstReview,
-			firstReview,
 			fauxAssistantMessage("Header still not verified."),
-			lastReview,
-			lastReview,
 			lastReview,
 			fauxAssistantMessage("Must not repeat the same action"),
 		]);
@@ -5988,9 +5977,9 @@ describe("built-in subagents", () => {
 			expect(task(ctx)).not.toContain("Private goal text");
 			return goalDone();
 		};
-		run.setResponses([fauxAssistantMessage("Fixture ready."), review, review, review]);
+		run.setResponses([fauxAssistantMessage("Fixture ready."), review]);
 		await run.session.prompt("/goal Private goal text");
-		expect(run.getPendingResponseCount()).toBe(edit === "replace" ? 0 : 3);
+		expect(run.getPendingResponseCount()).toBe(edit === "replace" ? 0 : 1);
 		if (edit === "remove") {
 			expect(run.session.messages.at(-1)).toMatchObject({
 				role: "custom",
@@ -6003,9 +5992,8 @@ describe("built-in subagents", () => {
 		const run = await start();
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		let pendingReviews = 0;
 		const supersededReview = async () => {
-			if (++pendingReviews === 3) started.resolve();
+			started.resolve();
 			await release.promise;
 			return goalContinue("unchanged", "No progress.", "Stale action that the worker must not receive.");
 		};
@@ -6022,11 +6010,7 @@ describe("built-in subagents", () => {
 		run.setResponses([
 			fauxAssistantMessage("The build works offscreen."),
 			firstReview,
-			firstReview,
-			firstReview,
 			fauxAssistantMessage("The launcher offers no smoke mode."),
-			supersededReview,
-			supersededReview,
 			supersededReview,
 			(ctx) => {
 				expect(JSON.stringify(ctx.messages.at(-1))).toContain("How's it going?");
@@ -6034,11 +6018,7 @@ describe("built-in subagents", () => {
 				return fauxAssistantMessage("No new verification has happened.");
 			},
 			alternateReview,
-			alternateReview,
-			alternateReview,
 			fauxAssistantMessage("Isolated tests did not establish native behavior."),
-			alternateReview,
-			alternateReview,
 			alternateReview,
 			fauxAssistantMessage("Must not be called"),
 		]);
@@ -6090,7 +6070,7 @@ describe("built-in subagents", () => {
 			expect(request).toContain("fatal defects 0");
 			expect(request).toContain("actual.png");
 			expect(request).not.toContain("pre-goal-shell-output");
-			return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", findings: [], verificationGaps: [] }));
+			return goalDone("Shell and visual checks passed.");
 		};
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("bash", { command: "echo pre-goal-shell-output" })], {
@@ -6113,8 +6093,6 @@ describe("built-in subagents", () => {
 				}),
 			),
 			fauxAssistantMessage("I ran `echo check-passed`. Ready for the owner to try."),
-			review,
-			review,
 			review,
 		]);
 		await run.session.prompt("Unrelated job");
@@ -6146,7 +6124,7 @@ describe("built-in subagents", () => {
 		expect(run.session.messages).toHaveLength(0);
 	});
 
-	test("vets a terminating tool result against the input-hook transformed goal", async () => {
+	test("analyzes a terminating tool result against the input-hook transformed goal", async () => {
 		const run = await start({
 			extensions: [
 				(pi) => {
@@ -6169,18 +6147,13 @@ describe("built-in subagents", () => {
 			expect(task(ctx)).toContain("public answer");
 			expect(task(ctx)).toContain("Return the approved text only");
 			expect(task(ctx)).not.toContain("sensitive raw input");
-			return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", findings: [], verificationGaps: [] }));
+			return goalDone("Only the approved text was returned.");
 		};
-		run.setResponses([
-			fauxAssistantMessage([fauxToolCall("deliver", {})], { stopReason: "toolUse" }),
-			review,
-			review,
-			review,
-		]);
+		run.setResponses([fauxAssistantMessage([fauxToolCall("deliver", {})], { stopReason: "toolUse" }), review]);
 		await run.session.prompt("/goal sensitive raw input");
-		expect(
-			run.session.sessionManager.getEntries().filter((e) => e.type === "usage" && e.model === "vetter"),
-		).toHaveLength(3);
+		expect(run.session.sessionManager.getEntries().filter((e) => e.type === "usage")).toMatchObject([
+			{ kind: "subagent", note: "goalanalyzer", model: "analyzer" },
+		]);
 	});
 
 	test("/goal off discards a review already in flight", async () => {
@@ -6190,11 +6163,9 @@ describe("built-in subagents", () => {
 		const review = async () => {
 			requested.resolve();
 			await release.promise;
-			return fauxAssistantMessage(
-				JSON.stringify({ verdict: "CONTINUE", findings: [], verificationGaps: ["Do more"] }),
-			);
+			return goalContinue("unchanged", "No results yet.", "Check the test report.");
 		};
-		run.setResponses([fauxAssistantMessage("First attempt"), review, review, review]);
+		run.setResponses([fauxAssistantMessage("First attempt"), review]);
 		const turn = run.session.prompt("/goal Check the results");
 		await requested.promise;
 		await run.session.prompt("/goal off");

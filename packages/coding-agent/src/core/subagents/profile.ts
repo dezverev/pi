@@ -250,6 +250,20 @@ export async function loadSubagentProfile(
 		options.onRuntimeCreated?.(modelRuntime);
 		await modelRuntime.refresh({ allowNetwork: false, signal });
 	}
+	if (name === "goalanalyzer") {
+		signal?.throwIfAborted();
+		checkProfileErrors(settingsManager, [modelRuntime.getError()]);
+		return {
+			cwd,
+			agentDir,
+			modelRuntime,
+			settingsManager: researchSettings(settingsManager, true),
+			resourceLoader: researchResources(instructions),
+			diagnostics: [],
+			scoutBatching: false,
+			hasExternalStartup: () => false,
+		};
+	}
 	// An explicitly selected codemode keeps its normal capabilities. The scout default is only for batching tools.
 	const scoutBatching =
 		name === "readsubagent" && !createToolNameMatcher(settingsManager.getDefaultTools([]) ?? [])("codemode");
@@ -348,11 +362,16 @@ async function loadSidetaskServices(options: SidetaskProfileOptions, settingsMan
 	const modelRuntime = options.issuingRuntime ?? (await createRoleRuntime(options));
 	options.signal?.throwIfAborted();
 	checkProfileErrors(settingsManager, [modelRuntime.getError()]);
-	// Pass a non-persistent allowlist, not the role's package, shell or discovery settings.
-	const restricted = SettingsManager.inMemory(
+	const restricted = researchSettings(settingsManager, !!options.issuingRuntime);
+	return { cwd: options.cwd, agentDir, resourceLoader, modelRuntime, settingsManager: restricted, diagnostics: [] };
+}
+
+// Pass a non-persistent allowlist, not the role's package, shell or discovery settings.
+function researchSettings(settingsManager: SettingsManager, disableBackgroundWork: boolean) {
+	return SettingsManager.inMemory(
 		{
 			images: { blockImages: true },
-			...(options.issuingRuntime && {
+			...(disableBackgroundWork && {
 				compaction: { enabled: false },
 				retry: { enabled: false },
 				cacheWarming: "off" as const,
@@ -363,7 +382,6 @@ async function loadSidetaskServices(options: SidetaskProfileOptions, settingsMan
 		},
 		{ projectTrusted: false },
 	);
-	return { cwd: options.cwd, agentDir, resourceLoader, modelRuntime, settingsManager: restricted, diagnostics: [] };
 }
 
 type SidetaskSelectionOptions = SidetaskProfileOptions & {

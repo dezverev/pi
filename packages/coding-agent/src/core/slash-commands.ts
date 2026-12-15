@@ -22,8 +22,13 @@ export const BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "model", description: "Select model (opens selector UI)", argumentHint: "<provider/model>" },
 	{
 		name: "goal",
-		description: "Work until independent vetting confirms the goal",
+		description: "Work until the goal analyzer confirms the result",
 		argumentHint: "<prompt> | @file | off",
+	},
+	{
+		name: "goalanalyzer",
+		description: "Show the goal analyzer profile or set its model or thinking level",
+		argumentHint: subagentArgumentHint("goalanalyzer"),
 	},
 	...SUBAGENT_NAMES.map((name) => ({
 		name,

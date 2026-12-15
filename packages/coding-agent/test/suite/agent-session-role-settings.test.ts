@@ -1,27 +1,40 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, getCurrentTools } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { expect, onTestFinished, test, vi } from "vitest";
 import type { RolePreferenceChoice } from "../../src/core/agent-session.ts";
 import { DefaultPackageManager } from "../../src/core/package-manager.ts";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
-import { createAgentSession } from "../../src/core/sdk.ts";
+import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { readProjectSubagentModel, writeProjectSubagentModel } from "../../src/core/subagents/project-model.ts";
 import { getFileRevision } from "../../src/utils/paths.ts";
 import { createHarness, createTestUiContext } from "./harness.ts";
 
-async function fixture(mode: "managed" | "legacy" = "managed", excludeTools = ["vettingagents"], nested = false) {
+async function fixture(
+	mode: "managed" | "legacy" = "managed",
+	excludeTools = ["vettingagents"],
+	nested = false,
+	selection: Pick<CreateAgentSessionOptions, "tools" | "noTools" | "customTools" | "subagentHost"> = {},
+) {
 	const input = vi.fn();
+	const hooks: string[] = [];
 	const run = await createHarness({
 		models: [
 			{ id: "parent", input: ["text"] },
-			{ id: "critic", input: ["image", "text"] },
+			{ id: "critic", input: ["image", "text"], reasoning: true },
 		],
 		extensionFactories: [
 			(pi) => {
 				pi.on("input", input);
+				pi.on("tool_call", ({ toolName }) => {
+					hooks.push(`call:${toolName}`);
+				});
+				pi.on("tool_result", ({ toolName }) => {
+					hooks.push(`result:${toolName}`);
+				});
 			},
 		],
 	});
@@ -50,6 +63,7 @@ async function fixture(mode: "managed" | "legacy" = "managed", excludeTools = ["
 		sessionManager: SessionManager.inMemory(cwd),
 		subagentHost: "sdk",
 		excludeTools,
+		...selection,
 		authorizeCustomAgentProject: () => ({ signal: grant.signal, isTrusted: () => true }),
 		settingsManager: SettingsManager.inMemory({
 			useDebuggerSubagent: false,
@@ -62,7 +76,8 @@ async function fixture(mode: "managed" | "legacy" = "managed", excludeTools = ["
 	const select = vi
 		.fn<(title: string, choices: string[]) => Promise<string | undefined>>()
 		.mockResolvedValue(undefined);
-	const bind = () => session.bindExtensions({ mode: "rpc", uiContext: createTestUiContext({ select }) });
+	const notify = vi.fn();
+	const bind = () => session.bindExtensions({ mode: "rpc", uiContext: createTestUiContext({ select, notify }) });
 	await bind();
 	run.setResponses([fauxAssistantMessage("unexpected")]);
 	const entries = session.sessionManager.getEntries();
@@ -77,14 +92,14 @@ async function fixture(mode: "managed" | "legacy" = "managed", excludeTools = ["
 		expect(session.state.messages).toEqual([]);
 		expect(session.sessionManager.getEntries()).toEqual(entries);
 	}
-	return { list, role, select, grant, session, root, cwd, profile, custom, bind, unchanged };
+	return { list, role, select, notify, grant, session, root, cwd, profile, custom, bind, unchanged, hooks, run };
 }
 
 test("registered roles only; browsing and cancelling never save or prompt", async () => {
 	const f = await fixture();
 	const rows = f.list();
 	expect(rows.filter((row) => row.kind === "native").map((row) => [row.name, row.action])).toEqual(
-		["readsubagent", "implementationsubagent", "visual-critic", "sidetask"].flatMap((name) =>
+		["readsubagent", "implementationsubagent", "visual-critic", "goalanalyzer", "sidetask"].flatMap((name) =>
 			["model", "globalmodel", "thinking"].map((action) => [name, action]),
 		),
 	);
@@ -103,6 +118,128 @@ test("registered roles only; browsing and cancelling never save or prompt", asyn
 	expect(readProjectSubagentModel(f.cwd, "visual-critic")).toBeUndefined();
 	expect(existsSync(f.custom)).toBe(false);
 	f.unchanged();
+});
+
+test.each(["legacy", "managed"] as const)("%s: goal analyzer controls are local and independent", async (mode) => {
+	const f = await fixture(mode, []);
+	const { session } = f;
+	const parent = session.model;
+	const thinking = session.thinkingLevel;
+	const tools = session.getActiveToolNames();
+	const settings = () => JSON.parse(readFileSync(f.profile("goalanalyzer"), "utf8"));
+	const project = () => readProjectSubagentModel(f.cwd, "goalanalyzer");
+	f.select.mockResolvedValueOnce("faux/parent").mockResolvedValueOnce("faux/critic").mockResolvedValueOnce("low");
+	await f.role("goalanalyzer", "globalmodel").choose();
+	await f.role("goalanalyzer", "model").choose();
+	await f.role("goalanalyzer", "thinking").choose();
+	expect(settings()).toMatchObject({ defaultProvider: "faux", defaultModel: "parent", defaultThinkingLevel: "low" });
+	expect(project()).toEqual({ provider: "faux", model: "critic" });
+	await session.prompt("/goalanalyzer");
+	expect(f.notify).toHaveBeenCalledWith(
+		expect.stringContaining("model: faux/critic · scope: project · thinking: low"),
+		"info",
+	);
+	await session.prompt("/goalanalyzer off");
+	expect(f.notify).toHaveBeenLastCalledWith(expect.stringContaining("Usage: /goalanalyzer"), "warning");
+	const stale = f.role("goalanalyzer", "thinking");
+	const controls = ["model", "globalmodel", "thinking"];
+	for (const setting of controls) await session.prompt(`/goalanalyzer ${setting} default`);
+	await expect(stale.choose()).rejects.toThrow(/Stale/);
+	expect(project()).toBeUndefined();
+	expect(settings()).toEqual({});
+	f.select.mockResolvedValueOnce("faux/critic").mockResolvedValueOnce("faux/parent").mockResolvedValueOnce("high");
+	for (const setting of controls) await session.prompt(`/goalanalyzer ${setting}`);
+	expect(project()).toEqual({ provider: "faux", model: "critic" });
+	expect(settings()).toMatchObject({ defaultProvider: "faux", defaultModel: "parent", defaultThinkingLevel: "high" });
+	await expect(session.steer("/goalanalyzer model")).rejects.toThrow(/cannot be queued/);
+	await expect(session.followUp("/goalanalyzer thinking high")).rejects.toThrow(/cannot be queued/);
+	expect(session.pendingMessageCount).toBe(0);
+	expect(session.model).toBe(parent);
+	expect(session.thinkingLevel).toBe(thinking);
+	expect(session.getActiveToolNames()).toEqual(tools);
+	expect(existsSync(f.profile("vettingagents"))).toBe(false);
+	expect(readProjectSubagentModel(f.cwd, "vettingagents")).toBeUndefined();
+	f.unchanged();
+});
+
+test.each(["legacy", "managed"] as const)("%s: /goal uses one private analyzer and no vetters", async (mode) => {
+	const execute = vi.fn();
+	const f = await fixture(mode, ["vettingagents"], false, {
+		tools: mode === "legacy" ? ["goalanalyzer"] : undefined,
+		customTools: [
+			{ name: "goalanalyzer", label: "Other", description: "Other", parameters: Type.Object({}), execute },
+		],
+	});
+	const { session } = f;
+	expect(session.getToolDefinition("goalanalyzer")).toBeUndefined();
+	expect(session.getToolDefinition("vettingagents")).toBeUndefined();
+	expect(session.getCallableToolNames()).not.toContain("goalanalyzer");
+	await session.prompt("/goalanalyzer globalmodel faux/parent");
+	await session.prompt("/goalanalyzer model faux/critic");
+	await session.prompt("/goalanalyzer thinking high");
+	f.unchanged();
+	const requests: string[] = [];
+	let parentTools: string[] = [];
+	f.run.setResponses([
+		({ messages }, _options, _state, model) => {
+			parentTools = getCurrentTools(messages).map((tool) => tool.name);
+			requests.push(model.id);
+			return fauxAssistantMessage("Red and blue.");
+		},
+		(_context, options, _state, model) => {
+			requests.push(`${model.id}:${options?.reasoning}`);
+			return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", evidence: "Both colors are named." }));
+		},
+	]);
+	await session.prompt("/goal Name two colors.");
+	expect(requests).toEqual(["parent", "critic:high"]);
+	expect(parentTools).not.toContain("goalanalyzer");
+	expect(execute).not.toHaveBeenCalled();
+	expect(f.hooks).toEqual(["call:goalanalyzer", "result:goalanalyzer"]);
+	expect(f.notify).toHaveBeenCalledWith("Goal complete: Both colors are named.", "info");
+	expect(session.getLastAssistantText()).toBe("Red and blue.");
+	expect(session.sessionManager.getEntries().filter((entry) => entry.type === "usage")).toMatchObject([
+		{ kind: "subagent", model: "critic", note: "goalanalyzer" },
+	]);
+	expect(session.listSubagentTasks()).toMatchObject(
+		mode === "managed" ? [{ role: "goalanalyzer", state: "completed", detached: false, childCount: 1 }] : [],
+	);
+});
+
+test.each([
+	{ excludeTools: ["goalanalyzer"] },
+	{ tools: ["vettingagents"] },
+	{ tools: ["-goalanalyzer"] },
+	{ noTools: "all" },
+	{ noTools: "builtin" },
+	{ subagentHost: "worker" },
+] satisfies CreateAgentSessionOptions[])("unavailable analyzer: %j", async ({ excludeTools, ...options }) => {
+	const f = await fixture("managed", excludeTools ?? [], false, options);
+	expect(f.role("goalanalyzer", "model")).toBeUndefined();
+	await expect(f.session.prompt("/goal Say hello")).rejects.toThrow(/requires goalanalyzer/);
+	await f.session.prompt("/goalanalyzer thinking high");
+	expect(f.notify).toHaveBeenCalledWith(expect.stringContaining("goalanalyzer is unavailable"), "warning");
+	await expect(f.session.steer("/goalanalyzer")).rejects.toThrow(/cannot be queued/);
+	expect(existsSync(f.profile("goalanalyzer"))).toBe(false);
+	f.unchanged();
+});
+
+test("/goal off during analysis cancels the child and prevents completion", async () => {
+	const f = await fixture();
+	await f.session.prompt("/goalanalyzer model faux/critic");
+	let cancelled = false;
+	f.run.setResponses([
+		fauxAssistantMessage("Red and blue."),
+		async (_context, options) => {
+			await f.session.prompt("/goal off");
+			cancelled = !!options?.signal?.aborted;
+			return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", evidence: "Late response." }));
+		},
+	]);
+	await f.session.prompt("/goal Name two colors.");
+	expect(cancelled).toBe(true);
+	expect(f.notify).not.toHaveBeenCalledWith(expect.stringContaining("Goal complete"), "info");
+	expect(f.session.getLastAssistantText()).toBe("Red and blue.");
 });
 
 test("native settings discovery never initializes child resources or writes profile files", async () => {

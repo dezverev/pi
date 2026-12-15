@@ -5,10 +5,10 @@ import { admitCustomAgent, admitSidetask, selectModel, workerThinking } from "./
 import type * as CustomGeneration from "./custom-generation.ts";
 import type * as Managed from "./foreground.ts";
 import { ImplementationPreflightError } from "./implementation.ts";
-import { subagentName } from "./names.ts";
+import { specialistName } from "./names.ts";
 import { createRoleRuntime, createSubagentSettings, getSubagentModels, profileFile } from "./profile.ts";
 import { readProjectSubagentModel } from "./project-model.ts";
-import { createSubagentTools } from "./tools.ts";
+import { createGoalAnalyzerTool, createSubagentTools } from "./tools.ts";
 import type * as Workflows from "./workflows.ts";
 
 // Keep the require literal for esbuild and Bun to embed, but don't initialize either
@@ -41,12 +41,13 @@ function foregroundServices() {
 		admitSidetask,
 		selectModel,
 		workerThinking,
-		subagentName,
+		specialistName,
 		createRoleRuntime,
 		createSubagentSettings,
 		getSubagentModels,
 		profileFile,
 		readProjectSubagentModel,
+		createGoalAnalyzerTool,
 		createSubagentTools,
 		ImplementationPreflightError,
 	};

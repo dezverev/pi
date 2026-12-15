@@ -119,7 +119,7 @@ function fixture(limit = 3) {
 					: { cargoGpu: binding.entry.id === "global:shell", writes: "workspace" };
 			return Object.assign(() => worker, { model: "test", thinking: "off", resources, recheck() {} });
 		},
-		subagentName: () => "visual-critic",
+		specialistName: () => "visual-critic",
 		createSubagentSettings: () => ({
 			getModelThinkingLevel: () => "off",
 			getAllModelThinkingLevels: () => ({}),

@@ -22,7 +22,9 @@ Use `/settings` for saved defaults. Switching a role on or off here changes its 
 
 | Command | Description |
 |---|---|
-| `/goal <prompt>` or `/goal @path/to/design.md` | Start [goal mode](subagents.md#goal-mode); `/goal off` stops automatic review and continuation |
+| `/goal <prompt>` or `/goal @path/to/design.md` | Start [goal mode](subagents.md#goal-mode); `/goal` shows status and `/goal off` stops automatic review and continuation. |
+| `/goalanalyzer` | Show the independent goal analyzer's profile, model scope and thinking default. |
+| `/goalanalyzer model\|globalmodel\|thinking` | Pick the project model, global model or thinking level for goal checks. Append a value to set it directly or `default` to reset that scope. |
 | `/subagents mode [legacy\|managed\|status]` | Show effective and saved [execution mode](subagents.md#execution-mode) or save a choice for `/reload`. Use `/settings` if an extension owns the command. |
 | `/agents` or `/agents show <id>` | List [custom agents](subagents.md#custom-agents) or inspect one locally by its `global:name` or `project:name` ID. Requires managed mode and custom agent discovery. |
 | `/agents run <id> <task>` | Submit a literal text assignment when idle. Runs in the foreground or as an optional background task when enabled. |

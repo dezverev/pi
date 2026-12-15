@@ -10,6 +10,7 @@ import { defineTool, type ToolDefinition } from "../extensions/types.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
 import type { ToolDef } from "../tools/index.ts";
 import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
+import { goalAnalysis, goalAnalyzerInstructions, parseGoalAnalysis } from "./goal-analysis.ts";
 import { createImplementationTool } from "./implementation.ts";
 import { formatVettingReport, limitReport } from "./report.ts";
 import { collectLens, lensInstructions, renderLens, vettingOutput } from "./vetting-result.ts";
@@ -114,6 +115,33 @@ export function createReadSubagentTool(environment: () => ChildEnvironment) {
 		renderResult: (result, options, theme, context) =>
 			renderSubagentResult("readsubagent", result, options, theme, context),
 	} satisfies ToolDefinition<typeof readSubagentParameters, ReadSubagentDetails>;
+}
+
+// Synthetic foreground calls only. Never add this definition to the model-facing tool list.
+export function createGoalAnalyzerTool(environment: () => ChildEnvironment): ToolDef {
+	return defineTool({
+		name: "goalanalyzer",
+		label: "Goal Analyzer",
+		description: "Judge the worker's goal evidence without performing the work.",
+		parameters: Type.Object({ task: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+		outputSchema: goalAnalysis,
+		async execute(callId, { task }, signal, onUpdate) {
+			const { text, ...details } = await runChildAgent(
+				{ name: "goalanalyzer", callId, instructions: goalAnalyzerInstructions, prompt: task },
+				environment(),
+				signal,
+				(activity) => onUpdate?.(textResult(formatChildProgress(activity), { ...activity, status: "running" })),
+			);
+			if (details.status !== "completed") return reportResult({ ...details, text }, 1500);
+			const report = parseGoalAnalysis(text);
+			if (!report)
+				return {
+					...textResult("Invalid goal analysis report.", { ...details, status: "invalid_report" }),
+					isError: true,
+				};
+			return { ...textResult(limitReport(report.evidence, 1500), details), structuredContent: report };
+		},
+	});
 }
 
 export function createSubagentTools(

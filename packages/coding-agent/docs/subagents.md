@@ -56,15 +56,19 @@ The child can run bounded local checks, which may produce disposable test or bui
 
 Start from an idle session with `/goal Add CSV export and test empty input` or `/goal @docs/export design.md`. The file path is relative to the session's working directory unless absolute. Pi reads the text once; editing the design later does not change the goal for that run.
 
-The current session does the work. When it would otherwise settle, three fresh `vettingagents` sessions receive the goal, recent attempts and proposed actions, the latest worker report, and which worker tools produced new results. They also get recent visual reviews with image paths and success or error receipts for shell commands named in the brief or progress. They can inspect the workspace without receiving the full parent transcript, uncited shell arguments, or shell output.
+The current session does the work. When it would otherwise stop, Pi starts one fresh `goalanalyzer` to check the requested outcome. It works in both execution modes, even with `vettingagents` disabled. Ordinary three-way vetting remains a separate review tool.
 
-- **Done:** All three reviewers confirm that the requested result is verified and ready to hand over. A decision or approval required to do or verify the work blocks completion. Later acceptance of the finished result, optional polish, and delivery steps outside the goal do not hold it open. Required project checks still apply.
-- **Continue:** Reviewers compare the latest attempt with earlier ones, identify what changed, and propose a concrete action and how to verify it. Pi sends one action to the same worker. When progress stalls, Pi rejects repeated tactics and asks for a different approach, not another check of the same evidence.
-- **Stalled, not verified:** Pi stops automatic continuation if no reviewer can name a useful authorized action, or after two consecutive retries without material progress. At least two reviewers must identify material progress to reset the count. For workspace work, that also requires new worker tool evidence; tool activity alone does not count. An answer that is itself the deliverable can progress without tools. Execution errors are reported separately, not treated as verdicts.
+- **Done:** The analyzer explains what evidence shows the result is ready to hand over. The worker's answer stays the final answer. Optional polish and the user's later acceptance are not requirements.
+- **Continue:** The analyzer identifies a missing requirement and gives the same worker one concrete action with an observable success condition. For example, if a CSV export works but empty input is untested, the next step might be to add and run an empty-input regression test.
+- **Blocked or stalled, not verified:** Pi stops if a required decision, permission or resource is missing, no useful authorized action remains, or two consecutive retries make no material progress. Workspace progress requires a fresh worker result that changes the assessment, not just another tool call. A substantive revision to a requested text answer can count without tools. Failed or malformed analyses never approve the result.
 
-Goal mode does not grant permission to perform restricted actions.
+Run `/goalanalyzer model` to pick a project model and `/goalanalyzer thinking` to pick the role's thinking level. Use `/goalanalyzer globalmodel` for a default across projects. As with [other profiles](#configure-each-role), append a value to set it directly or `default` to reset that setting. `/goalanalyzer` shows the current configuration. The analyzer has its own profile, not the vetters' settings. Each check incurs one analyzer run, which can make multiple model requests. Usage counts toward the session total.
 
-Each round incurs three reviewer runs. `/goal` shows whether goal mode is on. `/goal off` cancels pending review and prevents another automatic turn without interrupting work already underway. Escape aborts the run. Goals do not restart when a session is resumed. Enable `vettingagents` before starting; its normal profile, tool permissions, and usage accounting apply.
+The analyzer receives the goal, scoped progress, latest answer, recent attempts, new tool result labels, background task status, recent visual reviews with image paths, and receipts for shell commands cited in the goal or progress. It does not receive the full transcript or raw shell logs. It runs in memory and can inspect text with `read`, `grep`, `find` and `ls`. These reads are not confined to the workspace. Its profile can narrow those tools but cannot enable shell, edits, delegation, image input, extensions or MCP. Goal mode does not grant additional permissions or waive required project checks.
+
+`goalanalyzer` is internal to `/goal`, not a tool the worker can call or launch in the background. If you use an explicit `--tools` allowlist, include `goalanalyzer`. `--exclude-tools goalanalyzer` disables automatic goal checks. Extensions observing `tool_call` and `tool_result` see `goalanalyzer` for these checks.
+
+`/goal` shows whether goal mode is on. `/goal off` cancels pending review and prevents another automatic turn without interrupting work already underway. Escape aborts the run. Goals do not restart when a session is resumed.
 
 ## Execution mode
 
@@ -342,7 +346,7 @@ Only the scout gets `rust_symbol` (include it if the scout profile uses an expli
 
 ## Configure each role
 
-While idle, open `/settings` → **Agent models and thinking**. Search by role and setting. Available specialists and enabled sidetask offer **Project model**, **Global role model** and **Role thinking**. Trusted custom definitions use their qualified IDs and per-definition overrides. Choosing a row closes settings and opens that picker. Escape cancels without saving. Choose its default option to clear that scope only. If the session, checkout or catalog changes during selection, reopen `/settings`.
+While idle, open `/settings` → **Agent models and thinking**. Search by role and setting. Available specialists, the goal analyzer and enabled sidetask offer **Project model**, **Global role model** and **Role thinking**. Trusted custom definitions use their qualified IDs and per-definition overrides. Choosing a row closes settings and opens that picker. Escape cancels without saving. Choose its default option to clear that scope only. If the session, checkout or catalog changes during selection, reopen `/settings`.
 
 The native settings picker reads local model configuration, cached catalogs and available credentials without starting the child or installing packages. For a provider registered only by a child extension, use the role's slash command instead.
 

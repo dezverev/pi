@@ -58,7 +58,7 @@ async function fixture(maxConcurrentTasks: 1 | 2, ...jobs: ReturnType<typeof job
 		extensionFactories: [
 			(pi) => {
 				pi.on("tool_call", async (event) => {
-					if (event.toolName === "vettingagents") reviews.push(String(event.input.task));
+					if (event.toolName === "goalanalyzer") reviews.push(String(event.input.task));
 				});
 				pi.registerVirtualModel({
 					provider: "router",
@@ -98,6 +98,7 @@ async function fixture(maxConcurrentTasks: 1 | 2, ...jobs: ReturnType<typeof job
 			"bash",
 			"write",
 			"vettingagents",
+			"goalanalyzer",
 			"task_start",
 			"task_status",
 			"task_wait",
@@ -122,7 +123,7 @@ async function fixture(maxConcurrentTasks: 1 | 2, ...jobs: ReturnType<typeof job
 	function prompt(...steps: (AssistantMessage | Promise<AssistantMessage>)[]) {
 		const respond: FauxResponseStep = async (context, _options, _state, model) => {
 			if (reviews.length)
-				return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", findings: [], verificationGaps: [] }));
+				return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", evidence: "Both audits integrated." }));
 			const messages = JSON.stringify(context.messages);
 			const worker = jobs.find(({ body }) => messages.includes(body));
 			requests.push(`${worker?.name ?? "parent"}:${model.id}`);
@@ -142,7 +143,7 @@ async function fixture(maxConcurrentTasks: 1 | 2, ...jobs: ReturnType<typeof job
 		const { baseUrl } = run.getModel();
 		const faux = { baseUrl, api: run.faux.api, apiKey: "faux-key", models: run.models };
 		writeFileSync(join(cwd, "models.json"), JSON.stringify({ providers: { faux } }));
-		const profile = join(cwd, "subagents", "vettingagents");
+		const profile = join(cwd, "subagents", "goalanalyzer");
 		mkdirSync(profile, { recursive: true });
 		writeFileSync(join(profile, "settings.json"), JSON.stringify({ defaultProvider: "faux", defaultModel: "large" }));
 		goal = true;
@@ -190,9 +191,10 @@ test.each(["foreground", "background"])("goal distinguishes identical advisory r
 		for (const task of tasks) expect(f.manager.status(task.id)?.acknowledged).toBe(true);
 	}
 	expect(f.reviews).toHaveLength(1);
+	expect(f.provider.callCount).toBe(f.parents.length + jobs.length + 1);
 	const review = f.reviews[0];
 	expect(review).not.toMatch(/Private assignment|private assignment|Frame costs|deliveryToken/);
-	const evidence = JSON.parse(review.slice(review.lastIndexOf('\n{"goal":') + 1));
+	const evidence = JSON.parse(review);
 	expect(evidence.newWorkerToolResults.sort()).toEqual([
 		"custom_agent global:assets (advisory)",
 		"custom_agent global:layout (advisory)",
