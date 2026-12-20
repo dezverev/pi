@@ -1,7 +1,7 @@
 import { Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens, type TokensList } from "marked";
 import markedCjkFriendly from "marked-cjk-friendly";
 import { renderLatex } from "../latex.ts";
-import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
+import { fitsHyperlinkLimit, getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
 import { applyBackgroundToLine, cjkPunctuationRegex, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
 
@@ -657,19 +657,11 @@ export class Markdown implements Component {
 				break;
 			}
 
-			case "list": {
-				const listLines = this.renderList(token as Tokens.List, 0, width, styleContext);
-				lines.push(...listLines);
-				// Don't add spacing after lists if a space token follows
-				// (the space token will handle it)
-				break;
-			}
+			case "list":
+				return this.renderList(token as Tokens.List, 0, width, styleContext);
 
-			case "table": {
-				const tableLines = this.renderTable(token as Tokens.Table, width, nextTokenType, styleContext);
-				lines.push(...tableLines);
-				break;
-			}
+			case "table":
+				return this.renderTable(token as Tokens.Table, width, nextTokenType, styleContext);
 
 			case "blockquote": {
 				const quoteStyle = (text: string) => this.theme.quote(this.theme.italic(text));
@@ -833,7 +825,7 @@ export class Markdown implements Component {
 				case "link": {
 					const linkText = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
 					const styledLink = this.theme.link(this.theme.underline(linkText));
-					if (getCapabilities().hyperlinks) {
+					if (getCapabilities().hyperlinks && fitsHyperlinkLimit(token.href)) {
 						// OSC 8: render as a clickable hyperlink. The URL is not printed inline,
 						// so we always show only the link text regardless of whether it matches href.
 						result += hyperlink(styledLink, token.href) + stylePrefix;
@@ -843,7 +835,8 @@ export class Markdown implements Component {
 						// For mailto: links strip the prefix (autolinked emails use text="foo@bar.com"
 						// but href="mailto:foo@bar.com").
 						const hrefForComparison = token.href.startsWith("mailto:") ? token.href.slice(7) : token.href;
-						if (token.text === token.href || token.text === hrefForComparison) {
+						// Bare www links already show the destination even though Marked adds http:// to href.
+						if (token.raw === token.text || token.text === token.href || token.text === hrefForComparison) {
 							result += styledLink + stylePrefix;
 						} else {
 							result += styledLink + this.theme.linkUrl(` (${token.href})`) + stylePrefix;
@@ -924,7 +917,9 @@ export class Markdown implements Component {
 
 			for (const itemToken of item.tokens) {
 				if (itemToken.type === "list") {
-					lines.push(...this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext));
+					for (const line of this.renderList(itemToken as Tokens.List, depth + 1, width, styleContext)) {
+						lines.push(line);
+					}
 					renderedAnyLine = true;
 					continue;
 				}

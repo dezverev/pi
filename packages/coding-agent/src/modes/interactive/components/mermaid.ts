@@ -70,7 +70,9 @@ export function createMermaidMarkdownTransformer(options: MermaidTransformerOpti
 		if (
 			mode === "off" ||
 			(context.messageType !== "user" && context.messageType !== "assistant" && context.messageType !== "summary") ||
-			(context.isStreaming && mode !== "streaming")
+			(context.isStreaming && mode !== "streaming") ||
+			// Avoid lexing the whole message on every streaming frame unless it could contain a Mermaid fence.
+			!/mermaid/i.test(markdown)
 		) {
 			return markdown;
 		}

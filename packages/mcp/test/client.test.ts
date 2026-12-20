@@ -182,6 +182,38 @@ describe("McpClient", () => {
 		await client.close();
 	});
 
+	// #12205: some servers echo the client's numeric IDs and progress tokens as strings.
+	it("matches only canonical string echoes for responses and progress", async () => {
+		const { client, server } = await connect();
+		server.setHandler("work", () => new Promise(() => {}));
+		const errors: string[] = [];
+		client.onError((error) => errors.push(error.message));
+		const progress = vi.fn();
+		const result = client.request("work", {}, { onProgress: progress });
+		const noncanonical = ["02", "2.0", "2e0", "+2", " 2"];
+		for (const id of [...noncanonical, "2"]) {
+			await server.transport.send({
+				jsonrpc: "2.0",
+				method: "notifications/progress",
+				params: { progressToken: id, progress: 1 },
+			});
+			await server.transport.send({ jsonrpc: "2.0", id, result: id });
+		}
+		// The string echo must have removed the numeric pending entry.
+		await server.transport.send({ jsonrpc: "2.0", id: 2, result: "duplicate" });
+		expect(await result).toBe("2");
+		expect(server.messages).toContainEqual({
+			jsonrpc: "2.0",
+			id: 2,
+			method: "work",
+			params: { _meta: { progressToken: 2 } },
+		});
+		expect(progress).toHaveBeenCalledTimes(1);
+		expect(progress).toHaveBeenCalledWith({ progressToken: "2", progress: 1 });
+		expect(errors).toEqual([...noncanonical, 2].map((id) => `Received response for unknown MCP request ${id}`));
+		await client.close();
+	});
+
 	it("renews the timeout on progress", async () => {
 		vi.useFakeTimers();
 		const { client, server } = await connect();

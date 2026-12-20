@@ -1019,6 +1019,8 @@ export class SessionManager {
 	private persist: boolean;
 	private flushed: boolean = false;
 	private fileEntries: FileEntry[] = [];
+	// Key by array identity without retaining transcripts after session replacement.
+	private readonly sessionNameCache = new WeakMap<FileEntry[], { length: number; name: string | undefined }>();
 	private byId: Map<string, SessionEntry> = new Map();
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
@@ -1278,6 +1280,8 @@ export class SessionManager {
 			// Keep memory in line with the file: an entry that was not written must not become the
 			// parent of later entries, or the file would hold entries pointing to a missing parent.
 			this.fileEntries.pop();
+			// A read during persistence may have covered the slot the next append will reuse.
+			this.sessionNameCache.delete(this.fileEntries);
 			this.byId.delete(entry.id);
 			this.leafId = previousLeafId;
 			throw error;
@@ -1406,16 +1410,24 @@ export class SessionManager {
 
 	/** Get the current session name from the latest session_info entry, if any. */
 	getSessionName(): string | undefined {
-		// Walk entries in reverse to find the latest session_info entry.
-		// Empty names explicitly clear the session title. Reads fileEntries directly: the footer
-		// calls this on every frame, and getEntries() copies the whole session.
-		for (let i = this.fileEntries.length - 1; i >= 0; i--) {
-			const entry = this.fileEntries[i];
+		// The footer reads this every frame. Entries are append-only between session switches and rollbacks,
+		// so even an unnamed session only needs to be searched once.
+		const entries = this.fileEntries;
+		const cached = this.sessionNameCache.get(entries);
+		if (cached?.length === entries.length) return cached.name;
+		const from = cached?.length ?? 0;
+		let name = cached?.name;
+
+		// The latest session_info wins, including an empty name that explicitly clears the title.
+		for (let i = entries.length - 1; i >= from; i--) {
+			const entry = entries[i];
 			if (entry.type === "session_info") {
-				return entry.name?.trim() || undefined;
+				name = entry.name?.trim() || undefined;
+				break;
 			}
 		}
-		return undefined;
+		this.sessionNameCache.set(entries, { length: entries.length, name });
+		return name;
 	}
 
 	/**

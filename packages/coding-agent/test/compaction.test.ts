@@ -269,6 +269,24 @@ describe("estimateContextTokens", () => {
 		expect(estimate.trailingTokens).toBeGreaterThan(0);
 		expect(estimate.tokens).toBe(150 + estimate.trailingTokens);
 	});
+
+	// Regression test for #12513.
+	it("counts ! commands but excludes !! commands from trailing context tokens", () => {
+		const anchor = [createUserMessage("Hello"), createAssistantMessage("Hi", createMockUsage(100, 50))];
+		const bash: AgentMessage = {
+			role: "bashExecution",
+			command: "git diff",
+			output: "x".repeat(800),
+			exitCode: 0,
+			cancelled: false,
+			truncated: false,
+			timestamp: Date.now(),
+		};
+
+		expect(estimateContextTokens([...anchor, bash]).trailingTokens).toBe(202);
+		expect(estimateContextTokens([...anchor, { ...bash, excludeFromContext: false }]).trailingTokens).toBe(202);
+		expect(estimateContextTokens([...anchor, { ...bash, excludeFromContext: true }]).trailingTokens).toBe(0);
+	});
 });
 
 describe("shouldCompact", () => {

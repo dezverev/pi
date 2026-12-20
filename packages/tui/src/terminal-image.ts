@@ -776,8 +776,13 @@ export function renderImage(
 	return null;
 }
 
+/** Wrapping repeats the full URL on every line, so an unbounded bare URL would produce quadratic output. */
+export function fitsHyperlinkLimit(url: string): boolean {
+	return url.length <= 8192;
+}
+
 /**
- * Wrap text in an OSC 8 hyperlink sequence.
+ * Wrap text in an OSC 8 hyperlink sequence, or return it unchanged for oversized URLs.
  * The text is rendered as a clickable hyperlink in terminals that support OSC 8
  * (Ghostty, Kitty, WezTerm, iTerm2, VSCode, and others).
  * In terminals that do not support OSC 8, the escape sequences are ignored
@@ -787,6 +792,7 @@ export function renderImage(
  * @param url - The URL to link to
  */
 export function hyperlink(text: string, url: string): string {
+	if (!fitsHyperlinkLimit(url)) return text;
 	return `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`;
 }
 

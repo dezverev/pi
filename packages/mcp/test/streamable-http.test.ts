@@ -335,6 +335,54 @@ describe("StreamableHttpTransport", () => {
 		await client.close();
 	});
 
+	// #12205: an answered SSE stream must not resume or emit a synthetic failure.
+	it.each([
+		{ requestId: 1, responseId: "1", answered: true },
+		{ requestId: "1", responseId: "1", answered: true },
+		{ requestId: 0, responseId: "0", answered: true },
+		{ requestId: Number.MAX_SAFE_INTEGER, responseId: "9007199254740991", answered: true },
+		{ requestId: "1", responseId: 1, answered: false },
+		{ requestId: 1, responseId: "01", answered: false },
+		{ requestId: Number.MAX_SAFE_INTEGER + 1, responseId: "9007199254740992", answered: false },
+		{ requestId: Number.MAX_SAFE_INTEGER + 1, responseId: "9007199254740993", answered: false },
+	])("checks SSE response $responseId against request $requestId", async ({ requestId, responseId, answered }) => {
+		const request = { jsonrpc: "2.0", id: requestId, method: "ping" } as const;
+		const response = { jsonrpc: "2.0", id: responseId, result: {} };
+		const requests: RequestInit[] = [];
+		const transport = new StreamableHttpTransport({
+			url: "http://127.0.0.1/mcp",
+			reconnect: { maxRetries: 1 },
+			fetch: async (_url, init = {}) => {
+				requests.push(init);
+				if (init.method === "GET") return new Response(null, { status: 405 });
+				return new Response(`id: e1\ndata: ${JSON.stringify(response)}\n\n`, {
+					headers: { "content-type": "text/event-stream" },
+				});
+			},
+		});
+		const messages: unknown[] = [];
+		transport.onMessage((message) => messages.push(message));
+		vi.useFakeTimers();
+		try {
+			await transport.start();
+			await transport.send(request);
+			await vi.runAllTimersAsync();
+			expect(requests[0]?.body).toBe(JSON.stringify(request));
+			expect(requests.map((entry) => entry.method)).toEqual(answered ? ["POST"] : ["POST", "GET"]);
+			if (answered) {
+				expect(messages).toEqual([response]);
+			} else {
+				expect(messages).toMatchObject([
+					response,
+					{ id: requestId, error: { message: expect.stringContaining("MCP response stream failed") } },
+				]);
+			}
+		} finally {
+			vi.useRealTimers();
+			await transport.close();
+		}
+	});
+
 	it("fails a request whose response stream ends without an answer", async () => {
 		const { url } = await startServer(async (request, response, requests) => {
 			if (request.method !== "POST") return protocolHandler(request, response, requests);

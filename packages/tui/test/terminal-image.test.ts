@@ -948,6 +948,13 @@ describe("hyperlink", () => {
 		assert.strictEqual(result, "\x1b]8;;https://example.com\x1b\\click me\x1b]8;;\x1b\\");
 	});
 
+	it("links destinations up to 8192 characters and preserves only the text above that limit", () => {
+		const url = "https://example.com/".padEnd(8192, "x");
+		const text = "\x1b[4mclick me\x1b[0m";
+		assert.strictEqual(hyperlink(text, url), `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`);
+		assert.strictEqual(hyperlink(text, `${url}x`), text);
+	});
+
 	it("preserves ANSI styling inside the hyperlink", () => {
 		const styled = "\x1b[4m\x1b[34mclick me\x1b[0m";
 		const result = hyperlink(styled, "https://example.com");

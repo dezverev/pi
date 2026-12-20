@@ -1,11 +1,14 @@
-import { resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui";
-import { afterEach, describe, expect, it } from "vitest";
+import { Marked, resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MarkdownTransformContext } from "../src/core/extensions/types.ts";
 import type { MermaidRenderingMode } from "../src/core/settings-manager.ts";
 import { createMermaidMarkdownTransformer } from "../src/modes/interactive/components/mermaid.ts";
 import type { Theme } from "../src/modes/interactive/theme/theme.ts";
 
-afterEach(() => resetCapabilitiesCache());
+afterEach(() => {
+	resetCapabilitiesCache();
+	vi.restoreAllMocks();
+});
 
 interface TransformOptions {
 	maxWidth?: number;
@@ -28,6 +31,19 @@ function transformMermaid(markdown: string, options: TransformOptions = {}): str
 }
 
 describe("Mermaid rendering", () => {
+	// Regression for #6665: avoid lexing the entire answer on every streaming frame.
+	it("skips lexing streaming text without the Mermaid language name", () => {
+		const lexer = vi.spyOn(Marked.prototype, "lexer");
+		const markdown = "Some answer\n\n```ts\nconst a = 1;\n```\n";
+
+		expect(transformMermaid(markdown, { isStreaming: true })).toBe(markdown);
+		expect(lexer).not.toHaveBeenCalled();
+
+		const upper = "```MERMAID\nflowchart LR\n  A[Start] --> B[Done]\n```";
+		expect(transformMermaid(upper, { isStreaming: true })).toContain("│ Start ├───▶│ Done │");
+		expect(lexer).toHaveBeenCalledWith(upper);
+	});
+
 	it("replaces Mermaid code blocks with Unicode diagrams", () => {
 		const markdown = "Before\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\nAfter";
 		const rendered = transformMermaid(markdown);

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed excessive memory use when wrapping long URLs by displaying destinations over 8,192 characters without terminal hyperlinks ([#12416](https://github.com/earendil-works/pi/issues/12416))
+- Reduced repeated width calculations in long transcripts by caching 4,096 non-ASCII strings instead of 512 ([#7196](https://github.com/earendil-works/pi/issues/7196))
+- Limited `Editor` and `Input` undo history to the most recent 1,000 snapshots ([#13059](https://github.com/earendil-works/pi/pull/13059))
+
 ## [1.12.3] - 2026-12-20
 
 ## [1.12.2] - 2026-12-20

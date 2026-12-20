@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed timeouts and missed progress updates when MCP servers echo numeric request IDs and progress tokens as strings ([#12205](https://github.com/earendil-works/pi/issues/12205))
+
 ## [1.12.3] - 2026-12-20
 
 ## [1.12.2] - 2026-12-20

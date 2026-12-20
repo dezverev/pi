@@ -407,25 +407,29 @@ function renderResponsesTranscript<TApi extends Api>(
 						itemId = undefined;
 					}
 
+					// Match the server's stored prefix on full replay after reconnect (#12367). A length-limited
+					// turn may contain unfinished calls, so only mark calls from completed turns.
+					const completed = assistantMsg.stopReason === "toolUse" || assistantMsg.stopReason === "stop";
+					const replayedCall = {
+						id: itemId,
+						call_id: callId,
+						name: toolCall.name,
+						...(completed ? { status: "completed" as const } : {}),
+						...(isSameModel && toolCall.namespace !== undefined ? { namespace: toolCall.namespace } : {}),
+					};
 					if (customInputProperty !== undefined) {
 						output.push({
 							type: "custom_tool_call",
-							id: itemId,
-							call_id: callId,
-							name: toolCall.name,
+							...replayedCall,
 							input: sanitizeSurrogates(
 								getGrammarToolInput(toolCall.name, toolCall.arguments, customInputProperty),
 							),
-							...(isSameModel && toolCall.namespace !== undefined ? { namespace: toolCall.namespace } : {}),
 						} satisfies ResponseOutputItem);
 					} else {
 						output.push({
 							type: "function_call",
-							id: itemId,
-							call_id: callId,
-							name: toolCall.name,
+							...replayedCall,
 							arguments: JSON.stringify(toolCall.arguments),
-							...(isSameModel && toolCall.namespace !== undefined ? { namespace: toolCall.namespace } : {}),
 						});
 					}
 				}

@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `!!` commands triggering early compaction even though their output is excluded from model context ([#12513](https://github.com/earendil-works/pi/issues/12513))
+- Fixed a stack overflow when rendering very large edit diffs and other self-rendered tool results ([#8036](https://github.com/earendil-works/pi/issues/8036))
+- Skipped Mermaid parsing on streaming frames that cannot contain a diagram ([#13056](https://github.com/earendil-works/pi/pull/13056) by [@petrroll](https://github.com/petrroll))
+- Fixed the footer repeatedly scanning the full session history for the session name ([#11567](https://github.com/earendil-works/pi/issues/11567))
+- Fixed Codex dropping reasoning after a reconnect by preserving the completed status of replayed tool calls ([#12367](https://github.com/earendil-works/pi/issues/12367))
+- Fixed timeouts and missed progress updates when MCP servers echo numeric IDs as strings ([#12205](https://github.com/earendil-works/pi/issues/12205))
+- Fixed excessive memory use when wrapping long URLs by showing destinations over 8,192 characters as plain text ([#12416](https://github.com/earendil-works/pi/issues/12416))
+- Reduced repeated text-width calculations in long transcripts ([#7196](https://github.com/earendil-works/pi/issues/7196))
+- Limited undo history to the most recent 1,000 steps to reduce memory use when editing large prompts ([#13059](https://github.com/earendil-works/pi/pull/13059))
+
 ## [1.12.3] - 2026-12-20
 
 ### Fixed

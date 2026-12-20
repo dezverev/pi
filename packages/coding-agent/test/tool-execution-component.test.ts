@@ -128,6 +128,32 @@ describe("ToolExecutionComponent parity", () => {
 		expect(component.render(120)).toEqual([]);
 	});
 
+	// Issue #8036: a wrapped edit diff can exceed V8's function argument limit.
+	test("keeps every row of a large self-rendered result in order after the spacer and call", () => {
+		const resultLines = Array.from({ length: 200_000 }, (_, index) => `line-${index}`);
+		const toolDefinition: ToolDefinition = {
+			...createBaseToolDefinition(),
+			renderShell: "self",
+			renderCall: () => ({ render: () => ["call"], invalidate: () => {} }),
+			renderResult: () => ({ render: () => resultLines, invalidate: () => {} }),
+		};
+		const component = new ToolExecutionComponent(
+			"custom_tool",
+			"tool-large-self-render",
+			{},
+			{},
+			toolDefinition,
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult({ content: [], isError: false });
+
+		const lines = component.render(120);
+		expect(lines).toHaveLength(resultLines.length + 2);
+		expect(lines.slice(0, 2)).toEqual(["", "call"]);
+		expect(resultLines.findIndex((line, index) => lines[index + 2] !== line)).toBe(-1);
+	});
+
 	test("uses built-in rendering for built-in overrides without custom renderers", () => {
 		const overrideDefinition: ToolDefinition = {
 			...createBaseToolDefinition("edit"),

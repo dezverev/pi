@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Codex dropping reasoning after a reconnect by preserving the completed status of replayed OpenAI Responses tool calls ([#12367](https://github.com/earendil-works/pi/issues/12367))
+
 ## [1.12.3] - 2026-12-20
 
 ## [1.12.2] - 2026-12-20

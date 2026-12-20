@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
-import { visibleWidth } from "../src/utils.ts";
+import { getGraphemeSegmenter, visibleWidth } from "../src/utils.ts";
 
 describe("visibleWidth", () => {
 	it("measures styled ASCII without counting escape sequences", () => {
@@ -17,6 +17,23 @@ describe("visibleWidth", () => {
 	it("measures styled non-ASCII text", () => {
 		assert.strictEqual(visibleWidth("\x1b[31m日本\x1b[39m ok"), 7);
 		assert.strictEqual(visibleWidth("\x1b[31m─→\x1b[39m"), 2);
+	});
+
+	// #7196: long transcripts should not evict every measured line before the next pass.
+	it("caches 4096 non-ASCII lines and evicts the oldest even after a hit", (t) => {
+		for (let i = 0; i < 4096; i++) {
+			visibleWidth(`行${i}`);
+		}
+
+		const segment = t.mock.method(getGraphemeSegmenter(), "segment");
+		assert.strictEqual(visibleWidth("行0"), 3);
+		assert.strictEqual(segment.mock.callCount(), 0);
+
+		assert.strictEqual(visibleWidth("行4096"), 6);
+		assert.strictEqual(visibleWidth("行1"), 3);
+		assert.strictEqual(segment.mock.callCount(), 1);
+		assert.strictEqual(visibleWidth("行0"), 3);
+		assert.strictEqual(segment.mock.callCount(), 2);
 	});
 
 	it("treats unterminated escape sequences as zero-width control characters", () => {

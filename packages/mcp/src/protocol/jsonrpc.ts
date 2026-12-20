@@ -1,5 +1,12 @@
 export type JsonRpcId = string | number;
 
+/** Some servers echo the client's integer IDs and progress tokens as strings. Only accept canonical decimals. */
+export function normalizeOwnRequestId(id: JsonRpcId): JsonRpcId {
+	if (typeof id !== "string") return id;
+	const numeric = Number(id);
+	return Number.isSafeInteger(numeric) && numeric >= 0 && String(numeric) === id ? numeric : id;
+}
+
 export interface JsonRpcRequest {
 	jsonrpc: "2.0";
 	id: JsonRpcId;

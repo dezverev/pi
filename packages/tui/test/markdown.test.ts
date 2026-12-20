@@ -1834,6 +1834,24 @@ bar`,
 			assert.ok(stripAnsi(output).includes("\x1b]8;;\x1b\\.，后面的中文"));
 		});
 
+		// #12416: Wrapping a bare URL that swallowed a long paste repeated its entire href on every line.
+		it("should render an oversized bare URL once without OSC 8", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const url = `https://example.com/path,data:${"x".repeat(20_000)}`;
+			const output = new Markdown(url, 0, 0, defaultMarkdownTheme).render(80).join("");
+			assert.ok(!output.includes("\x1b]8;"));
+			assert.ok(output.length < 3 * url.length);
+			assert.strictEqual(stripAnsi(output).trimEnd(), url);
+		});
+
+		it("should show the label and oversized destination when OSC 8 is enabled", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const url = `https://example.com/${"x".repeat(20_000)}`;
+			const output = new Markdown(`[Read more](${url})`, 0, 0, defaultMarkdownTheme).render(80).join("");
+			assert.ok(!output.includes("\x1b]8;"));
+			assert.strictEqual(stripAnsi(output).trimEnd().replace(/ +/g, " "), `Read more (${url})`);
+		});
+
 		it("should not duplicate URL for autolinked emails", () => {
 			// Hyperlinks capability does not affect the mailto: display check.
 			setCapabilities({ images: null, trueColor: false, hyperlinks: false });
