@@ -2,9 +2,12 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Session delegation](docs/zz-coop.md):** Use `/zz-coop` to assign work to joined ZZPi sessions on the same machine or a trusted LAN. Each worker uses its own repo, model, and tools and replies automatically.
+
 ### Added
 
-- [Session delegation](docs/zz-coop.md): `/zz-coop` lets one controller assign jobs to joined ZZPi sessions on the same machine or a trusted LAN. Workers use their own repository, model, and tools and return replies automatically.
 - Extension commands can use [`ctx.tryRunIdleMessage()`](docs/extensions.md#ctxtryrunidlemessagemessage-signal) to start a turn only when the session is idle. `message_start` marks queued custom input with `queuedInput: true`.
 
 ### Fixed
