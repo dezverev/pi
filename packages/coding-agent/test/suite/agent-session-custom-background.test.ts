@@ -220,6 +220,7 @@ test("a first successful wait allows retrieval instead of counting as a second e
 	expect(JSON.stringify(f.parents[3])).toContain(report.summary);
 });
 
+// #12: a final explanation does not turn a filtered report into acknowledged delivery.
 test("a throwing retrieval filter cannot erase attempts from the poll guard", async () => {
 	const f = await fixture("throw-filter");
 	const respond = async (context: TranscriptContext) => {
@@ -228,14 +229,22 @@ test("a throwing retrieval filter cannot erase attempts from the poll guard", as
 		f.parents.push(context);
 		if (f.parents.length === 1) return calls(fauxToolCall("task_start", { role, request }));
 		await f.manager.drain();
+		if (!getCurrentTools(context.messages).length) return fauxAssistantMessage("Retrieval failed.");
 		if (f.parents.length > 4) return fauxAssistantMessage("stop");
 		return calls(fauxToolCall("task_result", { id: f.manager.list()[0].id }));
 	};
 	f.run.setResponses(Array.from({ length: 8 }, () => respond));
 	await f.session.prompt("Launch and retry a filtered report");
-	expect(f.parents.length).toBeLessThanOrEqual(3);
+	expect(f.parents.length).toBeLessThanOrEqual(4);
+	expect(f.parents.filter((ctx) => !getCurrentTools(ctx.messages).length)).toEqual([f.parents.at(-1)]);
+	expect(JSON.stringify(f.session.messages.at(-1))).toContain("Retrieval failed.");
+	const [task] = f.manager.list();
+	expect(task.acknowledged).toBe(false);
 	expect(f.outcomes).toMatchObject([
-		{ outcome: "not_verified", reasons: expect.arrayContaining(["repeated_empty_task_controls"]) },
+		{
+			outcome: "not_verified",
+			reasons: expect.arrayContaining(["repeated_empty_task_controls", `${task.id}: unacknowledged`]),
+		},
 	]);
 });
 

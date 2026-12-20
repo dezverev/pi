@@ -3,6 +3,7 @@ import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { defineTool } from "../extensions/types.ts";
 import type { ModelRuntime } from "../model-runtime.ts";
@@ -20,7 +21,7 @@ import { type ManualIssueFactory, type ManualJob, prepareManualJob } from "./man
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
 import type { IssuedContext } from "./selected-context.ts";
 import { createSidetaskTool, validateSidetask } from "./sidetask.ts";
-import type { SubagentTaskManager } from "./task-manager.ts";
+import type { ManagedImplementationRequest, SubagentTaskManager } from "./task-manager.ts";
 
 export { SubagentTaskManager } from "./task-manager.ts";
 export { TaskTools } from "./task-tools.ts";
@@ -96,7 +97,13 @@ export class ForegroundDispatch {
 	};
 	private readonly calls = new WeakMap<
 		object,
-		{ turnId: string; digest: string; assistant?: Assistant; callId: string; customIssue?: () => CustomIssue }
+		{
+			turnId: string;
+			digest: string;
+			assistant?: Assistant;
+			callId: string;
+			customIssue?: () => CustomIssue;
+		}
 	>();
 	private runId: string = randomUUID();
 	private goalId?: string;
@@ -118,6 +125,18 @@ export class ForegroundDispatch {
 	issue({ assistantMessage, toolCall, args }: BeforeToolCallContext): void {
 		const research = toolCall.name === "sidetask";
 		if ((!research && !this.services.specialistName(toolCall.name)) || !args || typeof args !== "object") return;
+		if (
+			toolCall.name === "implementationsubagent" &&
+			"retry" in args &&
+			!assistantMessage.content.some(
+				(block) =>
+					block.type === "toolCall" &&
+					block.name === toolCall.name &&
+					block.id === toolCall.id &&
+					isDeepStrictEqual(block.arguments, args),
+			)
+		)
+			throw new Error("Reviewed retry requires an explicit direct parent call");
 		const turnId = this.turn(assistantMessage);
 		this.calls.set(args, {
 			turnId,
@@ -301,6 +320,8 @@ export class ForegroundDispatch {
 				if (role === "sidetask" && (!issue?.assistant || issue.callId !== callId))
 					throw new Error("Missing sidetask call authorization");
 				const input = structuredClone(args);
+				if (role === "implementationsubagent" && "retry" in input && issue?.callId !== callId)
+					throw new Error("Reviewed retry requires a direct managed parent call");
 				if (issue && issue.digest !== createHash("sha256").update(JSON.stringify(input)).digest("hex"))
 					throw new Error(`Changed ${role} input after validation`);
 				const { manager, request, execute } = prepare(
@@ -541,11 +562,40 @@ export class ForegroundDispatch {
 		} = this.services;
 		const role = specialistName(tool.name);
 		if (!role || role !== tool.name) throw new Error("Unknown specialist");
+		if (role === "implementationsubagent") {
+			const retry = Type.Optional(
+				Type.Object(
+					{
+						taskId: Type.String({ minLength: 1, maxLength: 256 }),
+						review: Type.String({
+							minLength: 24,
+							maxLength: 4000,
+							description:
+								"Report, partial changes, diff, ledger, validation and resolution reviewed by the parent.",
+						}),
+						existingAuthority: Type.Literal(true),
+					},
+					{
+						additionalProperties: false,
+						description:
+							"One revised same-design attempt after a rejected foreground handoff. Only under existing user authority, never for a new approval.",
+					},
+				),
+			);
+			tool = {
+				...tool,
+				parameters: Type.Object({ ...tool.parameters.properties, retry }, { additionalProperties: false }),
+			};
+		}
 		return this.register(tool, (callId, input, turnId, _assistant, detached, _issue, group) => {
 			const { manager, leafId, callable } = current();
 			if (!manager || !callable) throw new Error(`${role} is no longer callable`);
 			const env = environment();
 			if (detached && env.taskContext) throw new Error("Nested task not allowed");
+			const implementationInput =
+				role === "implementationsubagent" ? (input as ManagedImplementationRequest) : undefined;
+			if (implementationInput?.retry && (env.taskContext || (detached && !_assistant)))
+				throw new Error("Reviewed implementation retry requires a managed root request");
 			const host =
 				!env.taskContext && role !== "visual-critic" && role !== "goalanalyzer" ? this.customHost : undefined;
 			const ceiling = host?.current().nativeCallable;
@@ -597,6 +647,7 @@ export class ForegroundDispatch {
 					turnId,
 					callId,
 					role,
+					implementation: implementationInput,
 					title: tool.label,
 					model,
 					thinking,

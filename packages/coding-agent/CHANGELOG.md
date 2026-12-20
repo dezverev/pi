@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Implementation confidence checks now ignore run IDs in ledger headings and explain invalid checkpoints ([#11](https://github.com/dezverev/pi/issues/11)).
+- Managed parents can review a rejected foreground handoff and retry a revised assignment once under existing user authority. One matching status lookup after a refused launch no longer stops the run. A genuine polling stop allows one tool-free final explanation ([#12](https://github.com/dezverev/pi/issues/12)).
+
 ## [1.12.2] - 2026-12-20
 
 ### Fixed

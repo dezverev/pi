@@ -2,12 +2,16 @@ import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import {
+	formatImplementationConfidenceVerification,
+	getImplementationConfidenceMarkerPrompt,
+} from "../src/core/subagents/implementation.ts";
 import { IMPLEMENTATION_DOC_ROOT, resolveImplementationArtifacts } from "../src/core/subagents/implementation-docs.ts";
 import {
+	diagnoseImplementationConfidenceCheckpoints,
 	diagnoseImplementationPieceReport,
 	evaluateImplementationConfidence,
 	isImplementationHandoffAccepted,
-	parseImplementationConfidenceCheckpoints,
 } from "../src/core/subagents/implementation-piece.ts";
 import {
 	getImplementationGuidelines,
@@ -80,6 +84,27 @@ test.each([false, true])("worker write scope follows the approved piece (debuggi
 	expect(worker).toContain("temporary files and directories outside the repository without separate approval");
 	expect(worker).toContain("clean them up even on failure");
 	expect(worker).toContain("change machine/user config, or mutate Git");
+	expect(worker).toContain("Immediately before returning, inspect the ledger");
+	expect(worker).toContain("Correct marker formatting only");
+	expect(worker).toContain("Never add, remove, reorder, or change scores");
+});
+
+test("launch guidance gives valid standalone marker examples and check-before-return instructions", () => {
+	const prompt = getImplementationConfidenceMarkerPrompt("fixture-run");
+	const examples = prompt.split("\n").filter((line) => line.startsWith("<!-- implementationsubagent-confidence:"));
+	expect(examples).toEqual([
+		"<!-- implementationsubagent-confidence:fixture-run:initial:85% -->",
+		"<!-- implementationsubagent-confidence:fixture-run:milestone-1:85% -->",
+		"<!-- implementationsubagent-confidence:fixture-run:final:85% -->",
+	]);
+	for (const example of examples) {
+		expect(example.trim()).toBe(example);
+		expect(example).toMatch(
+			/^<!-- implementationsubagent-confidence:fixture-run:(?:initial|milestone-1|final):85% -->$/,
+		);
+	}
+	expect(prompt).toContain("Before returning, check this run's marker formatting and order");
+	expect(prompt).toContain("never change scores, phases, or stop history");
 });
 
 describe("implementation debugging policy", () => {
@@ -127,12 +152,10 @@ describe("implementation confidence evidence", () => {
 	const runId = "fixture-run";
 	const marker = (phase: string, score: number) =>
 		`<!-- implementationsubagent-confidence:${runId}:${phase}:${score}% -->`;
-	const evaluate = (lines: string[], confidence: number) =>
-		evaluateImplementationConfidence(
-			confidence,
-			parseImplementationConfidenceCheckpoints(lines.join("\n"), runId),
-			"completed",
-		);
+	const evaluate = (lines: string[], confidence: number) => {
+		const evidence = diagnoseImplementationConfidenceCheckpoints(lines.join("\n"), runId);
+		return evaluateImplementationConfidence(confidence, evidence, "completed");
+	};
 	const blockedReport = (clarification: string | undefined) => {
 		const prefix =
 			"## Status\nblocked\n\n## Confidence\n79%\n\n## Low-confidence reason\nValidation is not available.";
@@ -149,14 +172,120 @@ describe("implementation confidence evidence", () => {
 		});
 	});
 
+	// #11: a run heading is not a checkpoint.
+	test("counts only exact current-run markers in cumulative CRLF ledgers with nested run headings", () => {
+		const ledger = [
+			`# Previous run ${runId}-previous`,
+			"<!-- implementationsubagent-confidence:fixture-run-previous:initial:70% -->",
+			"<!-- implementationsubagent-confidence:fixture-run-previous:final:70% -->",
+			`## Current run heading mentions ${runId} in prose`,
+			`Prose mentions ${marker("initial", 90)} but is not a standalone marker.`,
+			`> A quoted marker: ${marker("milestone-9", 90)}`,
+			`  ${marker("initial", 92)}`,
+			"### Nested checkpoint detail",
+			`\t${marker("milestone-1", 87)}`,
+			`\t${marker("final", 91)}`,
+		].join("\r\n");
+		const evidence = diagnoseImplementationConfidenceCheckpoints(ledger, runId);
+		expect(evidence).toEqual({
+			ok: true,
+			checkpoints: [
+				{ phase: "initial", score: 92 },
+				{ phase: "milestone-1", score: 87 },
+				{ phase: "final", score: 91 },
+			],
+		});
+	});
+
 	test.each([
-		[marker("final", 90)],
-		[marker("initial", 90), marker("milestone-2", 90), marker("final", 90)],
-		[marker("initial", 79), marker("milestone-1", 81), marker("final", 90)],
-		[marker("initial", 90), marker("final", 90), `Additional mention of ${runId}`],
-		[marker("initial", 90), marker("final", 101)],
-	])("fails closed on malformed, incomplete, or continued-after-low-confidence ledger %j", (...lines) => {
-		expect(evaluate(lines, 90).confidenceEvidenceValid).toBe(false);
+		{
+			label: "missing current evidence",
+			lines: [
+				`# Run ${runId} only appears in a heading`,
+				"<!-- implementationsubagent-confidence:fixture-run-foreign:initial:90% -->",
+				`Prose mentions ${runId}.`,
+			],
+			code: "confidence-checkpoint-missing",
+		},
+		{
+			label: "malformed current marker alongside valid markers",
+			lines: [
+				marker("initial", 90),
+				marker("final", 101),
+				"<!-- implementationsubagent-confidence:other-run:final:90% -->",
+			],
+			code: "confidence-marker-malformed",
+		},
+		{
+			label: "malformed low score must not be skipped",
+			lines: [marker("initial", 90), marker("milestone-1", 70).replace("<!-- ", "<!--"), marker("final", 90)],
+			code: "confidence-marker-malformed",
+		},
+		{
+			label: "missing separator before the current run ID",
+			lines: [
+				marker("initial", 90),
+				marker("milestone-1", 70).replace("confidence:", "confidence "),
+				marker("final", 90),
+			],
+			code: "confidence-marker-malformed",
+		},
+		{
+			label: "malformed current marker missing the run separator",
+			lines: [
+				marker("initial", 90),
+				`<!-- implementationsubagent-confidence:${runId} final:90% -->`,
+				marker("final", 90),
+			],
+			code: "confidence-marker-malformed",
+		},
+		{
+			label: "duplicate checkpoint phase",
+			lines: [marker("initial", 90), marker("initial", 90), marker("final", 90)],
+			code: "confidence-checkpoint-duplicate",
+		},
+		{
+			label: "nonsequential milestone",
+			lines: [marker("initial", 90), marker("milestone-2", 90), marker("final", 90)],
+			code: "confidence-checkpoint-sequence-invalid",
+		},
+		{
+			label: "work after low confidence",
+			lines: [marker("initial", 79), marker("milestone-1", 79), marker("final", 79)],
+			code: "confidence-continued-after-low",
+		},
+		{
+			label: "confidence recovery after low checkpoint",
+			lines: [marker("initial", 90), marker("milestone-1", 79), marker("final", 81)],
+			code: "confidence-continued-after-low",
+		},
+	])("fails closed with a useful current-run diagnostic for $label", ({ lines, code }) => {
+		const evidence = diagnoseImplementationConfidenceCheckpoints(lines.join("\n"), runId);
+		expect(evidence).toMatchObject({ ok: false, code });
+		if (evidence.ok) throw new Error("expected invalid confidence evidence");
+		expect(evidence.message).toMatch(/current-run|standalone|marker|checkpoint|Confidence/iu);
+		expect(evidence.message).not.toContain(lines.join("\n"));
+		expect(evaluate(lines, 90)).toMatchObject({
+			confidenceGatePassed: false,
+			confidenceEvidenceValid: false,
+			confidenceErrorCode: code,
+		});
+	});
+
+	test("reports a mismatched report minimum through the structured evaluation diagnostic", () => {
+		const evaluation = evaluate([marker("initial", 92), marker("milestone-1", 87), marker("final", 91)], 91);
+		expect(evaluation).toMatchObject({
+			confidenceEvidenceValid: false,
+			confidenceGatePassed: false,
+			confidenceErrorCode: "confidence-minimum-mismatch",
+			minimumObservedConfidence: 87,
+		});
+		expect(evaluation.confidenceError).toContain("Report confidence 91% does not match");
+		const visible = formatImplementationConfidenceVerification(evaluation, 91);
+		expect(visible).toContain(
+			"- Confidence rejected [confidence-minimum-mismatch]: Report confidence 91% does not match the minimum current-run ledger confidence 87%.",
+		);
+		expect(visible.join("\n")).toContain("confidenceEvidenceValid=false; confidenceGatePassed=false");
 	});
 
 	test("diagnoses report semantics separately from Markdown formatting", () => {
@@ -289,14 +418,16 @@ describe("implementation confidence evidence", () => {
 		if (!parsed.ok) throw new Error("expected the blocked report to parse");
 		const evaluation = evaluateImplementationConfidence(
 			parsed.report.confidence,
-			parseImplementationConfidenceCheckpoints([marker("initial", 79), marker("final", 79)].join("\n"), runId),
+			diagnoseImplementationConfidenceCheckpoints([marker("initial", 79), marker("final", 79)].join("\n"), runId),
 			parsed.report.status,
 		);
 		expect(evaluation).toMatchObject({
 			confidenceEvidenceValid: true,
 			confidenceGatePassed: false,
+			confidenceErrorCode: "confidence-below-threshold",
 			minimumObservedConfidence: 79,
 		});
+		expect(evaluation.confidenceError).toContain("below the required 80% threshold");
 		expect(
 			isImplementationHandoffAccepted({
 				confidenceEvidenceValid: evaluation.confidenceEvidenceValid,

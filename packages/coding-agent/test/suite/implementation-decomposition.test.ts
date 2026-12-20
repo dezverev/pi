@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { contentText, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { expect, test } from "vitest";
+import { contentText, type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { expect, onTestFinished, test } from "vitest";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
@@ -9,6 +9,7 @@ import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { ledgerOnlyTrace } from "../../src/core/subagents/activity.ts";
 import { IMPLEMENTATION_DOC_ROOT } from "../../src/core/subagents/implementation-docs.ts";
 import { SubagentTaskManager, type TaskContext } from "../../src/core/subagents/task-manager.ts";
+import type { TaskTools } from "../../src/core/subagents/task-tools.ts";
 import { createHarness } from "./harness.ts";
 
 const role = "implementationsubagent";
@@ -29,6 +30,84 @@ needs-decomposition
 The fixture and reader require independent validation.
 ## Clarifications needed
 Please assign the fixture separately from the reader.`;
+
+async function recoverySession(
+	harness: Awaited<ReturnType<typeof createHarness>>,
+	taskControls = false,
+	redact?: "task_start" | "task_status" | "context" | typeof role,
+) {
+	const cwd = harness.tempDir;
+	const agentDir = join(cwd, "agent");
+	const profile = join(agentDir, "subagents", role);
+	mkdirSync(profile, { recursive: true });
+	mkdirSync(join(cwd, ".git"));
+	mkdirSync(join(cwd, IMPLEMENTATION_DOC_ROOT), { recursive: true });
+	writeFileSync(join(cwd, request.implementationDoc), "Approved design");
+	const model = harness.getModel();
+	const provider = { baseUrl: model.baseUrl, api: harness.faux.api, apiKey: "faux-key", models: harness.models };
+	writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: { [model.provider]: provider } }));
+	writeFileSync(
+		join(profile, "settings.json"),
+		JSON.stringify({ defaultProvider: model.provider, defaultModel: model.id }),
+	);
+	const settingsManager = SettingsManager.inMemory({
+		subagentExecutionMode: "managed",
+		subagentTasks: { backgroundExecution: taskControls },
+	});
+	const resourceLoader = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager,
+		noExtensions: true,
+		extensionFactories: [
+			(pi) => {
+				if (!redact) return;
+				if (redact === "context") {
+					pi.on("context", ({ messages }) => {
+						for (const message of messages) {
+							if (
+								message.role === "toolResult" &&
+								message.toolName === role &&
+								message.content[0]?.type === "text"
+							)
+								message.content[0].text = "Withheld report";
+						}
+						return { messages };
+					});
+					return;
+				}
+				pi.on("tool_result", (event) => {
+					if (event.toolName === redact && !event.isError) return { content: [] };
+				});
+			},
+		],
+	});
+	await resourceLoader.reload();
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir,
+		settingsManager,
+		resourceLoader,
+		sessionManager: SessionManager.inMemory(cwd),
+		model,
+		modelRuntime: harness.session.modelRuntime,
+		subagentHost: "interactive",
+		tools: [
+			role,
+			"read",
+			...(taskControls ? ["task_start", "task_status", "task_wait", "task_result", "task_cancel"] : []),
+		],
+	});
+	onTestFinished(() => session.dispose());
+	return session;
+}
+
+function confidenceLedger(ctx: Parameters<FauxResponseFactory>[0], final: number) {
+	const user = ctx.messages.findLast((message) => message.role === "user");
+	const content = user ? contentText(user.content) : "";
+	const markers = content.match(/<!-- implementationsubagent-confidence:[\w-]+:(?:initial|final):\d+% -->/g) ?? [];
+	return markers.map((marker) => marker.replace(/final:\d+%/, `final:${final}%`)).join("\n");
+}
 
 const scenarios = [
 	"clean",
@@ -256,3 +335,514 @@ test.each(["accounting", "cancelled", "detached", "nested", "unproven", "failed"
 		expect(() => manager.foreground({ ...job, callId: "second" })).toThrow("busy or fenced");
 	},
 );
+
+// #11: two successful native workers append five markers each to the same cumulative ledger.
+test("validates each run independently of UUID headings and prior scores", async () => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness);
+		let history = "";
+		const responses = [91, 85].flatMap((score, i) => [
+			call(role, { ...request, task: `Implement export stage ${i + 1}` }),
+			(ctx: Parameters<FauxResponseFactory>[0]) => {
+				const id = /confidence:([\w-]+):initial/.exec(confidenceLedger(ctx, score))![1];
+				history += `## Stage ${i + 1} (run ${id})\r\n`;
+				for (const phase of ["initial", "milestone-1", "milestone-2", "milestone-3", "final"]) {
+					history += `### ${phase} checkpoint\r\n<!-- implementationsubagent-confidence:${id}:${phase}:${score}% -->\r\n`;
+				}
+				return call("write", { path: ledger, content: history });
+			},
+			fauxAssistantMessage(`## Status\ncompleted\n## Confidence\n${score}%`),
+		]);
+		harness.setResponses([...responses, fauxAssistantMessage("done")]);
+		await session.prompt("Implement both stages separately.");
+		const results = session.messages.filter((m) => m.role === "toolResult").filter((m) => m.toolName === role);
+		expect(results.map((m) => m.details)).toMatchObject(
+			[91, 85].map((minimumObservedConfidence) => ({
+				handoffAccepted: true,
+				confidenceCheckpointCount: 5,
+				minimumObservedConfidence,
+			})),
+		);
+		expect(readFileSync(join(harness.tempDir, ledger), "utf8")).toBe(history);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #11, #12: partial source edits, invalid evidence and rollback must not be mistaken for acceptance.
+test("admits exactly one revised foreground retry and preserves a rollback fence", async () => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness);
+		const revised = { ...request, task: "Write only the empty export fixture after reviewing partial work" };
+		const review =
+			"Reviewed the rejected report, partial source, diff, ledger, validation and resolution; retain the existing authority.";
+		const retry = (taskId: string) => ({ taskId, review, existingAuthority: true as const });
+		let rejectedTaskId = "";
+		let rejectedRunId = "";
+		let admissionError: unknown;
+		let rollbackChecked = false;
+		const completed = "## Status\ncompleted\n## Confidence\n85%\n## Summary\nThe focused piece is complete.";
+		harness.setResponses([
+			call(role, request),
+			(ctx) =>
+				call("write", {
+					path: ledger,
+					content: confidenceLedger(ctx, 85).replace(":final:85%", " final:85%"),
+				}),
+			call("write", { path: "export.csv", content: "partial\n" }),
+			fauxAssistantMessage(completed),
+			() => {
+				const first = session.subagentTaskManager!.list()[0]!;
+				rejectedTaskId = first.id;
+				rejectedRunId = first.runId;
+				return call(role, { ...request, task: `${request.task}   `, retry: retry(first.id) });
+			},
+			() =>
+				call(role, {
+					...revised,
+					implementationDoc: `${IMPLEMENTATION_DOC_ROOT}/different.md`,
+					retry: retry(rejectedTaskId),
+				}),
+			() => call(role, { ...revised, retry: retry("wrong-native-task-id") }),
+			() => {
+				const manager = session.subagentTaskManager!;
+				const native = { ...revised, retry: retry(rejectedTaskId) };
+				// The send proof is not bound until the provider returns its response.
+				const unsubscribe = session.subscribe((event) => {
+					if (event.type !== "tool_execution_start" || event.toolCallId !== "reviewed-attempt") return;
+					unsubscribe();
+					const job = {
+						owner: manager.owner,
+						turnId: "reviewed-rollback-turn",
+						callId: "reviewed-rollback-call",
+						runId: rejectedRunId,
+						role: "implementationsubagent" as const,
+						title: "Reviewed retry reservation",
+						model: "test",
+						thinking: "off",
+						cwd: harness.tempDir,
+						implementation: native,
+						recheck() {},
+						execute: async () => ({ state: "completed" as const, value: null }),
+					};
+					try {
+						manager.reserve({
+							...job,
+							callId: "reviewed-diagnostic-call",
+							implementation: {
+								...native,
+								retry: retry("another-wrong-task"),
+							},
+						});
+					} catch (error) {
+						admissionError = error;
+					}
+					expect(() =>
+						manager.reserve({
+							...job,
+							implementation: { ...request, relevantPaths: [" "], retry: native.retry },
+						}),
+					).toThrow("unchanged assignment");
+					expect(() =>
+						manager.reserve({
+							...job,
+							implementation: { ...native, retry: { ...native.retry, review: ".".repeat(30) } },
+						}),
+					).toThrow("describe your review");
+					const reservation = manager.reserve(job);
+					expect(() => manager.reserve({ ...job, callId: "second-writer" })).toThrow("reserved");
+					reservation.rollback();
+					expect(() => manager.reserve({ ...job, implementation: request, callId: "no-review" })).toThrow(
+						"fenced",
+					);
+					rollbackChecked = true;
+				});
+				return fauxAssistantMessage([fauxToolCall(role, native, { id: "reviewed-attempt" })], {
+					stopReason: "toolUse",
+				});
+			},
+			(ctx) =>
+				call("write", {
+					path: ledger,
+					content: `${readFileSync(join(harness.tempDir, ledger), "utf8")}\n${confidenceLedger(ctx, 85)}`,
+				}),
+			call("read", { path: "export.csv" }),
+			fauxAssistantMessage(completed),
+			() => call(role, { ...revised, retry: retry(rejectedTaskId) }),
+			fauxAssistantMessage("done"),
+		]);
+		await session.prompt("Delegate the reviewed export recovery.");
+		const results = session.messages
+			.filter((message) => message.role === "toolResult")
+			.filter((message) => message.toolName === role);
+		expect(results).toHaveLength(6);
+		expect(results[0]).toMatchObject({
+			isError: false,
+			details: { handoffAccepted: false, rejectedTaskId, status: "blocked" },
+		});
+		expect(contentText(results[0].content)).toContain(`native task ${rejectedTaskId}`);
+		for (const denied of results.slice(1, 4)) {
+			expect(denied.isError).toBe(true);
+			expect(contentText(denied.content)).toContain(rejectedTaskId);
+		}
+		expect(results[4]).toMatchObject({ isError: false, details: { handoffAccepted: true, status: "completed" } });
+		expect(results[5].isError).toBe(true);
+		expect(contentText(results[5].content)).toContain("no outstanding rejected task");
+		expect(rollbackChecked).toBe(true);
+		expect(admissionError).toMatchObject({ rejectedTaskId });
+		const jobs = session.subagentTaskManager!.list();
+		expect(jobs).toMatchObject([
+			{ id: rejectedTaskId, state: "blocked", reason: "handoff_rejected" },
+			{ state: "completed", runId: rejectedRunId },
+		]);
+		expect(readFileSync(join(harness.tempDir, "export.csv"), "utf8")).toBe("partial\n");
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #12: status alone cannot replace the reviewed report or authorize different artifacts.
+test.each(["design", "ledger", "report", "context", "truncated", "authority"])(
+	"rejects a retry after changed %s",
+	async (change) => {
+		const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+		try {
+			const session = await recoverySession(
+				harness,
+				false,
+				change === "report" ? role : change === "context" ? "context" : undefined,
+			);
+			harness.setResponses([
+				call(role, request),
+				(ctx) => call("write", { path: ledger, content: confidenceLedger(ctx, 79) }),
+				fauxAssistantMessage(
+					report.replace("needs-decomposition", "blocked") + (change === "truncated" ? "x".repeat(41000) : ""),
+				),
+				() => {
+					if (change === "design" || change === "ledger")
+						writeFileSync(
+							join(harness.tempDir, change === "design" ? request.implementationDoc : ledger),
+							"replacement",
+						);
+					return call(role, {
+						...request,
+						context: "Only implement the fixture.",
+						retry: {
+							taskId: session.subagentTaskManager!.list()[0].id,
+							review: "Inspected the ledger, fixture and report; the fixture scope is authorized.",
+							existingAuthority: change === "authority" ? 1 : true,
+						},
+					});
+				},
+				fauxAssistantMessage("stopped"),
+			]);
+			await session.prompt("Review the blocked fixture task before retrying.");
+			const results = session.messages.filter((message) => message.role === "toolResult");
+			expect(results).toHaveLength(2);
+			expect(results[1].isError).toBe(true);
+			expect(session.subagentTaskManager!.list().reduce((sum, task) => sum + task.childCount, 0)).toBe(1);
+		} finally {
+			harness.cleanup();
+		}
+	},
+);
+
+function refusedLaunch() {
+	return [
+		call(role, request),
+		(ctx: Parameters<FauxResponseFactory>[0]) => call("write", { path: ledger, content: confidenceLedger(ctx, 79) }),
+		fauxAssistantMessage(report.replace("needs-decomposition", "blocked")),
+		call("task_start", { role, request }),
+	];
+}
+
+function reviewedStart(taskId: string, task = "Write only the revised empty export fixture") {
+	const review =
+		"Reviewed the blocked report, ledger-only diff, validation and resolution; scope is the fixture alone.";
+	return call("task_start", {
+		role,
+		request: { ...request, task, retry: { taskId, review, existingAuthority: true } },
+	});
+}
+
+// #12: a refused launch and one native status must leave room for the reviewed revision and delivery.
+test("accepts a task_start reviewed retry after inspecting the rejected foreground task", async () => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness, true);
+		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+		session.subscribe((event) => {
+			if (event.type === "task_run_outcome") outcomes.push(event);
+		});
+		let observed = "";
+		let rejectedTaskId = "";
+		let detachedTaskId = "";
+		let workerStep = 0;
+		const completed = "## Status\ncompleted\n## Confidence\n85%\n## Summary\nThe revised fixture is complete.";
+		const continueRun = (ctx: Parameters<FauxResponseFactory>[0]) => {
+			const worker = ctx.messages.some(
+				(message) => message.role === "user" && contentText(message.content).includes("Assigned piece:"),
+			);
+			if (worker) {
+				if (workerStep++ === 0)
+					return call("write", {
+						path: ledger,
+						content: `${readFileSync(join(harness.tempDir, ledger), "utf8")}\n${confidenceLedger(ctx, 85)}`,
+					});
+				if (workerStep === 2) return call("write", { path: "export.csv", content: "header\n" });
+				return fauxAssistantMessage(completed);
+			}
+			const toolResults = session.messages.filter((message) => message.role === "toolResult");
+			if (!toolResults.some((message) => message.toolName === "task_wait"))
+				return call("task_wait", { ids: [detachedTaskId], timeoutMs: 5000 });
+			if (!toolResults.some((message) => message.toolName === "task_result"))
+				return call("task_result", { id: detachedTaskId });
+			return fauxAssistantMessage("done");
+		};
+		harness.setResponses([
+			...refusedLaunch(),
+			() => {
+				rejectedTaskId = session.subagentTaskManager!.list()[0]!.id;
+				return call("task_status", { id: rejectedTaskId });
+			},
+			(ctx) => {
+				const status = ctx.messages.at(-1);
+				if (status?.role === "toolResult" && status.toolName === "task_status")
+					observed = contentText(status.content);
+				return reviewedStart(rejectedTaskId);
+			},
+			(ctx) => {
+				const started = session.subagentTaskManager!.list().find((task) => task.id !== rejectedTaskId)!;
+				detachedTaskId = started.id;
+				return continueRun(ctx);
+			},
+			continueRun,
+			continueRun,
+			continueRun,
+			continueRun,
+			continueRun,
+		]);
+		await session.prompt("Delegate and continue with a detached reviewed retry.");
+		const results = session.messages.filter((message) => message.role === "toolResult");
+		expect(results.map((result) => result.toolName)).toEqual([
+			role,
+			"task_start",
+			"task_status",
+			"task_start",
+			"task_wait",
+			"task_result",
+		]);
+		expect(results[0].details).toMatchObject({
+			status: "blocked",
+			confidenceEvidenceValid: true,
+			rejectedTaskId,
+		});
+		expect(results[1].isError).toBe(true);
+		expect(contentText(results[1].content)).toContain(rejectedTaskId);
+		expect(JSON.parse(observed)).toMatchObject({ id: rejectedTaskId, state: "blocked", resultAvailable: false });
+		expect(results.slice(2).every((result) => !result.isError)).toBe(true);
+		expect(outcomes).toMatchObject([{ outcome: "verified", ids: [detachedTaskId] }]);
+		expect(JSON.stringify(session.messages.at(-1))).toContain("done");
+		expect(readFileSync(join(harness.tempDir, ledger), "utf8")).toContain(":final:79%");
+		const jobs = session.subagentTaskManager!.list();
+		expect(jobs.find((task) => task.id === rejectedTaskId)).toMatchObject({
+			state: "blocked",
+			detached: false,
+			reason: "handoff_rejected",
+		});
+		expect(jobs.find((task) => task.id === detachedTaskId)).toMatchObject({
+			state: "completed",
+			detached: true,
+			acknowledged: true,
+		});
+		expect(session.subagentTaskManager!.status(rejectedTaskId)?.runId).toBe(
+			session.subagentTaskManager!.status(detachedTaskId)?.runId,
+		);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #12: the lookup is not a reset. Invalid, repeated, redacted or rolled-back controls still stop.
+test.each([
+	"list",
+	"unknown",
+	"malformed",
+	"mixed",
+	"redacted",
+	"repeated refusal",
+	"repeated status",
+	"denied retry",
+	"rolled-back retry",
+])("keeps the refused launch charged: %s", async (scenario) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const redact =
+			scenario === "redacted" ? "task_status" : scenario === "rolled-back retry" ? "task_start" : undefined;
+		const session = await recoverySession(harness, true, redact);
+		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+		session.subscribe((event) => {
+			if (event.type === "task_run_outcome") outcomes.push(event);
+		});
+		let id = "";
+		let explanation = "";
+		const inspect = ["repeated status", "denied retry", "rolled-back retry"].includes(scenario);
+		harness.setResponses([
+			...refusedLaunch(),
+			() => {
+				id = session.subagentTaskManager!.list()[0]!.id;
+				if (scenario === "list") return call("task_status", {});
+				if (scenario === "unknown") return call("task_status", { id: "unrelated" });
+				if (scenario === "malformed") return call("task_status", { id: "" });
+				if (scenario === "mixed")
+					return fauxAssistantMessage([fauxToolCall("task_status", { id }), fauxToolCall("task_status", {})], {
+						stopReason: "toolUse",
+					});
+				if (scenario === "repeated refusal") return call("task_start", { role, request });
+				return call("task_status", { id });
+			},
+			...(inspect
+				? [
+						() =>
+							scenario === "repeated status"
+								? call("task_status", { id })
+								: reviewedStart(id, scenario === "denied retry" ? request.task : undefined),
+					]
+				: []),
+			(ctx) => {
+				const last = ctx.messages.at(-1);
+				if (last?.role === "user") explanation = contentText(last.content);
+				return fauxAssistantMessage("The revised launch is still blocked.");
+			},
+		]);
+		await session.prompt("Inspect the refusal without making progress.");
+		const starts = scenario === "repeated refusal" || scenario.endsWith("retry") ? 2 : 1;
+		const count = inspect || scenario === "mixed" ? 3 : 2;
+		expect(outcomes).toMatchObject([
+			{
+				outcome: "not_verified",
+				reasons: ["repeated_empty_task_controls"],
+				guardStop: {
+					source: "system",
+					operationCount: count,
+					operations: [
+						{ name: "task_start", count: starts },
+						...(count > starts ? [{ name: "task_status", count: count - starts }] : []),
+					],
+					committedLaunchCount: 0,
+					outstandingRequiredCount: 0,
+				},
+			},
+		]);
+		expect(JSON.stringify(outcomes[0].guardStop)).not.toContain(id);
+		// #12: explain only the native control counts, not the rejected worker ID or its assignment.
+		expect(explanation).toContain(`task_start: ${starts}`);
+		if (count > starts) expect(explanation).toContain(`task_status: ${count - starts}`);
+		expect(explanation).not.toContain(id);
+		expect(explanation).not.toContain(request.task);
+		expect(JSON.stringify(session.messages.at(-1))).toContain("The revised launch is still blocked.");
+		expect(session.subagentTaskManager!.list()).toMatchObject([{ id, state: "blocked", acknowledged: false }]);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #12: a nested writer can require approval but cannot authorize a retry from an extension turn.
+test("keeps a nested approval stop until a user-directed run", async () => {
+	const manager = new SubagentTaskManager("session", 1, 1, () => ({ transfer: () => Symbol(), release() {} }));
+	const identity = {
+		owner: manager.owner,
+		model: "model",
+		thinking: "off",
+		cwd: ".",
+		title: "piece",
+		turnId: "turn",
+		recheck() {},
+	};
+	const first = manager.foreground({
+		...identity,
+		role: "custom_agent",
+		callId: "first",
+		runId: "original",
+		async execute(context) {
+			await context.child("custom_agent", async (child) => {
+				const writer = child.reserveImplementation!();
+				child.recordImplementationStop!({ approval: true });
+				writer.finish(false);
+			});
+			return { state: "blocked", value: null };
+		},
+	});
+	await first.completion;
+	const attempt = (runId: string) =>
+		manager.foreground({
+			...identity,
+			role,
+			callId: runId,
+			runId,
+			async execute() {
+				return { state: "completed", value: null };
+			},
+		});
+	expect(() => attempt("extension")).toThrow("requires a new user decision");
+	manager.setRecoveryRun("user");
+	await expect(attempt("user").completion).resolves.toMatchObject({ state: "completed" });
+});
+
+// #12: a parent review cannot supply user authority.
+test("keeps explicit user approval behind a fresh user prompt", async () => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness);
+		const revised = { ...request, task: "Write the export fixture after the user decision" };
+		const review = "Reviewed the handoff, source, diff, ledger and validation; the revised assignment is ready.";
+		const approvalReport = `## Status\nblocked\n## Confidence\n85%\n## User approval required\nApprove the requested external fixture destination.\n## Summary\nStopped before seeking work outside existing authority.`;
+		let rejectedTaskId = "";
+		harness.setResponses([
+			call(role, request),
+			(ctx) => call("write", { path: ledger, content: confidenceLedger(ctx, 85) }),
+			fauxAssistantMessage(approvalReport),
+			() => {
+				rejectedTaskId = session.subagentTaskManager!.list()[0]!.id;
+				return call(role, {
+					...revised,
+					retry: { taskId: rejectedTaskId, review, existingAuthority: true },
+				});
+			},
+			fauxAssistantMessage("approval required"),
+		]);
+		await session.prompt("Delegate work that may need approval.");
+		let results = session.messages
+			.filter((message) => message.role === "toolResult")
+			.filter((message) => message.toolName === role);
+		expect(results[0]).toMatchObject({
+			details: { handoffAccepted: false, userApprovalRequired: true, status: "blocked" },
+		});
+		expect(results[0].details).not.toHaveProperty("rejectedTaskId");
+		expect(results[1].isError).toBe(true);
+		expect(contentText(results[1].content)).toContain("explicitly requires a user decision");
+
+		harness.setResponses([
+			call(role, revised),
+			(ctx) => call("write", { path: ledger, content: confidenceLedger(ctx, 85) }),
+			fauxAssistantMessage(
+				"## Status\ncompleted\n## Confidence\n85%\n## Summary\nThe approved fixture is complete.",
+			),
+			fauxAssistantMessage("done after user approval"),
+		]);
+		await session.prompt("The user approved the external fixture destination; delegate the revised piece.");
+		results = session.messages
+			.filter((message) => message.role === "toolResult")
+			.filter((message) => message.toolName === role);
+		expect(results).toHaveLength(3);
+		expect(results[2]).toMatchObject({ isError: false, details: { handoffAccepted: true, status: "completed" } });
+		expect(session.subagentTaskManager!.list()).toMatchObject([
+			{ id: rejectedTaskId, state: "blocked" },
+			{ state: "completed" },
+		]);
+	} finally {
+		harness.cleanup();
+	}
+});

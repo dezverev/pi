@@ -350,9 +350,10 @@ export class RequestProvenance {
 	}
 	begin(projection: SessionProjection, native?: NativeResultOrigins, delivery?: DeliveryWatch) {
 		this.clearCutoff();
-		if (delivery) this.watchOuterResults(delivery.targets);
+		// A reviewed foreground rejection also needs a send proof in a foreground-only session.
+		if (delivery) this.targets = delivery.targets.slice(0, 64);
 		// The first required launch needs an audited issuer before there are results to watch.
-		if (this.history || this.background)
+		if (this.history || this.background || delivery)
 			this.active = new ProjectionTrace(projection, this.history, this.targets, native, delivery);
 		this.targets = [];
 	}

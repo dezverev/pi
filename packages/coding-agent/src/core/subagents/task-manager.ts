@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { DeliveryWatch } from "../request-provenance.ts";
+import type { SessionProjection } from "../session-manager.ts";
 import type { UsageTotals } from "../usage-totals.ts";
 import type { ChildToolCall, ChildUsage } from "./activity.ts";
 import type { SubagentName } from "./names.ts";
@@ -12,7 +14,30 @@ const minute = 60_000;
 const slots = 32;
 
 /** Host-owned diagnostics only. Never include worker input, reports or exception text. */
-export class ImplementationAdmissionError extends Error {}
+export class ImplementationAdmissionError extends Error {
+	readonly rejectedTaskId?: string;
+
+	constructor(message: string, rejectedTaskId?: string) {
+		super(message);
+		this.rejectedTaskId = rejectedTaskId;
+	}
+}
+
+export interface ImplementationRetry {
+	readonly taskId: string;
+	readonly review: string;
+	readonly existingAuthority: true;
+}
+
+export interface ManagedImplementationRequest {
+	readonly implementationDoc: string;
+	readonly task: string;
+	readonly context?: string;
+	readonly relevantPaths?: readonly string[];
+	readonly acceptanceCriteria: readonly string[];
+	readonly focusedValidation: readonly string[];
+	readonly retry?: ImplementationRetry;
+}
 
 export interface TaskOwner {
 	readonly namespace: string;
@@ -215,6 +240,9 @@ export interface TaskContext {
 	readonly id: string;
 	readonly signal: AbortSignal;
 	readonly deadline: number;
+	/** Private evidence binding for direct, managed implementations only. */
+	readonly reviewedHandoff?: { callId: string; digest: string };
+	recordImplementationStop?(stop: { approval: true } | { digest: string }): void;
 	/** Revalidate an enclosing worker's authority on descendant requests. */
 	checkAncestor?: () => void;
 	selectProfile?(model: string, thinking: string): void;
@@ -267,6 +295,8 @@ export interface TaskRequest<T> extends TaskIdentity {
 	signal?: AbortSignal;
 	/** Unlike the launcher signal, authority must remain valid through descendant cleanup. */
 	revocationSignal?: AbortSignal;
+	/** Private native request identity used only for managed reviewed-retry admission. */
+	implementation?: ManagedImplementationRequest;
 	/** Resolve ambiguous worker defaults on admission when dispatch must wait. */
 	bindQueuedProfile?(signal: AbortSignal): Promise<{ model: string; thinking: string }>;
 	/** Compare the frozen binding with current permissions/profile; throw on drift. */
@@ -285,6 +315,10 @@ interface Live {
 	bindQueuedProfile?: TaskRequest<unknown>["bindQueuedProfile"];
 	binding?: Promise<void>;
 	lease?: ImplementationLease;
+	implementation?: ManagedImplementationRequest;
+	reviewedHandoff?: TaskContext["reviewedHandoff"];
+	rejectionDigest?: string;
+	approvalRequired?: boolean;
 	rejectedHandoff?: boolean;
 	// Private worker association survives eviction from the bounded display history.
 	implementationWorker?: Child;
@@ -303,6 +337,13 @@ interface Live {
 interface Retained {
 	status: TaskStatus;
 	json: string;
+}
+
+interface RejectedImplementation {
+	readonly taskId: string;
+	readonly review?: { design: string; assignment: string; callId: string; digest: string; visible: boolean };
+	readonly userApprovalRequired: boolean;
+	readonly chained: boolean;
 }
 
 function bytes(value: unknown): number {
@@ -356,10 +397,11 @@ export class SubagentTaskManager {
 	private readonly results = new Map<string, Retained>();
 	private readonly recent = new Map<string, TaskStatus>();
 	private readonly issued = new Set<string>();
-	// Run ID to blocking task ID, even after the task leaves retention.
-	private readonly rejectedTasks = new Map<string, string>();
+	// A single writer can leave at most one unresolved fence per run, even after status eviction.
+	private readonly rejectedTasks = new Map<string, RejectedImplementation>();
 	private readonly nestedImplementations = new WeakSet<TaskStatus>();
 	private recoveryRun?: string;
+	private approvalTask?: string;
 	// Inspection permits user-directed recovery only, even after the envelope is evicted.
 	private inspectedLossTask?: string;
 	private readonly queue: Live[] = [];
@@ -502,6 +544,7 @@ export class SubagentTaskManager {
 	/** Only a fresh, user-originated parent prompt may use an inspection exception. */
 	setRecoveryRun(runId: string | undefined): void {
 		this.recoveryRun = runId;
+		if (runId) this.approvalTask = undefined;
 	}
 
 	/** Trusted delivery layer only; retrieval by itself never releases a fence. */
@@ -514,6 +557,7 @@ export class SubagentTaskManager {
 	foreground<T>(request: TaskRequest<T>): { id: string; completion: Promise<TaskCompletion<T>> } {
 		const job = this.admit(request, false, true);
 		const handle = this.handle<T>(job);
+		this.commitImplementationRetry(job);
 		this.enqueue(job);
 		return handle;
 	}
@@ -589,6 +633,7 @@ export class SubagentTaskManager {
 				}
 				job.unlink?.();
 				job.unlink = undefined;
+				this.commitImplementationRetry(job);
 				this.enqueue(job);
 			},
 			rollback: () => {
@@ -605,11 +650,103 @@ export class SubagentTaskManager {
 		);
 	}
 
-	private rejectImplementation(status: TaskStatus): void {
-		this.rejectedTasks.set(status.runId, status.id);
+	private implementationAssignment(request: ManagedImplementationRequest): string {
+		const list = (items: readonly string[] = []) =>
+			items
+				.map((item) => item.trim())
+				.filter(Boolean)
+				.join("\n- ");
+		return createHash("sha256")
+			.update(
+				JSON.stringify([
+					request.task.trim(),
+					request.context?.trim() || "",
+					list(request.relevantPaths),
+					list(request.acceptanceCriteria),
+					list(request.focusedValidation),
+				]),
+			)
+			.digest("hex");
 	}
 
-	private implementationActions(runId: string): string[] {
+	private rejectImplementation(status: TaskStatus, job: Live, result: TaskResult<unknown>): void {
+		const request = job.implementation;
+		const worker = job.implementationWorker;
+		const eligible =
+			request &&
+			!request.retry &&
+			!status.detached &&
+			status.state === "blocked" &&
+			status.reason === "handoff_rejected" &&
+			status.activeChildren === 0 &&
+			worker?.parentId === status.id &&
+			worker.status === "completed" &&
+			!worker.failed &&
+			!result.reportLost &&
+			!job.approvalRequired &&
+			job.rejectionDigest;
+		if (job.approvalRequired) this.approvalTask = status.id;
+		this.rejectedTasks.set(status.runId, {
+			taskId: status.id,
+			review:
+				eligible && request
+					? {
+							design: request.implementationDoc,
+							assignment: this.implementationAssignment(request),
+							digest: eligible,
+							callId: status.callId,
+							visible: false,
+						}
+					: undefined,
+			userApprovalRequired: !!job.approvalRequired,
+			chained: !!request?.retry,
+		});
+	}
+
+	/** A persisted report alone cannot establish that the parent saw it after context hooks. */
+	watchImplementationReview(
+		runId: string,
+		projection: SessionProjection,
+		delivery?: DeliveryWatch,
+	): DeliveryWatch | undefined {
+		const review = this.rejectedTasks.get(runId)?.review;
+		if (!review) return delivery;
+		review.visible = false;
+		const entry = projection.entries.findLast(
+			({ messages: [message] }) =>
+				message?.role === "toolResult" &&
+				message.toolName === implementation &&
+				message.toolCallId === review.callId,
+		);
+		const message = entry?.messages[0];
+		if (
+			!entry ||
+			message?.role !== "toolResult" ||
+			message.isError ||
+			message.content.length !== 1 ||
+			message.content[0].type !== "text"
+		)
+			return delivery;
+		const entryId = entry.sourceEntry.id;
+		const hash = createHash("sha256").update(message.content[0].text).digest("hex");
+		return {
+			targets: [...(delivery?.targets ?? []), { entryId, toolCallId: review.callId, block: 0 }],
+			observe(proofs, successful) {
+				delivery?.observe(proofs, successful);
+				review.visible =
+					successful &&
+					proofs.some(
+						(proof) =>
+							proof.entryId === entryId &&
+							proof.toolCallId === review.callId &&
+							proof.block === 0 &&
+							proof.sha256 === hash,
+					);
+			},
+		};
+	}
+
+	private implementationActions(runId: string, reviewedRetryFor?: string): string[] {
 		const actions: string[] = [];
 		const writer = [...this.live.values()].find((other) => other.lease)?.status;
 		if (writer) {
@@ -639,12 +776,24 @@ export class SubagentTaskManager {
 				`Task ${delivery.id} is ${delivery.state} with an undelivered report; call task_result for it and confirm successful delivery before retrying.`,
 			);
 		const rejected = this.rejectedTasks.get(runId);
-		if (rejected) {
-			const rejectedState = this.lookup(rejected)?.state;
-			actions.push(
-				`Task ${rejected}${rejectedState ? ` is ${rejectedState} and` : ""} rejected this run; review possible partial work, then start a fresh user prompt.`,
-			);
+		if (rejected && rejected.taskId !== reviewedRetryFor) {
+			const rejectedState = this.lookup(rejected.taskId)?.state;
+			const prefix = `Task ${rejected.taskId}${rejectedState ? ` is ${rejectedState} and` : ""} rejected this run;`;
+			if (rejected.userApprovalRequired)
+				actions.push(`${prefix} it explicitly requires a user decision. Ask the user and start a fresh prompt.`);
+			else if (rejected.review?.visible)
+				actions.push(
+					`${prefix} review its report, possible partial work, diff, ledger and validation, then make one revised same-design request with retry taskId ${rejected.taskId}, substantive review and existingAuthority true, or start a fresh user prompt.`,
+				);
+			else
+				actions.push(
+					`${prefix} review possible partial work; ${rejected.chained ? "a reviewed retry has already been used" : "this rejection is not eligible for reviewed retry"}; preserve the work and start a fresh user prompt.`,
+				);
 		}
+		if (this.approvalTask && rejected?.taskId !== this.approvalTask)
+			actions.push(
+				`Task ${this.approvalTask} requires a new user decision. Ask for approval in a fresh user prompt.`,
+			);
 		if (this.inspectedLossTask && this.recoveryRun !== runId)
 			actions.push(
 				`Recovery after the inspected loss in task ${this.inspectedLossTask} is user-only; start a fresh user prompt, then retry.`,
@@ -652,10 +801,45 @@ export class SubagentTaskManager {
 		return actions;
 	}
 
-	private checkImplementation({ required, runId }: Pick<TaskStatus, "required" | "runId">): void {
+	private reviewedRetry(request: Pick<TaskRequest<unknown>, "implementation" | "runId">): string | undefined {
+		const admission = request.implementation;
+		if (!admission?.retry) return;
+		const rejection = this.rejectedTasks.get(request.runId);
+		if (!rejection)
+			throw new ImplementationAdmissionError(
+				"Implementation busy or fenced: no outstanding rejected task in this run. Omit stale retry metadata.",
+			);
+		// Non-reviewable cases fall through to the normal fence and its recovery instructions.
+		if (!rejection.review?.visible) return;
+		const { taskId, review } = rejection;
+		let problem: string | undefined;
+		if (admission.retry.taskId !== taskId || review.design !== admission.implementationDoc)
+			problem = "retry must identify this task and use the same design";
+		else if (review.assignment === this.implementationAssignment(admission))
+			problem = "unchanged assignment; revise the task, context, paths, criteria or checks";
+		else if (admission.retry.review.trim().length < 24 || !/\p{L}{2}/u.test(admission.retry.review))
+			problem = "describe your review and resolution under existing user authority";
+		if (problem)
+			throw new ImplementationAdmissionError(`Implementation busy or fenced: task ${taskId}: ${problem}.`, taskId);
+		return taskId;
+	}
+
+	private checkImplementation(request: Pick<TaskRequest<unknown>, "implementation" | "runId">, required: boolean) {
 		if (!required) throw new Error("Implementation must be required");
-		const actions = this.implementationActions(runId);
-		if (actions.length) throw new ImplementationAdmissionError(`Implementation busy or fenced: ${actions.join(" ")}`);
+		const reviewedRetryFor = this.reviewedRetry(request);
+		const actions = this.implementationActions(request.runId, reviewedRetryFor);
+		if (actions.length)
+			throw new ImplementationAdmissionError(
+				`Implementation busy or fenced: ${actions.join(" ")}`,
+				this.rejectedTasks.get(request.runId)?.taskId,
+			);
+	}
+
+	private commitImplementationRetry(job: Live): void {
+		// Admission holds the sole writer lease. A rollback must leave the fence in place.
+		if (!job.implementation?.retry) return;
+		job.reviewedHandoff = this.rejectedTasks.get(job.status.runId)?.review;
+		this.rejectedTasks.delete(job.status.runId);
 	}
 
 	private implementationCapacityError(job: Live): Error {
@@ -683,7 +867,7 @@ export class SubagentTaskManager {
 		if (this.issued.has(key)) throw new Error("Duplicate task admission");
 		if (role === implementation) {
 			if (grouped) throw new Error("Implementation not allowed in foreground groups");
-			this.checkImplementation({ required, runId });
+			this.checkImplementation(request, required);
 		}
 		if (this.live.size >= this.limit + slots) {
 			if (role === implementation)
@@ -752,6 +936,7 @@ export class SubagentTaskManager {
 			status,
 			controller: new AbortController(),
 			bindQueuedProfile: request.bindQueuedProfile,
+			implementation: role === implementation ? request.implementation : undefined,
 			expires: 0,
 			start: () =>
 				this.scope(job, id, async (context) => {
@@ -920,10 +1105,17 @@ export class SubagentTaskManager {
 			signal,
 			deadline: job.expires,
 			checkAncestor,
+			reviewedHandoff: child ? undefined : job.reviewedHandoff,
+			recordImplementationStop(stop) {
+				if (!open || !job.lease) return;
+				// Nested workers may require approval but cannot grant a reviewable retry.
+				if ("approval" in stop) job.approvalRequired = true;
+				else if (!child && job.implementation) job.rejectionDigest = stop.digest;
+			},
 			reserveImplementation: () => {
 				if (!open || signal.aborted || this.closed || job.grouped || child?.role !== "custom_agent")
 					throw new Error("Task scope closed");
-				this.checkImplementation(status);
+				this.checkImplementation(status, status.required);
 				const lease = this.reserveImplementation?.();
 				if (!lease)
 					throw new Error("Implementation busy: wait for the active writer reservation to drain, then retry.");
@@ -933,10 +1125,7 @@ export class SubagentTaskManager {
 				return {
 					token: lease.transfer(context),
 					finish: (accepted) => {
-						if (!accepted) {
-							job.rejectedHandoff = true;
-							this.rejectImplementation(status);
-						}
+						if (!accepted) job.rejectedHandoff = true;
 					},
 				};
 			},
@@ -1127,7 +1316,7 @@ export class SubagentTaskManager {
 			}
 			if (this.nestedImplementations.has(status) && status.state !== "completed") {
 				status.possiblePartialEdits = true;
-				this.rejectImplementation(status);
+				this.rejectImplementation(status, job, result);
 			}
 			if (status.role === implementation && status.state !== "completed") {
 				status.possiblePartialEdits = status.detached ? possibleEffects : status.startedAt !== undefined;
@@ -1137,6 +1326,7 @@ export class SubagentTaskManager {
 					status.detached ||
 					status.state !== "blocked" ||
 					status.reason !== "clean_decomposition" ||
+					job.implementation?.retry ||
 					result.reportLost ||
 					status.activeChildren !== 0 ||
 					status.childCount !== 1 + job.verifiedScouts ||
@@ -1145,7 +1335,7 @@ export class SubagentTaskManager {
 					worker.failed ||
 					worker.status !== "completed"
 				)
-					this.rejectImplementation(status);
+					this.rejectImplementation(status, job, result);
 			}
 			this.publish(status);
 			if (job.stop && !thrown && result.state === "failed" && result.retainFailureOnStop)

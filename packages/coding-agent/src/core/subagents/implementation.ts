@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { type Static, Type } from "typebox";
 import {
 	formatChildProgress,
@@ -12,16 +12,18 @@ import type { ImplementationGuidance } from "../settings-schema.ts";
 import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
 import { IMPLEMENTATION_DOC_ROOT, resolveImplementationArtifacts } from "./implementation-docs.ts";
 import {
+	diagnoseImplementationConfidenceCheckpoints,
 	diagnoseImplementationPieceReport,
 	evaluateImplementationConfidence,
 	IMPLEMENTATION_CONFIDENCE_THRESHOLD,
+	type ImplementationConfidenceEvaluation,
 	isImplementationHandoffAccepted,
 	normalizeImplementationPiece,
-	parseImplementationConfidenceCheckpoints,
+	requiresImplementationUserApproval,
 } from "./implementation-piece.ts";
 import { getImplementationGuidelines } from "./implementation-prompt.ts";
 import { limitReport } from "./report.ts";
-import type { ImplementationLease, TaskContext } from "./task-manager.ts";
+import type { ImplementationLease, ManagedImplementationRequest, TaskContext } from "./task-manager.ts";
 
 const NAME = "implementationsubagent";
 interface Reservation {
@@ -100,6 +102,8 @@ const handoffSchema = Type.Object({
 	confidenceGatePassed: Type.Boolean(),
 	confidenceRunId: Type.String(),
 	confidenceThreshold: Type.Integer(),
+	confidenceError: Type.Optional(Type.String()),
+	confidenceErrorCode: Type.Optional(Type.String()),
 	minimumObservedConfidence: Type.Optional(Type.Integer()),
 	documentPath: Type.String(),
 	documentUnchanged: Type.Boolean(),
@@ -108,6 +112,8 @@ const handoffSchema = Type.Object({
 	ledgerUpdated: Type.Boolean(),
 	ledgerError: Type.Optional(Type.String()),
 	handoffAccepted: Type.Boolean(),
+	userApprovalRequired: Type.Optional(Type.Boolean()),
+	rejectedTaskId: Type.Optional(Type.String()),
 	parseError: Type.Optional(Type.String()),
 	parseErrorCode: Type.Optional(Type.String()),
 	parseErrorKind: Type.Optional(Type.Union([Type.Literal("format"), Type.Literal("semantic")])),
@@ -116,6 +122,22 @@ const handoffSchema = Type.Object({
 export type ImplementationHandoff = Static<typeof handoffSchema>;
 
 type ImplementationToolDetails = SubagentDisplayDetails & Pick<ChildResult, "modelResolutionFailure">;
+
+export function getImplementationConfidenceMarkerPrompt(confidenceRunId: string): string {
+	return `In the ledger, use the supplied run ID in exact standalone marker lines with your actual scores. Do not repeat the run ID elsewhere in the ledger. Valid examples are:\n<!-- ${NAME}-confidence:${confidenceRunId}:initial:85% -->\n<!-- ${NAME}-confidence:${confidenceRunId}:milestone-1:85% -->\n<!-- ${NAME}-confidence:${confidenceRunId}:final:85% -->\nOmit the milestone example when no milestone exists, and otherwise continue milestone-N sequentially. Report the minimum marked score. Before returning, check this run's marker formatting and order. Correct formatting only: never change scores, phases, or stop history merely to pass the confidence gate. Invalid, duplicated, out-of-order, continued-after-low, or mismatched markers reject the handoff.`;
+}
+
+export function formatImplementationConfidenceVerification(
+	confidence: ImplementationConfidenceEvaluation,
+	reportConfidence: number | undefined,
+): readonly string[] {
+	return [
+		`- confidenceEvidenceValid=${confidence.confidenceEvidenceValid}; confidenceGatePassed=${confidence.confidenceGatePassed}; threshold ${IMPLEMENTATION_CONFIDENCE_THRESHOLD}%; report ${reportConfidence === undefined ? "invalid or missing" : `${reportConfidence}%`}; ledger minimum ${confidence.minimumObservedConfidence ?? "missing or invalid"}; ${confidence.confidenceCheckpointCount} valid checkpoint(s)`,
+		...(confidence.confidenceError
+			? [`- Confidence rejected [${confidence.confidenceErrorCode}]: ${confidence.confidenceError}`]
+			: []),
+	];
+}
 
 export class ImplementationPreflightError extends Error {
 	readonly reason: "busy" | "invalid" | "cancelled";
@@ -166,7 +188,7 @@ export function createImplementationTool(
 		promptGuidelines: getImplementationGuidelines(guidance, environment().allowImplementationDebugging),
 		outputSchema: handoffSchema,
 		parameters: implementationParams,
-		async execute(_id, params, signal, onUpdate) {
+		async execute(_id, params, signal, onUpdate, ctx) {
 			const env = environment();
 			const nested = managed ? undefined : env.taskContext?.reserveImplementation?.();
 			if (!managed && env.taskContext && !nested) throw busy();
@@ -191,14 +213,56 @@ export function createImplementationTool(
 				const documentBefore = await readInitialArtifact(document.read, "implementation document", document.path);
 				const ledgerBefore = await readInitialArtifact(ledger.read, "implementation ledger", ledger.path);
 				throwIfImplementationPreflightAborted(signal);
+				const retry = managed ? (params as ManagedImplementationRequest).retry : undefined;
+				// Bind the review to the actual design, ledger and visible foreground report,
+				// not just a path or an ID obtainable via status. Never expose the digest to tools.
+				const reviewDigest = (history: Buffer, response: string) =>
+					createHash("sha256")
+						.update(
+							JSON.stringify([
+								document.absolute,
+								documentBefore?.toString("utf8"),
+								ledger.absolute,
+								history.toString("utf8"),
+								response,
+							]),
+						)
+						.digest("hex");
+				if (retry) {
+					const prior = env.taskContext?.reviewedHandoff;
+					const result = ctx.sessionManager
+						.buildSessionProjection()
+						.messages.findLast(
+							(message) =>
+								message.role === "toolResult" &&
+								message.toolName === NAME &&
+								message.toolCallId === prior?.callId,
+						);
+					if (
+						!prior ||
+						!ledgerBefore ||
+						result?.role !== "toolResult" ||
+						result.isError ||
+						result.content.length !== 1 ||
+						result.content[0].type !== "text" ||
+						reviewDigest(ledgerBefore, result.content[0].text) !== prior.digest
+					)
+						throw new ImplementationPreflightError(
+							"invalid",
+							"Reviewed design, ledger or foreground report changed or unavailable. Inspect artifacts and ask the user how to proceed.",
+						);
+				}
 				const confidenceRunId = randomUUID();
 				const prompt = [
 					`Read the complete implementation document (read-only): ${document.absolute}`,
 					`Progress ledger: ${ledger.absolute}\n${ledgerBefore === undefined ? "Create it before editing implementation files." : "Read it completely and append this run's progress without discarding prior history."}`,
 					"If a read is truncated, continue reading until the full file has been read. Use the on-disk files, not an embedded copy.",
-					`In the ledger include these exact marker shapes with your actual scores. Do not repeat the run ID elsewhere in the ledger:\n<!-- ${NAME}-confidence:${confidenceRunId}:initial:85% -->\n<!-- ${NAME}-confidence:${confidenceRunId}:milestone-1:85% --> (continue sequentially for each milestone)\n<!-- ${NAME}-confidence:${confidenceRunId}:final:85% -->\nReport the minimum marked score. Invalid or mismatched markers reject the handoff.`,
+					getImplementationConfidenceMarkerPrompt(confidenceRunId),
 					`Assigned piece:\n${piece.task}`,
 					params.context ? `Parent context:\n${params.context}` : "",
+					retry
+						? `Reviewed retry of native rejected task ${retry.taskId}:\n${retry.review}\nThe parent attests that the revised request retains existing authority; preserve the original work and rejection evidence.`
+						: "",
 					params.relevantPaths?.length ? `Relevant paths:\n- ${params.relevantPaths.join("\n- ")}` : "",
 					`Acceptance criteria:\n- ${piece.acceptanceCriteria.join("\n- ")}`,
 					`Focused validation:\n- ${piece.focusedValidation.join("\n- ")}`,
@@ -223,12 +287,23 @@ export function createImplementationTool(
 				]);
 				const documentUnchanged =
 					documentBefore !== undefined && (documentAfter.content?.equals(documentBefore) ?? false);
+				const historyLost =
+					retry && ledgerBefore && !ledgerAfter.content?.subarray(0, ledgerBefore.length).equals(ledgerBefore);
 				const ledgerUpdated =
-					ledgerAfter.content !== undefined && (!ledgerBefore || !ledgerAfter.content.equals(ledgerBefore));
+					!historyLost &&
+					ledgerAfter.content !== undefined &&
+					(!ledgerBefore || !ledgerAfter.content.equals(ledgerBefore));
+				const ledgerError =
+					ledgerAfter.error ??
+					(historyLost
+						? "Reviewed retry must append to the existing ledger without replacing history."
+						: undefined);
 				const confidence = evaluateImplementationConfidence(
 					report?.confidence,
-					ledgerAfter.content &&
-						parseImplementationConfidenceCheckpoints(ledgerAfter.content.toString("utf8"), confidenceRunId),
+					diagnoseImplementationConfidenceCheckpoints(
+						ledgerAfter.content?.toString("utf8") ?? "",
+						confidenceRunId,
+					),
 					report?.status,
 				);
 				const state = {
@@ -238,10 +313,28 @@ export function createImplementationTool(
 					documentUnchanged,
 					ledgerUpdated,
 				};
-				const handoffAccepted = isImplementationHandoffAccepted(state);
+				const userApprovalRequired = requiresImplementationUserApproval(text);
+				if (userApprovalRequired) env.taskContext?.recordImplementationStop?.({ approval: true });
+				const visibleReport = limitReport(text, 40_000);
+				const handoffAccepted = !userApprovalRequired && isImplementationHandoffAccepted(state);
+				const rejectedTaskId =
+					env.onCleanDecomposition &&
+					visibleReport === text &&
+					!retry &&
+					!handoffAccepted &&
+					details.status === "completed" &&
+					report &&
+					report.status !== "needs-decomposition" &&
+					documentUnchanged &&
+					ledgerUpdated &&
+					!userApprovalRequired
+						? env.taskContext?.id
+						: undefined;
 				accepted = handoffAccepted;
 				if (
 					ledgerOnly &&
+					!retry &&
+					!userApprovalRequired &&
 					report?.status === "needs-decomposition" &&
 					confidence.confidenceEvidenceValid &&
 					documentUnchanged &&
@@ -258,7 +351,9 @@ export function createImplementationTool(
 					documentPath: document.path,
 					...(documentAfter.error && { documentError: documentAfter.error }),
 					ledgerPath: ledger.path,
-					...(ledgerAfter.error && { ledgerError: ledgerAfter.error }),
+					...(userApprovalRequired && { userApprovalRequired: true }),
+					...(rejectedTaskId && { rejectedTaskId }),
+					...(ledgerError && { ledgerError }),
 					...(report && { confidence: report.confidence }),
 					...(report?.lowConfidenceReason && { lowConfidenceReason: report.lowConfidenceReason }),
 					...(report?.clarificationsNeeded && { clarificationsNeeded: report.clarificationsNeeded }),
@@ -269,13 +364,26 @@ export function createImplementationTool(
 				const verification = [
 					"## Handoff verification",
 					`- handoffAccepted=${handoffAccepted}; executionStatus=${state.executionStatus}; pieceStatus=${report?.status ?? "missing or invalid"}`,
-					`- confidenceEvidenceValid=${state.confidenceEvidenceValid}; confidenceGatePassed=${state.confidenceGatePassed}; threshold ${IMPLEMENTATION_CONFIDENCE_THRESHOLD}%; report ${report ? `${report.confidence}%` : "invalid or missing"}; ledger minimum ${state.minimumObservedConfidence ?? "missing or invalid"}; ${state.confidenceCheckpointCount} valid checkpoint(s)`,
+					...formatImplementationConfidenceVerification(state, report?.confidence),
 					`- documentUnchanged=${documentUnchanged}: ${document.path}${documentAfter.error ? ` (${documentAfter.error})` : ""}`,
-					`- ledgerUpdated=${ledgerUpdated}: ${ledger.path}${ledgerAfter.error ? ` (${ledgerAfter.error})` : ""}`,
+					`- ledgerUpdated=${ledgerUpdated}: ${ledger.path}${ledgerError ? ` (${ledgerError})` : ""}`,
+					...(rejectedTaskId
+						? [
+								`- Reviewed retry target: native task ${rejectedTaskId}. Review the report, diff, ledger, validation and resolution, revise this assignment, and include retry { taskId, review, existingAuthority: true }.`,
+							]
+						: []),
+					...(userApprovalRequired
+						? [
+								"- A user decision is explicitly required; do not use reviewed retry in this run. Resolve approval in a fresh user prompt.",
+							]
+						: []),
 					...(parseError ? [`- Report rejected: ${parseError}`] : []),
 				].join("\n");
+				const response = `${visibleReport}\n\n${verification}`;
+				if (rejectedTaskId && ledgerAfter.content)
+					env.taskContext?.recordImplementationStop?.({ digest: reviewDigest(ledgerAfter.content, response) });
 				return {
-					content: [{ type: "text", text: `${limitReport(text, 40_000)}\n\n${verification}` }],
+					content: [{ type: "text", text: response }],
 					isError: details.status !== "completed" || !report,
 					structuredContent: handoff,
 					details: {

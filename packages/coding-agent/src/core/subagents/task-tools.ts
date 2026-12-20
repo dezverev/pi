@@ -12,7 +12,12 @@ import type { Assistant, DetachedHooks } from "./detached.ts";
 import type { CustomStartScript, ForegroundDispatch } from "./foreground.ts";
 import type { ManualIssueFactory, ManualJob, ManualOutcome } from "./manual-group.ts";
 import { SUBAGENT_NAMES } from "./names.ts";
-import { ImplementationAdmissionError, type SubagentTaskManager, type TaskStatus } from "./task-manager.ts";
+import {
+	ImplementationAdmissionError,
+	type ManagedImplementationRequest,
+	type SubagentTaskManager,
+	type TaskStatus,
+} from "./task-manager.ts";
 
 const strict = { additionalProperties: false };
 const id = Type.String({ minLength: 1, maxLength: 256, pattern: "\\S" });
@@ -71,7 +76,10 @@ export interface TaskOperation {
 interface Operation extends TaskOperation {
 	ticket?: Ticket;
 	statusIds?: string[];
-	foregroundError?: string;
+	nativeError?: string;
+	refusedTaskId?: string;
+	terminalStatus?: string;
+	retryTaskId?: string;
 	block?: { text: string; deliveryToken: string };
 	filtered?: boolean;
 	checkCustomCommit?(projected: unknown): void;
@@ -217,11 +225,16 @@ export class TaskTools {
 	private seenProgress = 0;
 	private empty = false;
 	private diagnosticUsed = false;
+	private refusalDiagnosticUsed = false;
+	private refusedTaskId?: string;
 	private previousStatus?: string[];
 	private directPoll?: { summary: TaskBatchSummary; operation: Operation };
 	private launchOnly?: "required" | "other";
 	private nestedImplementationBlock?: string;
 	private readonly requiredLaunchWindow = new Set<string>();
+	private readonly pollCounts = new Map<Name, number>();
+	private pollLaunches = 0;
+	private pollTruncated = false;
 	private guardStop?: GuardStop;
 	private attemptedDelivery = false;
 	private usedControls = false;
@@ -239,6 +252,7 @@ export class TaskTools {
 		this.lastBatch = undefined;
 		this.launches = 0;
 		this.diagnosticUsed = false;
+		this.refusalDiagnosticUsed = false;
 		this.required.clear();
 		this.notVerifiedReason = undefined;
 		this.usedControls = false;
@@ -251,6 +265,10 @@ export class TaskTools {
 	resetPolls() {
 		this.seenProgress = this.acknowledgmentCount;
 		this.empty = false;
+		this.refusedTaskId = undefined;
+		this.pollCounts.clear();
+		this.pollLaunches = 0;
+		this.pollTruncated = false;
 		this.previousStatus = undefined;
 		this.directPoll = undefined;
 		this.launchOnly = undefined;
@@ -383,16 +401,21 @@ export class TaskTools {
 		return fresh;
 	}
 
-	private stop(summary: TaskBatchSummary): "stop" {
-		const counts = new Map<Name, number>();
-		for (const operation of summary.operations) counts.set(operation.name, (counts.get(operation.name) ?? 0) + 1);
+	get guardExplanation(): string | undefined {
+		if (this.notVerifiedReason !== "repeated_empty_task_controls" || !this.guardStop) return undefined;
+		const controls = this.guardStop.operations.map(({ name, count }) => `${name}: ${count}`).join(", ");
+		return `Repeated task controls without progress (${controls}${this.guardStop.truncated ? ", truncated" : ""}).`;
+	}
+
+	private stop(): "stop" {
+		const operations = [...this.pollCounts].map(([name, count]) => ({ name, count }));
 		this.guardStop = {
 			source: "system",
-			operationCount: summary.operations.length,
-			operations: [...counts].map(([name, count]) => ({ name, count })),
-			committedLaunchCount: summary.launched.length,
+			operationCount: operations.reduce((total, op) => total + op.count, 0),
+			operations,
+			committedLaunchCount: this.pollLaunches,
 			outstandingRequiredCount: this.liveRequired.length,
-			...(summary.truncated ? { truncated: true as const } : {}),
+			...(this.pollTruncated ? { truncated: true as const } : {}),
 		};
 		return "stop";
 	}
@@ -403,11 +426,17 @@ export class TaskTools {
 		const direct = this.directPoll && this.directPoll.summary === summary ? this.directPoll.operation : undefined;
 		if (independentEvidence || this.seenProgress !== this.acknowledgmentCount) this.resetPolls();
 		const previousStatus = this.previousStatus;
+		const refusedTaskId = this.refusedTaskId;
 		this.previousStatus = undefined;
+		this.refusedTaskId = undefined;
 		this.directPoll = undefined;
 		if (!summary?.operations.length) return;
 		this.usedControls = true;
 		if (independentEvidence) return;
+		// Keep only counts for the fixed native control names across this poll window.
+		for (const { name } of summary.operations) this.pollCounts.set(name, (this.pollCounts.get(name) ?? 0) + 1);
+		this.pollLaunches += summary.launched.length;
+		this.pollTruncated ||= summary.truncated;
 		if (
 			!this.attemptedDelivery &&
 			summary.deliveries.some((d) => this.host.manager.status(d.id)?.acknowledged === false)
@@ -428,14 +457,31 @@ export class TaskTools {
 		if (
 			this.empty &&
 			!this.diagnosticUsed &&
-			direct?.foregroundError &&
+			direct?.name === "task_result" &&
+			direct.nativeError &&
 			previousStatus?.includes(direct.ids[0]) &&
 			!this.needsDeliveryControls
 		) {
 			this.diagnosticUsed = true;
 			return "defer";
 		}
-		if (this.empty) return this.stop(summary);
+		// #12: one direct terminal lookup may explain a refusal. It is not progress or delivery.
+		if (this.empty && refusedTaskId) {
+			if (
+				!this.refusalDiagnosticUsed &&
+				direct?.terminalStatus &&
+				direct.ids[0] === refusedTaskId &&
+				!this.needsDeliveryControls
+			) {
+				this.refusalDiagnosticUsed = true;
+				this.refusedTaskId = refusedTaskId;
+				return "defer";
+			}
+			// Only the matching committed revision can replace the charge with a normal launch window.
+			if (launch && direct?.retryTaskId === refusedTaskId && summary.launched[0] === direct.ids[0])
+				this.empty = false;
+		}
+		if (this.empty) return this.stop();
 		if (launch) {
 			const digests = summary.requiredLaunchDigests;
 			const independent =
@@ -443,7 +489,7 @@ export class TaskTools {
 				!summary.mixed &&
 				new Set(digests).size === summary.operations.length &&
 				!digests.some((digest) => this.requiredLaunchWindow.has(digest));
-			if (this.launchOnly && (this.launchOnly !== "required" || !independent)) return this.stop(summary);
+			if (this.launchOnly && (this.launchOnly !== "required" || !independent)) return this.stop();
 			if (!summary.truncated && summary.launched.length === summary.operations.length) {
 				// Bounded by the 32 reservations per run, including rollbacks.
 				for (const digest of digests) this.requiredLaunchWindow.add(digest);
@@ -451,7 +497,9 @@ export class TaskTools {
 				return "defer";
 			}
 		}
-		if (this.launchOnly && !this.liveRequired.length && !waitedForReport) return this.stop(summary);
+		if (this.launchOnly && !this.liveRequired.length && !waitedForReport) return this.stop();
+		if (direct?.refusedTaskId && !this.launchOnly && !this.needsDeliveryControls)
+			this.refusedTaskId = direct.refusedTaskId;
 		this.previousStatus = direct?.statusIds;
 		this.empty = true;
 		return "defer";
@@ -816,6 +864,8 @@ export class TaskTools {
 			this.authorize(outer, name, role);
 			if (required) this.requireDelivery(outer);
 			if (!required && role === "implementationsubagent") throw new Error("Implementation must be required");
+			if (outer.nested && role === "implementationsubagent" && "retry" in request)
+				throw new Error("Reviewed retry requires a direct parent call");
 			if (this.launches >= 32) throw new Error("Task launch limit reached");
 			if (role === "custom_agent") {
 				if (!outer.nested && !this.host.directCustomStart?.()) throw new Error("Custom launcher unavailable");
@@ -852,11 +902,19 @@ export class TaskTools {
 				);
 			} catch (error) {
 				// Codemode redacts nested task errors. Preserve only trusted admission diagnostics.
-				if (outer.nested && role === "implementationsubagent" && error instanceof ImplementationAdmissionError)
-					this.nestedImplementationBlock = error.message;
+				if (role === "implementationsubagent" && error instanceof ImplementationAdmissionError) {
+					if (outer.nested) this.nestedImplementationBlock = error.message;
+					else if (error.rejectedTaskId && !("retry" in request)) {
+						operation.refusedTaskId = error.rejectedTaskId;
+						operation.nativeError = error.message;
+					}
+				}
 				throw error;
 			}
-			if (role === "implementationsubagent") this.nestedImplementationBlock = undefined;
+			if (role === "implementationsubagent") {
+				this.nestedImplementationBlock = undefined;
+				operation.retryTaskId = (request as ManagedImplementationRequest).retry?.taskId;
+			}
 			const current = manager.status(ticket.id);
 			if (
 				!current ||
@@ -911,7 +969,7 @@ export class TaskTools {
 		if (name === "task_result") {
 			if (!current.detached) {
 				const error = `Foreground task ${id} has no retained report. Use the original ${current.role} tool response instead of task_result.`;
-				if (current.runId === outer.runId && current.endedAt !== undefined) operation.foregroundError = error;
+				if (current.runId === outer.runId && current.endedAt !== undefined) operation.nativeError = error;
 				throw new Error(error);
 			}
 			return response(
@@ -930,7 +988,16 @@ export class TaskTools {
 			return response(status(manager.status(id) ?? { ...current, state: "cancelled" }, visible));
 		}
 		operation.statusIds = [id];
-		return response(status(current, visible));
+		const result = response(status(current, visible));
+		if (
+			id === this.refusedTaskId &&
+			current.runId === outer.runId &&
+			current.role === "implementationsubagent" &&
+			!current.detached &&
+			current.endedAt !== undefined
+		)
+			operation.terminalStatus = result.content[0].text;
+		return result;
 	}
 
 	operations(key: object): TaskOperation[] {
@@ -1056,13 +1123,16 @@ export class TaskTools {
 				turn.toolResults.length === 1 &&
 				message.toolCallId === outerId &&
 				message.toolName === operation.name &&
-				((operation.statusIds && disposition === "success" && !message.isError) ||
-					(operation.foregroundError &&
+				(((operation.statusIds || operation.retryTaskId) &&
+					disposition === "success" &&
+					!message.isError &&
+					(!operation.terminalStatus || intact(message, operation.terminalStatus))) ||
+					(operation.nativeError &&
 						disposition === "failed" &&
 						message.isError &&
 						message.content.length === 1 &&
 						message.content[0].type === "text" &&
-						message.content[0].text === operation.foregroundError))
+						message.content[0].text === operation.nativeError))
 			)
 				this.directPoll = { summary, operation };
 			const persisted = outer.persisted;

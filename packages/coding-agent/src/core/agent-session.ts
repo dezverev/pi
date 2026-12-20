@@ -596,6 +596,7 @@ export class AgentSession {
 	private _taskBatches?: WeakMap<object, Map<string, { nested: boolean; authorized: boolean; closed: boolean }>>;
 	private _pendingTaskTurn?: AssistantMessage;
 	private _deferredTaskTurn?: AssistantMessage;
+	private _taskGuardExplanation?: { reason: string; answered: boolean };
 	private _movementLease?: SessionMovementLease;
 	private _ownerEpoch = 0;
 	private _customEditEpoch = 0;
@@ -2012,12 +2013,43 @@ export class AgentSession {
 			}
 			this._failedResponse = undefined;
 			// Already taking a request: after turn commits and queued input, before projection and hooks.
-			if (!failed && !this._retryAttempt && !signal?.aborted && this._taskInbox?.size) this._flushTaskInbox();
+			const explaining = this._taskGuardExplanation;
+			if (!explaining && !failed && !this._retryAttempt && !signal?.aborted && this._taskInbox?.size)
+				this._flushTaskInbox();
 			const deliveryRequest = this._taskTools ? {} : undefined;
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
 				this.#recall?.origin?.project(projection, this._entryIdsByMessage);
-				const delivery = deliveryRequest && this._taskTools?.watch(projection, deliveryRequest);
+				// Include the private instruction in the request trace, not the saved branch. Adding it
+				// after tracing would invalidate proofs for already delivered required reports.
+				if (explaining) {
+					const instruction = {
+						customType: "subagent_task_guard",
+						display: false,
+						content: `${explaining.reason} The system stopped this run. Work is not verified. Do not call tools or retry. Give one concise final answer explaining the counted controls, progress, unresolved work, and the next action or question.`,
+					};
+					const message: AgentMessage = { role: "custom", ...instruction, timestamp: Date.now() };
+					projection.messages.push(message);
+					projection.entries.push({
+						sourceEntry: {
+							type: "custom_message",
+							...instruction,
+							id: instruction.customType,
+							parentId: null,
+							timestamp: new Date().toISOString(),
+						},
+						messages: [message],
+					});
+				}
+				let delivery = deliveryRequest && this._taskTools?.watch(projection, deliveryRequest);
+				if (this._foreground && this._taskManager) {
+					delivery = this._taskManager.watchImplementationReview(
+						this._foreground.currentRunId,
+						projection,
+						delivery,
+					);
+					if (delivery) this._requestProvenance ??= new RequestProvenance(this.effectiveSubagentExecution.tasks);
+				}
 				if (previousPrepareRequest) {
 					this.#forgetLearning();
 					delivery?.observe([], false);
@@ -2038,7 +2070,9 @@ export class AgentSession {
 					},
 					signal,
 				);
-				return { previous, context: previous?.context ?? canonicalContext, projection };
+				const context = previous?.context ?? canonicalContext;
+				// The loop executes from the final request context, even for an undeclared tool call.
+				return { previous, context: explaining ? { ...context, tools: [] } : context, projection };
 			};
 			let { previous, context, projection } = await prepare();
 			const model = previous?.model ?? this.agent.state.model;
@@ -2067,7 +2101,7 @@ export class AgentSession {
 			}
 			// The route stands: the router already decided this request. The state entry does not change
 			// the projection.
-			if (this._exceedsCompactionThreshold(route.model, projection)) {
+			if (!explaining && this._exceedsCompactionThreshold(route.model, projection)) {
 				await this._runAutoCompaction("threshold", false);
 				({ previous, context } = await prepare());
 			}
@@ -2183,6 +2217,14 @@ export class AgentSession {
 			try {
 				const extensionContinue = await this._dispatchTurnEndBoundary(message, turn.toolResults);
 				const previousDecision = await previousFinishTurn?.(turn, signal);
+				if (this._taskGuardExplanation) {
+					this._taskGuardExplanation.answered =
+						!signal?.aborted &&
+						!toolBatch &&
+						stop === "stop" &&
+						message.content.some((block) => block.type === "text" && block.text.trim().length > 0);
+					return { action: "end" };
+				}
 				const tools = this._taskTools;
 				if (tools) {
 					const previousBatch = tools.lastBatch;
@@ -2227,7 +2269,10 @@ export class AgentSession {
 						}
 						if (poll === "stop" && !this.agent.hasQueuedMessages()) {
 							tools.notVerifiedReason ??= "repeated_empty_task_controls";
-							return { action: "end" };
+							const reason = tools.guardExplanation;
+							if (!reason) return { action: "end" };
+							await this._taskManager!.cancelAndDrainRun(this._foreground!.currentRunId, false);
+							this._taskGuardExplanation = { reason, answered: false };
 						}
 						if (poll && stop !== "error") {
 							this._deferredTaskTurn = message;
@@ -2253,9 +2298,16 @@ export class AgentSession {
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
 			const deferred = this._deferredTaskTurn === turn.message ? this._taskTools : undefined;
 			this._deferredTaskTurn = undefined;
-			if (deferred?.shouldPark) await this._parkTaskPoll(deferred, signal);
 			const cancelled = () =>
 				signal?.aborted || this._agentRunAbortRequested || this._goalController?.signal.aborted;
+			// Emptying tools here would persist a toolsRemoved delta on the branch. Skip compaction
+			// and restrict execution and declarations only in the request projections below.
+			if (this._taskGuardExplanation) {
+				return {
+					endDeferredTurn: !!cancelled() || this._queueInputsInFlight > 0 || this.agent.hasQueuedMessages(),
+				};
+			}
+			if (deferred?.shouldPark) await this._parkTaskPoll(deferred, signal);
 			if (deferred && cancelled()) {
 				deferred.notVerifiedReason ??= this._goalController?.signal.aborted ? "goal_off" : "aborted";
 				return { endDeferredTurn: true };
@@ -2591,7 +2643,7 @@ export class AgentSession {
 	};
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
-		if (this._agentRunAbortRequested) return false;
+		if (this._agentRunAbortRequested || this._taskGuardExplanation) return false;
 		const settings = this.settingsManager.getRetrySettings();
 		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
 			return false;
@@ -3348,10 +3400,12 @@ export class AgentSession {
 			const current = custom && this.agent.state.tools.find((tool) => tool.name === "custom_agent");
 			const script = custom && this.agent.state.tools.find((tool) => tool.name === "codemode");
 			const hidden = this._hiddenDeclarations;
-			if (hidden.size === 0 && !custom) return transformed;
+			const guard = this._taskGuardExplanation;
+			if (hidden.size === 0 && !custom && !guard) return transformed;
 			return transformed.map((message) => {
 				if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
 				const { toolsAdded, toolsRemoved, ...rest } = message;
+				if (guard) return rest;
 				const added =
 					toolsAdded?.flatMap((tool) => {
 						if (hidden.has(tool.name)) return [];
@@ -3528,6 +3582,12 @@ export class AgentSession {
 			await this.agent.prompt(messages);
 			while (!this._agentRunAbortRequested) {
 				const response = this._lastAssistantMessage;
+				// The system stop is terminal even on provider error, queued input or a goal run.
+				if (this._taskGuardExplanation) {
+					answer = this._taskGuardExplanation.answered;
+					this._lastAssistantMessage = undefined;
+					break;
+				}
 				if (await this._handlePostAgentRun()) {
 					if (this._agentRunAbortRequested) break;
 					await this.agent.continue();
@@ -3594,10 +3654,12 @@ export class AgentSession {
 			this._taskManager?.setRecoveryRun(undefined);
 			if (this._pendingTaskTurn) this._rollbackPendingTaskTurn();
 			this._deferredTaskTurn = undefined;
+			const drainedForGuard = !!this._taskGuardExplanation;
+			this._taskGuardExplanation = undefined;
 			if (this._taskTools?.guarded && (this._agentRunAbortRequested || this._taskTools.notVerifiedReason)) {
 				this._taskTools.notVerifiedReason ??= "aborted";
 				const aborted = this._agentRunAbortRequested || this._taskTools.notVerifiedReason === "aborted";
-				if (aborted || this._taskTools.notVerifiedReason !== "goal_off")
+				if (aborted || (!drainedForGuard && this._taskTools.notVerifiedReason !== "goal_off"))
 					await this._taskManager!.cancelAndDrainRun(this._foreground!.currentRunId, aborted);
 				// Abort can arrive while an exceptional stop drains required tasks only.
 				if (!aborted && this._agentRunAbortRequested)

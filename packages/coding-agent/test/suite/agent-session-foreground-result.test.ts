@@ -143,13 +143,15 @@ test("acknowledging a detached report does not erase the same turn's foreground 
 	expect(JSON.stringify(session.messages.at(-1))).toContain("resumed after delivery");
 });
 
+// #12: a guard explanation follows the diagnostic without extending polling or delivering a report.
 test("does not extend polling for an earlier run's foreground task", async () => {
 	harness.setResponses([...scout(), fauxAssistantMessage("first answer")]);
 	await session.prompt("Find config");
-	harness.setResponses([turn(fauxToolCall("task_status", {})), lookup, fauxAssistantMessage("unexpected")]);
+	harness.setResponses([turn(fauxToolCall("task_status", {})), lookup, fauxAssistantMessage("Polling stopped.")]);
 	await session.prompt("Inspect the last scout");
 	expect(controls.notVerifiedReason).toBe("repeated_empty_task_controls");
-	expect(JSON.stringify(session.messages.at(-1))).toContain("Foreground task");
+	expect(JSON.stringify(session.messages.findLast((m) => m.role === "toolResult"))).toContain("Foreground task");
+	expect(JSON.stringify(session.messages.at(-1))).toContain("Polling stopped.");
 });
 
 test("does not defer the stop with an outstanding required detached report", async () => {
@@ -178,11 +180,12 @@ test("does not defer the stop with an outstanding required detached report", asy
 			return turn(fauxToolCall("task_status", { id }));
 		},
 		() => turn(fauxToolCall("task_result", { id: manager.list().find((task) => !task.detached)!.id })),
-		fauxAssistantMessage("unexpected"),
+		fauxAssistantMessage("The required report is still outstanding."),
 	]);
 	await session.prompt("Find config");
 	expect(controls.notVerifiedReason).toBe("repeated_empty_task_controls");
-	expect(JSON.stringify(session.messages.at(-1))).toContain("Foreground task");
+	expect(JSON.stringify(session.messages.findLast((m) => m.role === "toolResult"))).toContain("Foreground task");
+	expect(JSON.stringify(session.messages.at(-1))).toContain("The required report is still outstanding.");
 	expect(manager.status(requiredId)).toMatchObject({ required: true, acknowledged: false, state: "completed" });
 	expect(controls.acknowledgmentCount).toBe(0);
 });
@@ -196,7 +199,7 @@ test("does not extend polling for a nested foreground error", async () => {
 			const code = `try { await tools.task_result({id:'${id}'}); } catch { return 'caught'; }`;
 			return turn(fauxToolCall("codemode", { code }));
 		},
-		fauxAssistantMessage("unexpected"),
+		fauxAssistantMessage("Polling stopped."),
 	]);
 	await session.prompt("Find config");
 	expect(controls.notVerifiedReason).toBe("repeated_empty_task_controls");
@@ -217,11 +220,12 @@ test.each(["repeat", "after work", "mixed", "unknown", "wait"])("keeps the empty
 			return lookup();
 		},
 		...(kind === "after work" ? [turn(fauxToolCall("ls", {})), turn(fauxToolCall("task_status", {}))] : []),
-		lookup,
-		fauxAssistantMessage("unexpected"),
+		...(kind === "repeat" || kind === "after work" ? [lookup] : []),
+		fauxAssistantMessage("Polling stopped."),
 	]);
 	await session.prompt("Find config");
 	expect(controls.notVerifiedReason).toBe("repeated_empty_task_controls");
+	expect(JSON.stringify(session.messages.at(-1))).toContain("Polling stopped.");
 	const attempts = session.messages.filter(
 		(message) => message.role === "toolResult" && message.toolName === "task_result",
 	);

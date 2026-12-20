@@ -740,7 +740,7 @@ describe("built-in subagents", () => {
 		}
 	});
 
-	bothModes("%s keeps legacy routing and declarations on first and follow-up requests", async (mode) => {
+	bothModes("%s keeps specialist routing and declarations on first and follow-up requests", async (mode) => {
 		// A checkout-local TMPDIR must not import the checkout's AGENTS.md into this pinned surface.
 		const run = await start({ mode, noContextFiles: true });
 		expect(!!run.session.subagentTaskManager).toBe(mode === "managed");
@@ -787,8 +787,12 @@ describe("built-in subagents", () => {
 			expect(prompt).toContain("Use vettingagents for adversarial verification");
 			expect(prompt).toContain("When the project's visual gate requires independent review");
 			expect(prompt).toContain("Advance only when handoffAccepted=true");
+			// #12: only the managed implementation declaration adds the reviewed-retry arguments.
+			expect(surface.includes('"existingAuthority"')).toBe(mode === "managed");
 			expect(createHash("sha256").update(surface).digest("hex")).toBe(
-				"5af820a2424bde81c1ea300173f48c4f1199b42601becaca50054f7fe0954f64",
+				mode === "managed"
+					? "194f445172290666e905d6f9b8514a7be6202d67584dcec11541b083ebe27e14"
+					: "5af820a2424bde81c1ea300173f48c4f1199b42601becaca50054f7fe0954f64",
 			);
 		}
 	});
@@ -1723,7 +1727,7 @@ describe("built-in subagents", () => {
 		},
 	);
 
-	// #9: an identical committed start still consumes the one guard chance and reports only safe counts.
+	// #9, #12: the duplicate stops the run; both launches must appear in the redacted guard window.
 	test("guard stop diagnoses a duplicate required launch as system cancellation", async () => {
 		const release = Promise.withResolvers<void>();
 		const run = await taskSession([
@@ -1741,7 +1745,10 @@ describe("built-in subagents", () => {
 		session.subscribe((event) => {
 			if (event.type === "task_run_outcome") outcomes.push(event);
 		});
+		const requests = parentRequests(session);
+		const active = session.getActiveToolNames();
 		let launches = 0;
+		let statesAtExplanation: string[] = [];
 		const secret = "duplicate request sentinel";
 		run.setResponses([
 			...Array.from({ length: 2 }, (_, index) => () => {
@@ -1751,6 +1758,10 @@ describe("built-in subagents", () => {
 					{ stopReason: "toolUse" },
 				);
 			}),
+			() => {
+				statesAtExplanation = session.subagentTaskManager!.list().map((task) => task.state);
+				return fauxAssistantMessage("Both launches were cancelled. Which scan should I run next?");
+			},
 			fauxAssistantMessage("unexpected continuation"),
 		]);
 		try {
@@ -1760,6 +1771,18 @@ describe("built-in subagents", () => {
 			await session.subagentTaskManager!.drain();
 		}
 		expect(launches).toBe(2);
+		expect(requests).toHaveBeenCalledTimes(3);
+		expect(statesAtExplanation).toEqual(["cancelled", "cancelled"]);
+		const final = requests.mock.calls[2][1];
+		expect(getCurrentTools(final.messages)).toEqual([]);
+		const instruction = final.messages.at(-1);
+		if (instruction?.role !== "user") throw new Error("Missing private explanation request");
+		const text = contentText(instruction.content);
+		expect(text).toContain("Repeated task controls without progress (task_start: 2).");
+		expect(text).toMatch(/not verified.*concise.*progress.*unresolved work.*next action or question/i);
+		expect(text).not.toContain(secret);
+		expect(text).not.toContain("launch-0");
+		expect(JSON.stringify(session.messages.at(-1))).toContain("Both launches were cancelled");
 		expect(session.subagentTaskManager!.list()).toMatchObject([
 			{ required: true, state: "cancelled" },
 			{ required: true, state: "cancelled" },
@@ -1770,9 +1793,9 @@ describe("built-in subagents", () => {
 			reasons: expect.arrayContaining(["repeated_empty_task_controls"]),
 			guardStop: {
 				source: "system",
-				operationCount: 1,
-				operations: [{ name: "task_start", count: 1 }],
-				committedLaunchCount: 1,
+				operationCount: 2,
+				operations: [{ name: "task_start", count: 2 }],
+				committedLaunchCount: 2,
 				outstandingRequiredCount: 2,
 			},
 		});
@@ -1780,6 +1803,154 @@ describe("built-in subagents", () => {
 		expect(detail).not.toContain(secret);
 		expect(detail).not.toContain("launch-0");
 		expect(detail).not.toContain("arguments");
+		expect(taskTools(session).guardExplanation).toBe("Repeated task controls without progress (task_start: 2).");
+		expect(outcomes[0].reasons).not.toContain("missing_final_answer");
+		for (const id of outcomes[0].ids) {
+			expect(text).not.toContain(id);
+			expect(outcomes[0].reasons).toContain(`${id}: unacknowledged`);
+		}
+		// #12: neither the saved loadout nor the next prompt inherits this private request.
+		expect(session.getActiveToolNames()).toEqual(active);
+		expect(getCurrentTools(session.messages).map((tool) => tool.name)).toEqual(active);
+		run.setResponses([poll("fresh"), fauxAssistantMessage("fresh answer")]);
+		await session.prompt("Check the tasks again");
+		const fresh = requests.mock.calls[3][1];
+		expect(getCurrentTools(fresh.messages).map((tool) => tool.name)).toEqual(active);
+		expect(JSON.stringify(fresh.messages)).not.toContain("Do not call tools or retry");
+		expect(getToolResult(run, "task_status")).toMatchObject({ toolCallId: "fresh", isError: false });
+		expect(taskTools(session).notVerifiedReason).toBeUndefined();
+	});
+
+	// #12: even an extension continuation, a spurious tool call or retryable error cannot buy more work.
+	test.each(["empty", "length", "error", "aborted", "toolUse", "mixed"] as const)(
+		"a guard explanation ending in %s is not a final answer",
+		async (kind) => {
+			const hooks: string[] = [];
+			const run = await taskSession(
+				[
+					(pi) => {
+						pi.on("tool_call", (event) => {
+							hooks.push(event.toolName);
+							if (event.toolName === "readsubagent") return { block: true, reason: "fixture" };
+						});
+						pi.on("turn_end", (event) => ({ continue: event.toolResults.length > 0 }));
+					},
+				],
+				[...taskNames, "readsubagent", "goalanalyzer"],
+			);
+			const { session } = run;
+			const requests = parentRequests(session);
+			const events = settlements(session);
+			const retries: boolean[] = [];
+			session.subscribe((event) => {
+				if (event.type === "agent_end") retries.push(event.willRetry);
+			});
+			const start = (id: string) =>
+				fauxAssistantMessage([fauxToolCall("task_start", launch, { id })], { stopReason: "toolUse" });
+			run.setResponses([
+				start("one"),
+				start("two"),
+				async () => {
+					if (kind === "toolUse") return start("spurious");
+					if (kind === "mixed")
+						return fauxAssistantMessage(
+							[{ type: "text", text: "done" }, fauxToolCall("task_start", launch, { id: "spurious" })],
+							{ stopReason: "stop" },
+						);
+					if (kind === "empty") return fauxAssistantMessage("   ");
+					if (kind === "error") {
+						await session.followUp("pending user input");
+						return fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+					}
+					return fauxAssistantMessage("partial", { stopReason: kind });
+				},
+				fauxAssistantMessage("unexpected continuation"),
+			]);
+			await session.prompt("/goal repeat a launch");
+			expect(requests).toHaveBeenCalledTimes(3);
+			expect(getCurrentTools(requests.mock.calls[2][1].messages)).toEqual([]);
+			expect(retries).toEqual([false]);
+			expect(hooks.filter((name) => name === "task_start")).toHaveLength(2);
+			expect(hooks).not.toContain("goalanalyzer");
+			expect(session.subagentTaskManager!.list()).toHaveLength(2);
+			if (kind === "toolUse" || kind === "mixed")
+				expect(getToolResult(run, "task_start")).toMatchObject({ toolCallId: "spurious", isError: true });
+			if (kind === "error") expect(session.getFollowUpMessages()).toEqual(["pending user input"]);
+			expect(events).toMatchObject([
+				{
+					outcome: "not_verified",
+					reasons: expect.arrayContaining(["repeated_empty_task_controls", "missing_final_answer"]),
+					guardStop: { operationCount: 2 },
+				},
+				"settled",
+			]);
+		},
+	);
+
+	// #12: a permission stop on the charged second poll still wins over the guard.
+	test("does not request an explanation after a permission stop", async () => {
+		const run = await taskSession([
+			(pi) => {
+				pi.on("tool_call", (event) => {
+					if (event.toolCallId === "denied") return { block: true, terminate: true, reason: "denied" };
+				});
+			},
+		]);
+		const requests = parentRequests(run.session);
+		const events = settlements(run.session);
+		run.setResponses([poll("first"), poll("denied"), fauxAssistantMessage("unexpected continuation")]);
+		await run.session.prompt("Check task status");
+		expect(requests).toHaveBeenCalledTimes(2);
+		expect(taskTools(run.session).guardExplanation).toBeUndefined();
+		expect(events).toMatchObject([{ outcome: "not_verified", reasons: ["terminated"] }, "settled"]);
+	});
+
+	// #12: input or cancellation while required work drains must not become a tool-free user turn.
+	test.each(["abort", "goal off", "steer"])("%s during guard cleanup preempts the explanation", async (kind) => {
+		const draining = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const run = await taskSession(
+			[
+				(pi) => {
+					pi.on("tool_call", async (event, ctx) => {
+						if (event.toolName !== "readsubagent") return;
+						ctx.signal?.addEventListener("abort", () => draining.resolve(), { once: true });
+						await release.promise;
+						return { block: true, reason: "fixture" };
+					});
+				},
+			],
+			[...taskNames, "readsubagent", "goalanalyzer"],
+		);
+		const { session } = run;
+		const requests = parentRequests(session);
+		const events = settlements(session);
+		run.setResponses([
+			...["first", "second"].map((id) =>
+				fauxAssistantMessage([fauxToolCall("task_start", launch, { id })], { stopReason: "toolUse" }),
+			),
+			fauxAssistantMessage("unexpected continuation"),
+		]);
+		const running = session.prompt("/goal repeat a launch");
+		let abort: Promise<void> | undefined;
+		try {
+			await draining.promise;
+			if (kind === "abort") abort = session.abort();
+			else if (kind === "goal off") await session.prompt("/goal off");
+			else await session.steer("pending input");
+		} finally {
+			release.resolve();
+			await Promise.all([running, abort]);
+		}
+		expect(requests).toHaveBeenCalledTimes(2);
+		if (kind === "steer") expect(session.getSteeringMessages()).toEqual(["pending input"]);
+		expect(events).toMatchObject([
+			{
+				outcome: kind === "abort" ? "aborted" : "not_verified",
+				reasons: expect.arrayContaining(["repeated_empty_task_controls", "missing_final_answer"]),
+			},
+			"settled",
+		]);
 	});
 
 	test.each([false, true])(
@@ -1816,9 +1987,10 @@ describe("built-in subagents", () => {
 					],
 					{ stopReason: "toolUse" },
 				);
-			run.setResponses([attempt("first"), attempt("second"), fauxAssistantMessage("unexpected")]);
+			run.setResponses([attempt("first"), attempt("second"), fauxAssistantMessage("Invalid waits stopped.")]);
 			await session.prompt("invalid waits");
-			expect(requests).toHaveBeenCalledTimes(2);
+			expect(requests).toHaveBeenCalledTimes(3);
+			expect(getCurrentTools(requests.mock.calls[2][1].messages)).toEqual([]);
 			expect(hooks).toEqual(nested ? ["codemode", "codemode"] : []);
 			const tools = taskTools(session);
 			expect(tools.notVerifiedReason).toBe("repeated_empty_task_controls");
@@ -1831,8 +2003,8 @@ describe("built-in subagents", () => {
 					reasons: expect.arrayContaining(["repeated_empty_task_controls"]),
 					guardStop: {
 						source: "system",
-						operationCount: 1,
-						operations: [{ name: "task_wait", count: 1 }],
+						operationCount: 2,
+						operations: [{ name: "task_wait", count: 2 }],
 						committedLaunchCount: 0,
 						outstandingRequiredCount: 0,
 					},
@@ -1859,6 +2031,9 @@ describe("built-in subagents", () => {
 		const controls = taskTools(run.session);
 		let turns = 0;
 		const respond = (context: TranscriptContext) => {
+			const last = context.messages.at(-1);
+			if (last?.role === "user" && contentText(last.content).includes("Repeated task controls without progress"))
+				return fauxAssistantMessage("Duplicate launches stopped.");
 			if (!tools(context).includes("task_start")) return fauxAssistantMessage("worker report");
 			if (++turns === 1)
 				return fauxAssistantMessage([fauxToolCall("task_start", kind === "optional" ? optionalLaunch : launch)], {
@@ -1873,11 +2048,12 @@ describe("built-in subagents", () => {
 		await run.session.prompt("repeat task");
 		await run.session.subagentTaskManager!.drain();
 		expect(turns).toBe(2);
+		expect(JSON.stringify(run.session.messages.at(-1))).toContain("Duplicate launches stopped.");
 		expect(controls.lastBatch?.launched).toHaveLength(1);
 		expect(controls.notVerifiedReason).toBe("repeated_empty_task_controls");
 	});
 
-	// #9: the stopping detail stays bounded even when the final failed control batch is truncated.
+	// #9, #12: count the charged control plus the bounded sample from the truncated final batch.
 	test("reports a bounded truncated guard stop", async () => {
 		const run = await taskSession();
 		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
@@ -1891,14 +2067,14 @@ describe("built-in subagents", () => {
 				),
 				{ stopReason: "toolUse" },
 			);
-		run.setResponses([invalid(1, "charge"), invalid(65, "overflow"), fauxAssistantMessage("unexpected")]);
+		run.setResponses([invalid(1, "charge"), invalid(65, "overflow"), fauxAssistantMessage("Invalid waits stopped.")]);
 		await run.session.prompt("bounded invalid controls");
 		expect(outcomes).toMatchObject([
 			{
 				guardStop: {
 					source: "system",
-					operationCount: 64,
-					operations: [{ name: "task_wait", count: 64 }],
+					operationCount: 65,
+					operations: [{ name: "task_wait", count: 65 }],
 					committedLaunchCount: 0,
 					outstandingRequiredCount: 0,
 					truncated: true,
@@ -1908,6 +2084,9 @@ describe("built-in subagents", () => {
 		const detail = JSON.stringify(outcomes[0]?.guardStop);
 		expect(detail).not.toContain("overflow-0");
 		expect(detail).not.toContain("ids");
+		expect(taskTools(run.session).guardExplanation).toBe(
+			"Repeated task controls without progress (task_wait: 65, truncated).",
+		);
 	});
 
 	test("counts malformed nested launches alongside valid authorized controls exactly once", async () => {
@@ -1935,9 +2114,9 @@ describe("built-in subagents", () => {
 				],
 				{ stopReason: "toolUse" },
 			);
-		run.setResponses([attempt("one"), attempt("two"), fauxAssistantMessage("unexpected")]);
+		run.setResponses([attempt("one"), attempt("two"), fauxAssistantMessage("Invalid launches stopped.")]);
 		await run.session.prompt("invalid launches");
-		expect(requests).toHaveBeenCalledTimes(2);
+		expect(requests).toHaveBeenCalledTimes(3);
 		expect(controls).toEqual(["task_status", "task_status"]);
 		expect(run.session.subagentTaskManager!.list()).toEqual([]);
 		const tools = taskTools(run.session);
@@ -1979,11 +2158,12 @@ describe("built-in subagents", () => {
 				"two",
 				`await tools.task_status({}); await tools.task_result({id:${JSON.stringify(ticket.id)}}); return 8;`,
 			),
-			fauxAssistantMessage("unexpected"),
+			fauxAssistantMessage("Nested polls stopped."),
 		]);
 		await run.session.prompt("nested");
 		const tools = taskTools(run.session);
-		expect(requests).toHaveBeenCalledTimes(2);
+		expect(requests).toHaveBeenCalledTimes(3);
+		expect(getCurrentTools(requests.mock.calls[2][1].messages)).toEqual([]);
 		expect(tools.lastBatch?.operations.map((op) => op.name)).toEqual(["task_status", "task_result"]);
 		expect(tools.acknowledgmentCount).toBe(0);
 		expect(tools.notVerifiedReason).toBe("repeated_empty_task_controls");
@@ -2002,12 +2182,17 @@ describe("built-in subagents", () => {
 			retrieve("new"),
 			poll("second"),
 			retrieve("repeat"),
-			fauxAssistantMessage("unexpected"),
+			fauxAssistantMessage("Repeated retrieval stopped."),
 		]);
 		await run.session.prompt("read");
-		expect(requests).toHaveBeenCalledTimes(4);
+		expect(requests).toHaveBeenCalledTimes(5);
 		expect(taskTools(run.session).acknowledgmentCount).toBe(1);
 		expect(taskTools(run.session).notVerifiedReason).toBe("repeated_empty_task_controls");
+		// #12: the explanation must not remove evidence or count controls before delivery.
+		expect(taskTools(run.session).verificationEvidence(ticket.id)).toBeDefined();
+		expect(taskTools(run.session).guardExplanation).toBe(
+			"Repeated task controls without progress (task_status: 1, task_result: 1).",
+		);
 	});
 
 	test("counts rolled-back launches toward the 32 limit and cannot buy another turn with fresh IDs", async () => {
@@ -2023,12 +2208,12 @@ describe("built-in subagents", () => {
 				{ stopReason: "toolUse" },
 			),
 			fauxAssistantMessage([start("replacement")], { stopReason: "toolUse" }),
-			fauxAssistantMessage("unexpected"),
+			fauxAssistantMessage("Launch limit reached."),
 		]);
 		await run.session.prompt("launch cap");
 		const last = run.session.messages.find((m) => m.role === "toolResult" && m.toolCallId === "replacement");
 		expect(JSON.stringify(last)).toContain("Task launch limit reached");
-		expect(requests).toHaveBeenCalledTimes(2);
+		expect(requests).toHaveBeenCalledTimes(3);
 		expect(taskTools(run.session).notVerifiedReason).toBe("repeated_empty_task_controls");
 		expect(run.session.subagentTaskManager!.busy).toBe(false);
 	});
@@ -2041,9 +2226,9 @@ describe("built-in subagents", () => {
 				[fauxToolCall("task_status", {}, { id: `status${suffix}` }), fauxToolCall("ls", {}, { id: `ls${suffix}` })],
 				{ stopReason: "toolUse" },
 			);
-		run.setResponses([poll("one"), mixed("one"), poll("two"), mixed("two"), fauxAssistantMessage("unexpected")]);
+		run.setResponses([poll("one"), mixed("one"), poll("two"), mixed("two"), fauxAssistantMessage("Polls stopped.")]);
 		await run.session.prompt("mixed");
-		expect(requests).toHaveBeenCalledTimes(4);
+		expect(requests).toHaveBeenCalledTimes(5);
 		expect(taskTools(run.session).notVerifiedReason).toBe("repeated_empty_task_controls");
 	});
 
@@ -2494,14 +2679,14 @@ describe("built-in subagents", () => {
 				...(stop === "error"
 					? [failure, failure]
 					: stop === "retry"
-						? [failure, poll("after")]
+						? [failure, poll("after"), fauxAssistantMessage("Polls stopped after retry.")]
 						: stop === "terminate"
 							? []
 							: [fauxAssistantMessage("partial", { stopReason: stop })]),
 			]);
 			await run.session.prompt("guard");
 			expect(requests).toHaveBeenCalledTimes(
-				stop === "terminate" ? 1 : stop === "retry" || stop === "error" ? 3 : 2,
+				stop === "terminate" ? 1 : stop === "retry" ? 4 : stop === "error" ? 3 : 2,
 			);
 			expect(taskTools(run.session).notVerifiedReason).toBe(
 				stop === "terminate" ? "terminated" : stop === "retry" ? "repeated_empty_task_controls" : stop,

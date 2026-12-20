@@ -53,8 +53,31 @@ export interface ImplementationConfidenceCheckpoint {
 	readonly score: number;
 }
 
+export type ImplementationConfidenceErrorCode =
+	| "confidence-checkpoint-missing"
+	| "confidence-marker-malformed"
+	| "confidence-checkpoint-duplicate"
+	| "confidence-checkpoint-sequence-invalid"
+	| "confidence-continued-after-low"
+	| "confidence-report-missing"
+	| "confidence-piece-status-missing"
+	| "confidence-minimum-mismatch"
+	| "confidence-below-threshold";
+
+export interface ImplementationConfidenceFailure {
+	readonly code: ImplementationConfidenceErrorCode;
+	readonly message: string;
+	readonly ok: false;
+}
+
+export type ImplementationConfidenceParseResult =
+	| { readonly checkpoints: readonly ImplementationConfidenceCheckpoint[]; readonly ok: true }
+	| ImplementationConfidenceFailure;
+
 export interface ImplementationConfidenceEvaluation {
 	readonly confidenceCheckpointCount: number;
+	readonly confidenceError?: string | undefined;
+	readonly confidenceErrorCode?: ImplementationConfidenceErrorCode | undefined;
 	readonly confidenceEvidenceValid: boolean;
 	readonly confidenceGatePassed: boolean;
 	readonly minimumObservedConfidence?: number | undefined;
@@ -280,6 +303,10 @@ function parseRequiredReportSection(options: {
 	return { ok: true, value: body };
 }
 
+export function requiresImplementationUserApproval(markdown: string): boolean {
+	return reportLines(markdown).some((line) => isReservedHeading(line, "User approval required"));
+}
+
 export function diagnoseImplementationPieceReport(markdown: string): ImplementationPieceReportParseResult {
 	if (!markdown.trim()) return parseFailure("format", "empty-report", "Implementation report is empty.");
 	const confidenceResult = parseConfidenceStage(markdown);
@@ -353,68 +380,147 @@ export function diagnoseImplementationPieceReport(markdown: string): Implementat
 	};
 }
 
-function isValidConfidenceCheckpointSequence(checkpoints: readonly ImplementationConfidenceCheckpoint[]): boolean {
-	if (checkpoints.length < 2) return false;
-	if (checkpoints[0]?.phase !== "initial") return false;
-	if (checkpoints[checkpoints.length - 1]?.phase !== "final") return false;
-	for (let index = 0; index < checkpoints.length; index += 1) {
-		if (index > 0 && index < checkpoints.length - 1 && checkpoints[index].phase !== `milestone-${index}`) {
-			return false;
+function confidenceFailure(code: ImplementationConfidenceErrorCode, message: string): ImplementationConfidenceFailure {
+	return { code, message, ok: false };
+}
+
+function diagnoseConfidenceCheckpointSequence(
+	checkpoints: readonly ImplementationConfidenceCheckpoint[],
+): ImplementationConfidenceParseResult {
+	if (checkpoints.length < 2) {
+		return confidenceFailure(
+			"confidence-checkpoint-missing",
+			"Current-run confidence evidence must include at least an initial and final checkpoint.",
+		);
+	}
+	const seenPhases = new Set<string>();
+	for (const checkpoint of checkpoints) {
+		if (seenPhases.has(checkpoint.phase)) {
+			return confidenceFailure(
+				"confidence-checkpoint-duplicate",
+				"Current-run confidence evidence contains a duplicate checkpoint phase.",
+			);
+		}
+		seenPhases.add(checkpoint.phase);
+	}
+	if (checkpoints[0]?.phase !== "initial" || checkpoints[checkpoints.length - 1]?.phase !== "final") {
+		return confidenceFailure(
+			"confidence-checkpoint-sequence-invalid",
+			"Current-run confidence checkpoints must start with initial and end with final, in ledger order.",
+		);
+	}
+	for (let index = 1; index < checkpoints.length - 1; index += 1) {
+		if (checkpoints[index]?.phase !== `milestone-${index}`) {
+			return confidenceFailure(
+				"confidence-checkpoint-sequence-invalid",
+				"Current-run confidence checkpoints must use sequential milestone-N phases between initial and final.",
+			);
 		}
 	}
 	const firstLowIndex = checkpoints.findIndex((checkpoint) => checkpoint.score < IMPLEMENTATION_CONFIDENCE_THRESHOLD);
 	const finalIndex = checkpoints.length - 1;
 	if (firstLowIndex >= 0 && firstLowIndex < finalIndex) {
-		if (firstLowIndex !== finalIndex - 1) return false;
-		if (checkpoints[finalIndex]!.score > checkpoints[firstLowIndex]!.score) return false;
+		if (firstLowIndex !== finalIndex - 1) {
+			return confidenceFailure(
+				"confidence-continued-after-low",
+				"Current-run confidence evidence contains continued work after a low-confidence checkpoint; the final stop checkpoint is invalidated by an intervening marker.",
+			);
+		}
+		if (checkpoints[finalIndex]!.score > checkpoints[firstLowIndex]!.score) {
+			return confidenceFailure(
+				"confidence-continued-after-low",
+				"Confidence increased in the final checkpoint after a low-confidence checkpoint; work must stop at the first low score.",
+			);
+		}
 	}
-	return true;
+	return { checkpoints, ok: true };
 }
 
-export function parseImplementationConfidenceCheckpoints(
+export function diagnoseImplementationConfidenceCheckpoints(
 	ledger: string,
 	runId: string,
-): readonly ImplementationConfidenceCheckpoint[] | undefined {
-	if (!/^[A-Za-z0-9._-]{1,128}$/.test(runId)) return undefined;
-	const markerPrefix = `<!-- implementationsubagent-confidence:${runId}:`;
-	const markerSuffix = "% -->";
-	const markerLines = ledger
-		.replaceAll("\r\n", "\n")
-		.split("\n")
-		.filter((line) => line.toLowerCase().includes(runId.toLowerCase()));
-	if (markerLines.length === 0) return undefined;
-
+): ImplementationConfidenceParseResult {
+	if (!/^[A-Za-z0-9._-]{1,128}$/.test(runId)) {
+		return confidenceFailure(
+			"confidence-checkpoint-missing",
+			"Current-run confidence evidence cannot be checked because the supplied run ID is invalid.",
+		);
+	}
 	const checkpoints: ImplementationConfidenceCheckpoint[] = [];
-	for (const markerLine of markerLines) {
-		const marker = markerLine.trim();
-		if (!marker.startsWith(markerPrefix) || !marker.endsWith(markerSuffix)) return undefined;
-		const rawCheckpoint = marker.slice(markerPrefix.length, -markerSuffix.length);
-		const match = /^(initial|final|milestone-[1-9]\d*):(0|[1-9]\d?|100)$/.exec(rawCheckpoint);
-		if (!match) return undefined;
+	const prefix = `<!-- implementationsubagent-confidence:${runId}:`;
+	// Identify the reserved comment and its complete ID before enforcing exact syntax.
+	// A heading containing the ID is not evidence, and a malformed low score must not disappear.
+	for (const [index, rawLine] of reportLines(ledger).entries()) {
+		const marker = rawLine.trim();
+		const candidate = /^<!--\s*implementationsubagent-confidence[^\w.-]+([\w.-]+)/i.exec(marker);
+		if (candidate?.[1]?.toLowerCase() !== runId.toLowerCase()) continue;
+		const match =
+			marker.startsWith(prefix) &&
+			/^(initial|final|milestone-[1-9]\d*):(0|[1-9]\d?|100)% -->$/.exec(marker.slice(prefix.length));
+		if (!match) {
+			return confidenceFailure(
+				"confidence-marker-malformed",
+				`Malformed current-run confidence marker on ledger line ${index + 1}. Use one exact standalone marker per checkpoint.`,
+			);
+		}
 		checkpoints.push({ phase: match[1]!, score: Number(match[2]) });
 	}
-	return checkpoints;
+	if (checkpoints.length === 0) {
+		return confidenceFailure(
+			"confidence-checkpoint-missing",
+			"Ledger has no standalone confidence markers for the current run; headings, prose, and other runs do not count.",
+		);
+	}
+	return diagnoseConfidenceCheckpointSequence(checkpoints);
 }
 
 export function evaluateImplementationConfidence(
 	reportConfidence: number | undefined,
-	checkpoints: readonly ImplementationConfidenceCheckpoint[] | undefined,
+	evidence: ImplementationConfidenceParseResult,
 	pieceStatus: ImplementationPieceStatus | undefined,
 ): ImplementationConfidenceEvaluation {
-	const valid = checkpoints && isValidConfidenceCheckpointSequence(checkpoints) ? checkpoints : undefined;
+	const valid = evidence.ok ? evidence.checkpoints : undefined;
 	const confidenceCheckpointCount = valid?.length ?? 0;
 	const minimumObservedConfidence = valid?.reduce((minimum, { score }) => Math.min(minimum, score), 100);
-	const confidenceEvidenceValid =
-		pieceStatus !== undefined &&
-		reportConfidence !== undefined &&
+	let confidenceError = evidence.ok ? undefined : evidence;
+	if (!confidenceError && reportConfidence === undefined) {
+		confidenceError = confidenceFailure(
+			"confidence-report-missing",
+			"Implementation report has no valid confidence value to compare with the ledger minimum.",
+		);
+	}
+	if (!confidenceError && pieceStatus === undefined) {
+		confidenceError = confidenceFailure(
+			"confidence-piece-status-missing",
+			"Implementation report has no valid piece status for confidence evidence verification.",
+		);
+	}
+	if (!confidenceError && reportConfidence !== minimumObservedConfidence) {
+		confidenceError = confidenceFailure(
+			"confidence-minimum-mismatch",
+			`Report confidence ${reportConfidence}% does not match the minimum current-run ledger confidence ${minimumObservedConfidence}%.`,
+		);
+	}
+	const confidenceEvidenceValid = confidenceError === undefined;
+	if (
+		confidenceEvidenceValid &&
 		minimumObservedConfidence !== undefined &&
-		reportConfidence === minimumObservedConfidence;
+		minimumObservedConfidence < IMPLEMENTATION_CONFIDENCE_THRESHOLD
+	) {
+		confidenceError = confidenceFailure(
+			"confidence-below-threshold",
+			`Minimum current-run confidence ${minimumObservedConfidence}% is below the required ${IMPLEMENTATION_CONFIDENCE_THRESHOLD}% threshold; the piece must stop.`,
+		);
+	}
 	return {
 		confidenceCheckpointCount,
 		confidenceEvidenceValid,
 		confidenceGatePassed:
 			confidenceEvidenceValid && (minimumObservedConfidence ?? -1) >= IMPLEMENTATION_CONFIDENCE_THRESHOLD,
 		...(minimumObservedConfidence === undefined ? {} : { minimumObservedConfidence }),
+		...(confidenceError
+			? { confidenceError: confidenceError.message, confidenceErrorCode: confidenceError.code }
+			: {}),
 	};
 }
 
