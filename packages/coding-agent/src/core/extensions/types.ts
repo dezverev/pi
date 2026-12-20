@@ -427,6 +427,15 @@ export interface ExtensionCommandContext extends ExtensionContext {
 	/** Wait for the agent to finish streaming */
 	waitForIdle(): Promise<void>;
 
+	/**
+	 * Admit and await one visible custom turn when the session and frontend queues are idle.
+	 * Returns false without submitting when another operation owns the session.
+	 */
+	tryRunIdleMessage<T = unknown>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+		signal?: AbortSignal,
+	): Promise<boolean>;
+
 	/** Start a new session, optionally with initialization. */
 	newSession(options?: {
 		parentSession?: string;
@@ -1097,6 +1106,8 @@ export interface TurnEndEvent extends BoundaryState {
 export interface MessageStartEvent {
 	type: "message_start";
 	message: AgentMessage;
+	/** True for custom prompts submitted as queued steering or follow-up input. */
+	queuedInput?: true;
 }
 
 /** Fired during assistant message streaming with token-by-token updates */
@@ -2166,6 +2177,11 @@ export type SendUserMessageHandler = (
 	options?: { deliverAs?: "steer" | "followUp"; expandPromptTemplates?: boolean },
 ) => void;
 
+export type TryRunIdleMessageHandler = <T = unknown>(
+	message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+	signal?: AbortSignal,
+) => Promise<boolean>;
+
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
 
 /** Usage recorded with `pi.appendUsage()`: `kind` names its source (e.g. "subagent"), `note` qualifies it. */
@@ -2250,6 +2266,7 @@ export interface ExtensionRuntimeState {
 export interface ExtensionActions {
 	sendMessage: SendMessageHandler;
 	sendUserMessage: SendUserMessageHandler;
+	tryRunIdleMessage: TryRunIdleMessageHandler;
 	appendEntry: AppendEntryHandler;
 	appendUsage: AppendUsageHandler;
 	setSessionName: SetSessionNameHandler;
@@ -2301,6 +2318,8 @@ export interface ExtensionContextActions {
  */
 export interface ExtensionCommandContextActions {
 	waitForIdle: () => Promise<void>;
+	/** Optional frontend-owned admission guard, for queues not represented in AgentSession. */
+	isIdleMessageAdmissible?: () => boolean;
 	newSession: (options?: {
 		parentSession?: string;
 		setup?: (sessionManager: SessionManager) => Promise<void>;

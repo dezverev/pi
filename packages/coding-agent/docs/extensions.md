@@ -1346,6 +1346,24 @@ pi.registerCommand("my-cmd", {
 });
 ```
 
+### ctx.tryRunIdleMessage(message, signal?)
+
+Admit one visible custom-message turn and await its settlement. It returns `true` when the run was admitted and settled, or `false` immediately when the session is busy or a frontend-owned queue is pending. `false` does not append the message or queue any input, so a caller may retry later without steering the active turn. Run-start and prompt-preflight failures reject the promise instead of returning `true`.
+
+```typescript
+const accepted = await ctx.tryRunIdleMessage(
+  {
+    customType: "delegated-job",
+    content: "Run the delegated job...",
+    display: true,
+    details: { jobId: "job-1" },
+  },
+  abortController.signal,
+);
+```
+
+Cancellation is scoped to the admitted run. An already-aborted signal rejects before submission, and aborting after that run settles cannot abort a newer turn. This method is intentionally non-queuing; use `pi.sendMessage()` for normal queue/defer behavior. Command contexts become stale after session replacement or reload, and captured stale contexts reject rather than submitting to the replacement session.
+
 ### ctx.newSession(options?)
 
 Create a new session:

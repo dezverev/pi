@@ -178,6 +178,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 	const runtime: ExtensionRuntime = {
 		sendMessage: notInitialized,
 		sendUserMessage: notInitialized,
+		tryRunIdleMessage: () => Promise.reject(new Error("Extension runtime not initialized")),
 		appendEntry: notInitialized,
 		appendUsage: notInitialized,
 		setSessionName: notInitialized,

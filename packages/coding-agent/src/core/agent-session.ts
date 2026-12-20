@@ -1044,6 +1044,8 @@ export class AgentSession {
 	private _followUpMessages: string[] = [];
 	/** Queued user messages whose images are normalized when they are delivered. */
 	private _queuedMessagesWithImages = new WeakSet<AgentMessage>();
+	/** Custom messages submitted as steering or follow-up input, tracked by queued object identity. */
+	private readonly _queuedCustomMessages = new WeakSet<object>();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Context-only custom messages queued during a run, flushed once the current turn's tool results are in. */
@@ -2710,9 +2712,12 @@ export class AgentSession {
 			}
 			this._turnIndex++;
 		} else if (event.type === "message_start") {
+			const queuedInput = this._queuedCustomMessages.has(event.message);
+			this._queuedCustomMessages.delete(event.message);
 			const extensionEvent: MessageStartEvent = {
 				type: "message_start",
 				message: event.message,
+				...(queuedInput ? { queuedInput: true } : {}),
 			};
 			await this._extensionRunner.emit(extensionEvent);
 		} else if (event.type === "message_update") {
@@ -3455,6 +3460,8 @@ export class AgentSession {
 		userDirected = false,
 		directPrompt = false,
 		unaltered = false,
+		onSettling?: () => void,
+		preflight?: () => Promise<void>,
 	): Promise<void> {
 		this._assertRuntimeReady();
 		this._assertNoManualSidetask();
@@ -3488,9 +3495,11 @@ export class AgentSession {
 			this.#startRecall(trigger.prompt);
 		let messages: AgentMessage[];
 		try {
+			if (preflight) await preflight();
 			messages = await this._prepareRun(trigger);
 			if (this._movementLease) this._assertOpen();
 		} catch (error) {
+			onSettling?.();
 			this.#clearRecall();
 			this.#forgetLearning();
 			this._isAgentRunActive = false;
@@ -3618,6 +3627,7 @@ export class AgentSession {
 			const reflection = this.#finishLearning(completed && !this._taskManager?.busy);
 			if (reflection) await reflection;
 			if (goal?.signal === this._goalController?.signal) this._goalController = undefined;
+			onSettling?.();
 			await this._emitAgentSettled();
 		}
 	}
@@ -4136,6 +4146,26 @@ export class AgentSession {
 		return input.finally(() => this._goalInputs.delete(input));
 	}
 
+	/** Validate the selected model and provider authentication before starting a run. */
+	private async _validatePromptTarget(): Promise<void> {
+		if (!this.model) {
+			throw new Error(formatNoModelSelectedMessage());
+		}
+
+		const hasConfiguredAuth =
+			this._modelRuntime.hasConfiguredAuth(this.model.provider) ||
+			(await this._modelRuntime.checkAuth(this.model.provider)) !== undefined;
+		if (hasConfiguredAuth) return;
+		if (this._modelRuntime.isUsingOAuth(this.model.provider)) {
+			throw new Error(
+				`Authentication failed for "${this.model.provider}". ` +
+					`Credentials may have expired or network is unavailable. ` +
+					`Run '/login ${this.model.provider}' to re-authenticate.`,
+			);
+		}
+		throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
+	}
+
 	/**
 	 * Run input hooks, expand templates, queue while streaming, and validate model and auth.
 	 * Returns the run trigger, or undefined when the prompt was handled or queued.
@@ -4167,26 +4197,7 @@ export class AgentSession {
 			return undefined;
 		}
 
-		// Validate model
-		if (!this.model) {
-			throw new Error(formatNoModelSelectedMessage());
-		}
-
-		const hasConfiguredAuth =
-			this._modelRuntime.hasConfiguredAuth(this.model.provider) ||
-			(await this._modelRuntime.checkAuth(this.model.provider)) !== undefined;
-		if (!hasConfiguredAuth) {
-			const isOAuth = this._modelRuntime.isUsingOAuth(this.model.provider);
-			if (isOAuth) {
-				throw new Error(
-					`Authentication failed for "${this.model.provider}". ` +
-						`Credentials may have expired or network is unavailable. ` +
-						`Run '/login ${this.model.provider}' to re-authenticate.`,
-				);
-			}
-			throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
-		}
-
+		await this._validatePromptTarget();
 		return { messageType: "user", prompt: expandedText, images: currentImages };
 	}
 
@@ -5517,6 +5528,85 @@ export class AgentSession {
 		}
 	}
 
+	private _canTryRunIdleMessage(): boolean {
+		if (
+			this._disposed ||
+			this._shutdown ||
+			this._shutdownDrain ||
+			this._transitioning ||
+			this._reloadState !== "ready" ||
+			this.isStreaming ||
+			this.isCompacting ||
+			this._promptPreflightCount ||
+			this._queueInputsInFlight ||
+			this._goalController ||
+			this._goalReviewController ||
+			this._goalInputs.size ||
+			this.isManualWorkflowRunning ||
+			this.isBashRunning ||
+			this._settlementPark ||
+			this._isBeforeSettle ||
+			this._isEmittingAgentSettled ||
+			this._deferredSettledActions.length ||
+			this.pendingMessageCount ||
+			this.agent.hasQueuedMessages() ||
+			this._pendingNextTurnMessages.length ||
+			this._pendingCustomMessages.length ||
+			this._pendingBashMessages.length ||
+			this._taskManager?.busy
+		)
+			return false;
+		return this._extensionCommandContextActions?.isIdleMessageAdmissible?.() !== false;
+	}
+
+	/**
+	 * Admit one awaited custom turn only while the session and frontend-owned queues are idle.
+	 * Returns false without mutating queues or session history when admission is unavailable.
+	 */
+	async tryRunIdleMessage<T = unknown>(
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+		signal?: AbortSignal,
+	): Promise<boolean> {
+		signal?.throwIfAborted();
+		if (!this._canTryRunIdleMessage()) return false;
+
+		const appMessage = {
+			role: "custom" as const,
+			customType: message.customType,
+			content: message.content ?? [],
+			display: message.display,
+			details: message.details,
+			timestamp: Date.now(),
+		} satisfies CustomMessage<T>;
+		let listening = !!signal;
+		const cleanup = () => {
+			if (!listening) return;
+			listening = false;
+			signal?.removeEventListener("abort", abort);
+		};
+		const abort = () => {
+			if (listening) void this.abort();
+		};
+		signal?.addEventListener("abort", abort, { once: true });
+
+		try {
+			signal?.throwIfAborted();
+			await this._startRun(
+				{ messageType: "custom", message: appMessage },
+				undefined,
+				undefined,
+				false,
+				false,
+				false,
+				cleanup,
+				() => this._validatePromptTarget(),
+			);
+			return true;
+		} finally {
+			cleanup();
+		}
+	}
+
 	/**
 	 * Send a custom message to the session. Creates a CustomMessageEntry.
 	 *
@@ -5550,6 +5640,7 @@ export class AgentSession {
 			this._pendingNextTurnMessages.push(appMessage);
 		} else if (this.isStreaming && options?.triggerTurn !== false) {
 			this.#wrapCandidate = undefined;
+			this._queuedCustomMessages.add(appMessage);
 			if (options?.deliverAs === "followUp") {
 				this.agent.followUp(appMessage);
 			} else {
@@ -6655,6 +6746,7 @@ export class AgentSession {
 						});
 					});
 				},
+				tryRunIdleMessage: (message, signal) => this.tryRunIdleMessage(message, signal),
 				appendEntry: (customType, data) => {
 					const entryId = this.sessionManager.appendCustomEntry(customType, data);
 					const entry = this.sessionManager.getEntry(entryId);

@@ -2197,6 +2197,7 @@ export class InteractiveMode {
 			},
 			commandContextActions: {
 				waitForIdle: () => this.session.waitForIdle(),
+				isIdleMessageAdmissible: () => this.compactionQueuedMessages.length === 0,
 				newSession: async (options) => {
 					this.clearStatusIndicator();
 					try {

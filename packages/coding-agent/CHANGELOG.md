@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- [Session delegation](docs/zz-coop.md): `/zz-coop` lets one controller assign jobs to joined ZZPi sessions on the same machine or a trusted LAN. Workers use their own repository, model, and tools and return replies automatically.
+- Extension commands can use [`ctx.tryRunIdleMessage()`](docs/extensions.md#ctxtryrunidlemessagemessage-signal) to start a turn only when the session is idle. `message_start` marks queued custom input with `queuedInput: true`.
+
+### Fixed
+
+- Passive overlays with static `nonCapturing: true` no longer report a pending user prompt unless explicitly marked as blocking.
+
 ## [1.12.0] - 2026-12-15
 
 ### New Features

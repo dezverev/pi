@@ -83,6 +83,7 @@ describe("ExtensionRunner", () => {
 	const extensionActions: ExtensionActions = {
 		sendMessage: () => {},
 		sendUserMessage: () => {},
+		tryRunIdleMessage: async () => false,
 		appendEntry: () => {},
 		appendUsage: () => {},
 		setSessionName: () => {},

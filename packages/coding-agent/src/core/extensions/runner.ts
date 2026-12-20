@@ -430,6 +430,7 @@ export class ExtensionRunner {
 		// Copy actions into the shared runtime (all extension APIs reference this)
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
+		this.runtime.tryRunIdleMessage = actions.tryRunIdleMessage;
 		this.runtime.appendEntry = actions.appendEntry;
 		this.runtime.appendUsage = actions.appendUsage;
 		this.runtime.setSessionName = actions.setSessionName;
@@ -585,7 +586,16 @@ export class ExtensionRunner {
 			input: (title, placeholder, opts) =>
 				this.withUIPrompt("input", title, () => ui.input(title, placeholder, opts)),
 			editor: (title, prefill) => this.withUIPrompt("editor", title, () => ui.editor(title, prefill)),
-			custom: (factory, options) => this.withUIPrompt("custom", undefined, () => ui.custom(factory, options)),
+			custom: (factory, options) => {
+				const passiveOverlay =
+					options?.overlay === true &&
+					typeof options.overlayOptions === "object" &&
+					options.overlayOptions?.nonCapturing === true &&
+					options.blocked === undefined;
+				return passiveOverlay
+					? ui.custom(factory, options)
+					: this.withUIPrompt("custom", undefined, () => ui.custom(factory, options));
+			},
 		};
 	}
 
@@ -1025,6 +1035,10 @@ export class ExtensionRunner {
 		context.waitForIdle = () => {
 			this.assertActive();
 			return this.waitForIdleFn();
+		};
+		context.tryRunIdleMessage = async (message, signal) => {
+			this.assertActive();
+			return this.runtime.tryRunIdleMessage(message, signal);
 		};
 		context.newSession = (options) => {
 			this.assertActive();
