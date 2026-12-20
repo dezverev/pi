@@ -12,7 +12,7 @@ import type { Assistant, DetachedHooks } from "./detached.ts";
 import type { CustomStartScript, ForegroundDispatch } from "./foreground.ts";
 import type { ManualIssueFactory, ManualJob, ManualOutcome } from "./manual-group.ts";
 import { SUBAGENT_NAMES } from "./names.ts";
-import type { SubagentTaskManager, TaskStatus } from "./task-manager.ts";
+import { ImplementationAdmissionError, type SubagentTaskManager, type TaskStatus } from "./task-manager.ts";
 
 const strict = { additionalProperties: false };
 const id = Type.String({ minLength: 1, maxLength: 256, pattern: "\\S" });
@@ -76,6 +76,7 @@ interface Operation extends TaskOperation {
 	filtered?: boolean;
 	checkCustomCommit?(projected: unknown): void;
 	exportContent?: Projection["content"];
+	requiredLaunchDigest?: string;
 }
 interface Delivery extends OuterProof {
 	id: string;
@@ -90,7 +91,18 @@ export interface TaskBatchSummary {
 	operations: (TaskOperation & { outerId: string })[];
 	truncated: boolean;
 	launched: string[];
+	requiredLaunchDigests: string[];
+	mixed?: boolean;
 	deliveries: Delivery[];
+}
+
+interface GuardStop {
+	source: "system";
+	operationCount: number;
+	operations: { name: Name; count: number }[];
+	committedLaunchCount: number;
+	outstandingRequiredCount: number;
+	truncated?: true;
 }
 
 interface BatchCall {
@@ -207,7 +219,10 @@ export class TaskTools {
 	private diagnosticUsed = false;
 	private previousStatus?: string[];
 	private directPoll?: { summary: TaskBatchSummary; operation: Operation };
-	private launchOnly = false;
+	private launchOnly?: "required" | "other";
+	private nestedImplementationBlock?: string;
+	private readonly requiredLaunchWindow = new Set<string>();
+	private guardStop?: GuardStop;
 	private attemptedDelivery = false;
 	private usedControls = false;
 	private readonly evidence = new Set<string>();
@@ -228,6 +243,8 @@ export class TaskTools {
 		this.notVerifiedReason = undefined;
 		this.usedControls = false;
 		this.evidence.clear();
+		this.guardStop = undefined;
+		this.nestedImplementationBlock = undefined;
 		this.resetPolls();
 	}
 
@@ -236,7 +253,8 @@ export class TaskTools {
 		this.empty = false;
 		this.previousStatus = undefined;
 		this.directPoll = undefined;
-		this.launchOnly = false;
+		this.launchOnly = undefined;
+		this.requiredLaunchWindow.clear();
 		this.attemptedDelivery = false;
 	}
 
@@ -288,7 +306,16 @@ export class TaskTools {
 			: reasons.length
 				? "not_verified"
 				: "verified";
-		return { type: "task_run_outcome" as const, runId: this.run!, outcome, ids: [...this.required.keys()], reasons };
+		return {
+			type: "task_run_outcome" as const,
+			runId: this.run!,
+			outcome,
+			ids: [...this.required.keys()],
+			reasons,
+			...(this.nestedImplementationBlock && { implementationBlock: this.nestedImplementationBlock }),
+			// A user abort during cleanup can change the final outcome, not who initiated the stop.
+			...(this.notVerifiedReason === "repeated_empty_task_controls" && { guardStop: this.guardStop }),
+		};
 	}
 
 	get liveRequired() {
@@ -356,6 +383,20 @@ export class TaskTools {
 		return fresh;
 	}
 
+	private stop(summary: TaskBatchSummary): "stop" {
+		const counts = new Map<Name, number>();
+		for (const operation of summary.operations) counts.set(operation.name, (counts.get(operation.name) ?? 0) + 1);
+		this.guardStop = {
+			source: "system",
+			operationCount: summary.operations.length,
+			operations: [...counts].map(([name, count]) => ({ name, count })),
+			committedLaunchCount: summary.launched.length,
+			outstandingRequiredCount: this.liveRequired.length,
+			...(summary.truncated ? { truncated: true as const } : {}),
+		};
+		return "stop";
+	}
+
 	/** A new export gets one chance to reach the provider, never credit before proof. */
 	poll(summary: TaskBatchSummary | undefined, independentEvidence: boolean): "stop" | "defer" | undefined {
 		// A delivery acknowledgment resets prior polls, not the status issued by the acknowledging turn.
@@ -375,12 +416,9 @@ export class TaskTools {
 			this.empty = true;
 			return "defer";
 		}
-		// The launch receipt permits independent work. Another launch is not progress;
-		// an actual status/wait after launch is the first opportunity to park.
-		const launch =
-			summary.launched.length > 0 &&
-			!summary.truncated &&
-			summary.operations.every((op) => op.name === "task_start");
+		// Distinct required starts can share the launch window. They never reset a charged
+		// poll or prove delivery. A status/wait is the first opportunity to park.
+		const launch = summary.launched.length > 0 && summary.operations.every((op) => op.name === "task_start");
 		const waitedForReport =
 			summary.disposition === "success" &&
 			summary.operations.some(
@@ -397,11 +435,23 @@ export class TaskTools {
 			this.diagnosticUsed = true;
 			return "defer";
 		}
-		if (this.empty || (this.launchOnly && (launch || (!this.liveRequired.length && !waitedForReport)))) return "stop";
+		if (this.empty) return this.stop(summary);
 		if (launch) {
-			this.launchOnly = true;
-			return "defer";
+			const digests = summary.requiredLaunchDigests;
+			const independent =
+				!summary.truncated &&
+				!summary.mixed &&
+				new Set(digests).size === summary.operations.length &&
+				!digests.some((digest) => this.requiredLaunchWindow.has(digest));
+			if (this.launchOnly && (this.launchOnly !== "required" || !independent)) return this.stop(summary);
+			if (!summary.truncated && summary.launched.length === summary.operations.length) {
+				// Bounded by the 32 reservations per run, including rollbacks.
+				for (const digest of digests) this.requiredLaunchWindow.add(digest);
+				this.launchOnly = independent ? "required" : "other";
+				return "defer";
+			}
 		}
+		if (this.launchOnly && !this.liveRequired.length && !waitedForReport) return this.stop(summary);
 		this.previousStatus = direct?.statusIds;
 		this.empty = true;
 		return "defer";
@@ -787,17 +837,26 @@ export class TaskTools {
 						throw new Error("Changed custom task authorization");
 				};
 			}
-			const ticket = dispatch.reserve(
-				role,
-				request,
-				outer.assistant,
-				callId,
-				hooks,
-				required,
-				signal,
-				envelope,
-				issue.script,
-			);
+			let ticket: Ticket;
+			try {
+				ticket = dispatch.reserve(
+					role,
+					request,
+					outer.assistant,
+					callId,
+					hooks,
+					required,
+					signal,
+					envelope,
+					issue.script,
+				);
+			} catch (error) {
+				// Codemode redacts nested task errors. Preserve only trusted admission diagnostics.
+				if (outer.nested && role === "implementationsubagent" && error instanceof ImplementationAdmissionError)
+					this.nestedImplementationBlock = error.message;
+				throw error;
+			}
+			if (role === "implementationsubagent") this.nestedImplementationBlock = undefined;
 			const current = manager.status(ticket.id);
 			if (
 				!current ||
@@ -811,6 +870,7 @@ export class TaskTools {
 			}
 			this.launches++;
 			operation.ticket = ticket;
+			if (required) operation.requiredLaunchDigest = goalDigest([role, request]);
 			if (current.goalId === outer.runId) this.goalRequests.set(ticket.id, goalDigest(request));
 			operation.ids = [ticket.id];
 			return response({ id: ticket.id, role, agent: current.agent, state: "reserved", required }, operation);
@@ -839,6 +899,7 @@ export class TaskTools {
 			operation.statusIds = shown.map((task) => task.id);
 			return response({
 				tasks: shown.map((task) => status(task, visible)),
+				...(this.nestedImplementationBlock && { implementationBlock: this.nestedImplementationBlock }),
 				omitted: Math.max(0, tasks.length - 32),
 			});
 		}
@@ -956,8 +1017,10 @@ export class TaskTools {
 			operations: [],
 			truncated: false,
 			launched: [],
+			requiredLaunchDigests: [],
 			deliveries: [],
 		};
+		if (turn.toolResults.length !== batch.size) summary.mixed = true;
 		this.lastBatch = summary;
 		this.directPoll = undefined;
 		this.pending = [];
@@ -974,6 +1037,7 @@ export class TaskTools {
 				}
 				summary.operations.push({ name, callId, ids: [...ids], outerId });
 			}
+			if (!outer?.operations.size || this.scriptEvidence.has(key)) summary.mixed = true;
 			if (!outer || outer.operations.size) this.scriptEvidence.delete(key);
 			if (!outer) continue;
 			// Failed turns have no projection. Bind the error to the sole executed native call,
@@ -1023,13 +1087,16 @@ export class TaskTools {
 			}
 			try {
 				const projected = assistant.content.find((block) => block.type === "toolCall" && block.id === outerId);
-				const { name, id, runId, callId, text } = this.commit(
+				const { name, id, runId, callId, text, requiredLaunchDigest } = this.commit(
 					key,
 					outerId,
 					result,
 					projected?.type === "toolCall" ? projected.arguments : undefined,
 				);
-				if (name === "task_start") summary.launched.push(id);
+				if (name === "task_start") {
+					summary.launched.push(id);
+					if (requiredLaunchDigest) summary.requiredLaunchDigests.push(requiredLaunchDigest);
+				}
 				if (name === "task_result") {
 					if (summary.deliveries.length >= 32) {
 						summary.truncated = true;
@@ -1087,8 +1154,17 @@ export class TaskTools {
 			}
 			op.ticket?.commit();
 			if (op.ticket && current.required && outer.runId === this.run) this.required.set(id, { reminded: false });
+			const requiredLaunchDigest = op.ticket && current.required ? op.requiredLaunchDigest : undefined;
 			op.ticket = undefined;
-			return { id, outerId, callId: op.callId, runId: outer.runId, name: op.name, ...op.block };
+			return {
+				id,
+				outerId,
+				callId: op.callId,
+				runId: outer.runId,
+				name: op.name,
+				requiredLaunchDigest,
+				...op.block,
+			};
 		} finally {
 			this.rollback(key);
 		}

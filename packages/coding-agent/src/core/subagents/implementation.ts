@@ -118,9 +118,9 @@ export type ImplementationHandoff = Static<typeof handoffSchema>;
 type ImplementationToolDetails = SubagentDisplayDetails & Pick<ChildResult, "modelResolutionFailure">;
 
 export class ImplementationPreflightError extends Error {
-	readonly reason: "busy" | "invalid";
+	readonly reason: "busy" | "invalid" | "cancelled";
 
-	constructor(reason: "busy" | "invalid", message: string) {
+	constructor(reason: "busy" | "invalid" | "cancelled", message: string) {
 		super(message);
 		this.reason = reason;
 	}
@@ -179,16 +179,18 @@ export function createImplementationTool(
 				} catch (error) {
 					throw asImplementationPreflightError("invalid", error);
 				}
-				signal?.throwIfAborted();
+				throwIfImplementationPreflightAborted(signal);
 				let artifacts: Awaited<ReturnType<typeof resolveImplementationArtifacts>>;
 				try {
 					artifacts = await resolveImplementationArtifacts(env.cwd, params.implementationDoc);
 				} catch (error) {
 					throw sanitizeArtifactResolveError(error, params.implementationDoc);
 				}
+				throwIfImplementationPreflightAborted(signal);
 				const { document, ledger } = artifacts;
 				const documentBefore = await readInitialArtifact(document.read, "implementation document", document.path);
 				const ledgerBefore = await readInitialArtifact(ledger.read, "implementation ledger", ledger.path);
+				throwIfImplementationPreflightAborted(signal);
 				const confidenceRunId = randomUUID();
 				const prompt = [
 					`Read the complete implementation document (read-only): ${document.absolute}`,
@@ -292,6 +294,11 @@ export function createImplementationTool(
 			renderSubagentCall(NAME, args?.implementationDoc ?? "implementation document", args?.task, theme),
 		renderResult: (result, options, theme, context) => renderSubagentResult(NAME, result, options, theme, context),
 	});
+}
+
+function throwIfImplementationPreflightAborted(signal?: AbortSignal): void {
+	if (signal?.aborted)
+		throw new ImplementationPreflightError("cancelled", "Implementation cancelled before worker dispatch");
 }
 
 function asImplementationPreflightError(reason: "busy" | "invalid", error: unknown): ImplementationPreflightError {

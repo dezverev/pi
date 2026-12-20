@@ -157,7 +157,12 @@ export function linkedTarget(
 					native = await execute(context, token, ctx);
 				} catch (error) {
 					if (preflightError && error instanceof preflightError)
-						return { state: "failed", reason: "preflight_failed", value: null, beforeEffects: true };
+						return {
+							state: "failed",
+							reason: error.reason === "cancelled" ? "preflight_cancelled" : "preflight_failed",
+							value: null,
+							beforeEffects: true,
+						};
 					// No result filter has authorized worker exception text for retention.
 					return { state: "failed", reason: "target_exception", value: null, reportLost: true };
 				}

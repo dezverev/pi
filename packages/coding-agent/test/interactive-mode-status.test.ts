@@ -138,6 +138,24 @@ describe("interactive background task activity", () => {
 		}
 	});
 
+	// #9: show the triggering controls before long lists of cancelled tasks can truncate the warning.
+	test("identifies the system stop and the controls in its last batch", () => {
+		const { activity, outcome, warn } = fixture();
+		activity.handle({
+			...outcome,
+			reasons: ["repeated_empty_task_controls", "cancelled; ".repeat(60)],
+			guardStop: {
+				source: "system",
+				operationCount: 2,
+				operations: [{ name: "task_status", count: 2 }],
+				committedLaunchCount: 0,
+				outstandingRequiredCount: 2,
+			},
+		});
+		activity.reset();
+		expect(warn.mock.calls[0][0]).toContain("repeated_empty_task_controls; system stop: task_status × 2");
+	});
+
 	test("drops pending notices and rows on generation changes or disposal and sanitizes unsuccessful outcomes", () => {
 		vi.useFakeTimers();
 		try {

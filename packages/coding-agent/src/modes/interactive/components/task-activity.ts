@@ -44,8 +44,21 @@ export class TaskActivity implements Component {
 			this.reset();
 			this.owner = owner;
 		}
+		if (event.type === "task_run_outcome" && event.implementationBlock)
+			this.warn(taskText(`Implementation blocked at launch: ${event.implementationBlock} · /tasks`));
 		if (event.type === "task_run_outcome" && event.outcome !== "verified") {
-			const reason = event.reasons.join("; ").slice(0, 512);
+			const reasons = [...event.reasons];
+			const stop = event.guardStop;
+			if (stop) {
+				const controls = stop.operations.map(({ name, count }) => `${name} × ${count}`).join(", ");
+				const source = event.outcome === "aborted" ? "system stop followed by abort" : "system stop";
+				reasons.splice(
+					1,
+					0,
+					`${source}: ${controls}${stop.truncated ? " (truncated)" : ""}, ${stop.committedLaunchCount} launches committed, ${stop.outstandingRequiredCount} required tasks pending`,
+				);
+			}
+			const reason = reasons.join("; ").slice(0, 512);
 			this.warn(taskText(`Task run ${event.outcome}${reason ? `: ${reason}` : ""} · /tasks`));
 		}
 		if (

@@ -31,6 +31,7 @@ import { runChildAgent } from "../../src/core/subagents/child.ts";
 import type { DetachedHooks } from "../../src/core/subagents/detached.ts";
 import type { ForegroundDispatch } from "../../src/core/subagents/foreground.ts";
 import { reserveImplementation } from "../../src/core/subagents/implementation.ts";
+import * as implementationDocs from "../../src/core/subagents/implementation-docs.ts";
 import { IMPLEMENTATION_DOC_ROOT } from "../../src/core/subagents/implementation-docs.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "../../src/core/subagents/names.ts";
 import { RustSymbols } from "../../src/core/subagents/rust-symbols.ts";
@@ -1635,6 +1636,152 @@ describe("built-in subagents", () => {
 		return fauxAssistantMessage([fauxToolCall("task_status", {}, { id })], { stopReason: "toolUse" });
 	}
 
+	// #9: independent committed required launches remain distinct through a compacted provider turn.
+	test.each([false, true])(
+		"consecutive distinct required starts reach wait and delivery (compacted=%s)",
+		async (compacted) => {
+			const starts = compacted
+				? [
+						{
+							role: "visual-critic",
+							request: { brief: "Review the UI", captures: ["capture.png"], references: ["reference.png"] },
+						},
+						{ role: "implementationsubagent", request: implementationArgs },
+					]
+				: [launch, { ...launch, request: { question: "second independent scan" } }];
+			const run = await taskSession([], [...taskNames, ...new Set(starts.map((start) => start.role))]);
+			const { session } = run;
+			const manager = session.subagentTaskManager!;
+			const controls = taskTools(session);
+			const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+			session.subscribe((event) => {
+				if (event.type === "task_run_outcome") outcomes.push(event);
+			});
+			let compactions = 0;
+			if (compacted) {
+				// Keep real admission, commit and report delivery; stub only the two specialist executions.
+				const reserve = manager.reserve.bind(manager);
+				vi.spyOn(manager, "reserve").mockImplementation((input, required) =>
+					reserve({ ...input, execute: async () => ({ state: "completed", value: { content: [] } }) }, required),
+				);
+				const boundary = session as unknown as {
+					_exceedsCompactionThreshold(): boolean;
+					_runAutoCompaction(): Promise<boolean>;
+				};
+				vi.spyOn(boundary, "_exceedsCompactionThreshold").mockImplementation(
+					() => compacted && !compactions && !!controls.lastBatch?.launched.length,
+				);
+				vi.spyOn(boundary, "_runAutoCompaction").mockImplementation(async () => {
+					const assistantEntryId = controls.lastBatch?.assistantEntryId;
+					if (!assistantEntryId) throw new Error("Missing launch boundary");
+					session.sessionManager.appendCompaction("Independent launch summary", assistantEntryId, 100);
+					compactions++;
+					return false;
+				});
+			}
+			let parentTurns = 0;
+			const respond = async (context: TranscriptContext) => {
+				if (!tools(context).includes("task_start")) return fauxAssistantMessage("Independent worker report");
+				parentTurns++;
+				if (parentTurns <= starts.length)
+					return fauxAssistantMessage([fauxToolCall("task_start", starts[parentTurns - 1])], {
+						stopReason: "toolUse",
+					});
+				await manager.drain();
+				const ids = manager.list().map(({ id }) => id);
+				if (parentTurns === 3) {
+					expect(controls.acknowledgmentCount).toBe(0);
+					return fauxAssistantMessage([fauxToolCall("task_wait", { ids })], { stopReason: "toolUse" });
+				}
+				if (parentTurns === 4)
+					return fauxAssistantMessage(
+						ids.map((id) => fauxToolCall("task_result", { id })),
+						{ stopReason: "toolUse" },
+					);
+				return fauxAssistantMessage("Independent reports integrated");
+			};
+			run.setResponses(Array.from({ length: 12 }, () => respond));
+			await session.prompt("Launch two independent required tasks");
+			expect(parentTurns).toBe(5);
+			expect(manager.list()).toMatchObject([
+				{ required: true, acknowledged: true, state: "completed" },
+				{ required: true, acknowledged: true, state: "completed" },
+			]);
+			expect(controls.acknowledgmentCount).toBe(2);
+			expect(compactions).toBe(compacted ? 1 : 0);
+			expect(session.sessionManager.getBranch().filter((entry) => entry.type === "compaction")).toHaveLength(
+				compacted ? 1 : 0,
+			);
+			expect(outcomes).toMatchObject([{ outcome: "verified" }]);
+			// Outcomes use launch order; retained results use completion order.
+			expect(outcomes[0].ids.toSorted()).toEqual(
+				manager
+					.list()
+					.map(({ id }) => id)
+					.sort(),
+			);
+		},
+	);
+
+	// #9: an identical committed start still consumes the one guard chance and reports only safe counts.
+	test("guard stop diagnoses a duplicate required launch as system cancellation", async () => {
+		const release = Promise.withResolvers<void>();
+		const run = await taskSession([
+			(pi) => {
+				pi.on("tool_call", async (event, ctx) => {
+					if (event.toolName !== "readsubagent") return;
+					ctx.signal?.addEventListener("abort", () => release.resolve(), { once: true });
+					await release.promise;
+					return { block: true, reason: "cancelled by fixture" };
+				});
+			},
+		]);
+		const { session } = run;
+		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+		session.subscribe((event) => {
+			if (event.type === "task_run_outcome") outcomes.push(event);
+		});
+		let launches = 0;
+		const secret = "duplicate request sentinel";
+		run.setResponses([
+			...Array.from({ length: 2 }, (_, index) => () => {
+				launches++;
+				return fauxAssistantMessage(
+					[fauxToolCall("task_start", { ...launch, request: { question: secret } }, { id: `launch-${index}` })],
+					{ stopReason: "toolUse" },
+				);
+			}),
+			fauxAssistantMessage("unexpected continuation"),
+		]);
+		try {
+			await session.prompt("Repeat the same launch");
+		} finally {
+			release.resolve();
+			await session.subagentTaskManager!.drain();
+		}
+		expect(launches).toBe(2);
+		expect(session.subagentTaskManager!.list()).toMatchObject([
+			{ required: true, state: "cancelled" },
+			{ required: true, state: "cancelled" },
+		]);
+		expect(outcomes).toHaveLength(1);
+		expect(outcomes[0]).toMatchObject({
+			outcome: "not_verified",
+			reasons: expect.arrayContaining(["repeated_empty_task_controls"]),
+			guardStop: {
+				source: "system",
+				operationCount: 1,
+				operations: [{ name: "task_start", count: 1 }],
+				committedLaunchCount: 1,
+				outstandingRequiredCount: 2,
+			},
+		});
+		const detail = JSON.stringify(outcomes[0]?.guardStop);
+		expect(detail).not.toContain(secret);
+		expect(detail).not.toContain("launch-0");
+		expect(detail).not.toContain("arguments");
+	});
+
 	test.each([false, true])(
 		"counts invalid controls before hooks without granting goal progress (nested=%s)",
 		async (nested) => {
@@ -1651,6 +1798,10 @@ describe("built-in subagents", () => {
 				[...taskNames, "readsubagent", ...(nested ? ["codemode"] : [])],
 			);
 			const { session } = run;
+			const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+			session.subscribe((event) => {
+				if (event.type === "task_run_outcome") outcomes.push(event);
+			});
 			const requests = parentRequests(session);
 			const attempt = (id: string) =>
 				fauxAssistantMessage(
@@ -1675,6 +1826,18 @@ describe("built-in subagents", () => {
 			const evidence = tools.goalEvidence(session.sessionManager.buildSessionProjection());
 			expect(evidence.controls.size).toBe(2);
 			expect(tools.lastBatch?.operations).toMatchObject([{ name: "task_wait", outerId: "second", ids: [] }]);
+			expect(outcomes).toMatchObject([
+				{
+					reasons: expect.arrayContaining(["repeated_empty_task_controls"]),
+					guardStop: {
+						source: "system",
+						operationCount: 1,
+						operations: [{ name: "task_wait", count: 1 }],
+						committedLaunchCount: 0,
+						outstandingRequiredCount: 0,
+					},
+				},
+			]);
 			for (const id of ["first", "second"]) {
 				const result = session.messages.find((m) => m.role === "toolResult" && m.toolCallId === id);
 				if (result?.role !== "toolResult") throw new Error("Missing poll result");
@@ -1683,6 +1846,69 @@ describe("built-in subagents", () => {
 			}
 		},
 	);
+
+	// #9: optional or partially committed batches cannot extend the consecutive launch window.
+	test.each(["optional", "partial"])("stops duplicate work across a %s launch batch", async (kind) => {
+		const run = await taskSession([
+			(pi) => {
+				pi.on("tool_result", async (event) => {
+					if (event.toolCallId === "suppress") return { content: [] };
+				});
+			},
+		]);
+		const controls = taskTools(run.session);
+		let turns = 0;
+		const respond = (context: TranscriptContext) => {
+			if (!tools(context).includes("task_start")) return fauxAssistantMessage("worker report");
+			if (++turns === 1)
+				return fauxAssistantMessage([fauxToolCall("task_start", kind === "optional" ? optionalLaunch : launch)], {
+					stopReason: "toolUse",
+				});
+			if (turns !== 2) return fauxAssistantMessage("unexpected continuation");
+			const calls = [fauxToolCall("task_start", launch)];
+			if (kind === "partial") calls.push(fauxToolCall("task_start", launch, { id: "suppress" }));
+			return fauxAssistantMessage(calls, { stopReason: "toolUse" });
+		};
+		run.setResponses(Array.from({ length: 8 }, () => respond));
+		await run.session.prompt("repeat task");
+		await run.session.subagentTaskManager!.drain();
+		expect(turns).toBe(2);
+		expect(controls.lastBatch?.launched).toHaveLength(1);
+		expect(controls.notVerifiedReason).toBe("repeated_empty_task_controls");
+	});
+
+	// #9: the stopping detail stays bounded even when the final failed control batch is truncated.
+	test("reports a bounded truncated guard stop", async () => {
+		const run = await taskSession();
+		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+		run.session.subscribe((event) => {
+			if (event.type === "task_run_outcome") outcomes.push(event);
+		});
+		const invalid = (count: number, prefix: string) =>
+			fauxAssistantMessage(
+				Array.from({ length: count }, (_, index) =>
+					fauxToolCall("task_wait", { ids: [] }, { id: `${prefix}-${index}` }),
+				),
+				{ stopReason: "toolUse" },
+			);
+		run.setResponses([invalid(1, "charge"), invalid(65, "overflow"), fauxAssistantMessage("unexpected")]);
+		await run.session.prompt("bounded invalid controls");
+		expect(outcomes).toMatchObject([
+			{
+				guardStop: {
+					source: "system",
+					operationCount: 64,
+					operations: [{ name: "task_wait", count: 64 }],
+					committedLaunchCount: 0,
+					outstandingRequiredCount: 0,
+					truncated: true,
+				},
+			},
+		]);
+		const detail = JSON.stringify(outcomes[0]?.guardStop);
+		expect(detail).not.toContain("overflow-0");
+		expect(detail).not.toContain("ids");
+	});
 
 	test("counts malformed nested launches alongside valid authorized controls exactly once", async () => {
 		const controls: string[] = [];
@@ -3535,6 +3761,187 @@ describe("built-in subagents", () => {
 		const probe = reserveImplementation();
 		probe?.release();
 		expect(probe).toBeDefined();
+	});
+
+	// #9: codemode must not expose private tool errors, but the operator still needs recovery steps.
+	test("reports the blocking implementation outside a redacted nested start", async () => {
+		const role = "implementationsubagent";
+		const run = await taskSession([createCodemodeExtension()], [...taskNames, role, "codemode"]);
+		const manager = run.session.subagentTaskManager!;
+		const blocker = manager.reserve({
+			owner: manager.owner,
+			role,
+			runId: "prior",
+			turnId: "prior",
+			callId: "lost",
+			title: "private-title",
+			model: "test",
+			thinking: "off",
+			cwd: root,
+			recheck() {},
+			execute: async () => ({ state: "failed", value: null, reportLost: true }),
+		});
+		blocker.commit();
+		await manager.drain();
+		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+		run.session.subscribe((event) => {
+			if (event.type === "task_run_outcome") outcomes.push(event);
+		});
+		const code = `return (await tools.task_start(${JSON.stringify({ role, request: implementationArgs })})).deliveryToken`;
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("codemode", { code })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("blocked"),
+		]);
+		await run.session.prompt("launch via codemode");
+		expect(outcomes[0].implementationBlock).toContain(blocker.id);
+		expect(outcomes[0].implementationBlock).toContain("idle /tasks");
+		expect(outcomes[0].implementationBlock).not.toContain("private-title");
+		expect(getToolResult(run, "codemode").isError).toBe(true);
+
+		run.session.confirmImplementationRecovery(blocker.id, { failureAcknowledged: true, artifactsInspected: true });
+		const lease = reserveImplementation();
+		try {
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("codemode", { code })], { stopReason: "toolUse" }),
+				fauxAssistantMessage("still busy"),
+			]);
+			await run.session.prompt("retry while another session holds the writer lease");
+			expect(outcomes[1].implementationBlock).toContain("wait for the active writer reservation");
+		} finally {
+			lease?.release();
+		}
+	});
+
+	// #9: cancelling during artifact reads must not require lost-report recovery.
+	test("cancels a managed implementation in read-only setup, delivers it, and starts fresh after the failed run", async () => {
+		const role = "implementationsubagent";
+		const run = await taskSession([], [...taskNames, role]);
+		const { session } = run;
+		const manager = session.subagentTaskManager!;
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+		writeFileSync(join(root, implementationArgs.implementationDoc), "Approved design");
+		const firstSetup = {
+			entered: Promise.withResolvers<void>(),
+			release: Promise.withResolvers<void>(),
+		};
+		const freshSetup = {
+			entered: Promise.withResolvers<void>(),
+			release: Promise.withResolvers<void>(),
+		};
+		const barriers = [firstSetup, freshSetup];
+		const resolveArtifacts = implementationDocs.resolveImplementationArtifacts;
+		const artifactSpy = vi
+			.spyOn(implementationDocs, "resolveImplementationArtifacts")
+			.mockImplementation(async (cwd, input) => {
+				const artifacts = await resolveArtifacts(cwd, input);
+				const barrier = barriers.shift();
+				if (!barrier) return artifacts;
+				const read = artifacts.ledger.read;
+				return {
+					...artifacts,
+					ledger: {
+						...artifacts.ledger,
+						async read() {
+							const value = await read();
+							barrier.entered.resolve();
+							await barrier.release.promise;
+							return value;
+						},
+					},
+				};
+			});
+		let firstId = "";
+		try {
+			run.setResponses([
+				fauxAssistantMessage(
+					[fauxToolCall("task_start", { role, request: implementationArgs }, { id: "first-start" })],
+					{ stopReason: "toolUse" },
+				),
+				async () => {
+					await firstSetup.entered.promise;
+					firstId = manager.list()[0]!.id;
+					return fauxAssistantMessage([fauxToolCall("task_cancel", { id: firstId })], {
+						stopReason: "toolUse",
+					});
+				},
+				() =>
+					fauxAssistantMessage([fauxToolCall("task_result", { id: firstId }, { id: "delivered" })], {
+						stopReason: "toolUse",
+					}),
+				fauxAssistantMessage(
+					[fauxToolCall("task_start", { role, request: implementationArgs }, { id: "rejected-retry" })],
+					{ stopReason: "toolUse" },
+				),
+				fauxAssistantMessage("cancelled setup still belongs to its failed run"),
+			]);
+			const firstTurn = session.prompt("cancel setup before dispatch");
+			await firstSetup.entered.promise;
+			firstId = manager.list()[0]!.id;
+			await vi.waitFor(() => expect(manager.status(firstId)).toMatchObject({ state: "draining" }));
+			firstSetup.release.resolve();
+			await manager.drain();
+			await firstTurn;
+			const failedRun = manager.status(firstId);
+			expect(failedRun).toMatchObject({
+				state: "cancelled",
+				reason: "cancelled",
+				childCount: 0,
+				activeChildren: 0,
+				acknowledged: true,
+				possiblePartialEdits: false,
+			});
+			expect(failedRun?.reportLost).toBeUndefined();
+			expect(manager.result(firstId)).toMatchObject({ state: "cancelled", reason: "cancelled", value: null });
+			const ledger = join(root, IMPLEMENTATION_DOC_ROOT, "ledgers", "nested", "export.ledger.md");
+			expect(existsSync(ledger)).toBe(false);
+			const rejected = session.messages.find(
+				(message) => message.role === "toolResult" && message.toolCallId === "rejected-retry",
+			);
+			if (!rejected || rejected.role !== "toolResult") throw new Error("Missing rejected retry result");
+			expect(rejected).toMatchObject({ isError: true });
+			expect(contentText(rejected.content)).toContain("Implementation busy or fenced");
+
+			run.setResponses([
+				fauxAssistantMessage(
+					[fauxToolCall("task_start", { role, request: implementationArgs }, { id: "fresh-start" })],
+					{ stopReason: "toolUse" },
+				),
+				fauxAssistantMessage("fresh retry started without inspection"),
+			]);
+			const freshTurn = session.prompt("start a fresh implementation");
+			await freshSetup.entered.promise;
+			const fresh = manager.list().find((task) => task.id !== firstId);
+			expect(fresh).toMatchObject({
+				state: "running",
+				childCount: 0,
+				activeChildren: 0,
+				acknowledged: false,
+				required: true,
+			});
+			expect(fresh?.runId).not.toBe(failedRun?.runId);
+			const freshStart = session.messages.find(
+				(message) => message.role === "toolResult" && message.toolCallId === "fresh-start",
+			);
+			if (!freshStart || freshStart.role !== "toolResult") throw new Error("Missing fresh start result");
+			expect(freshStart.isError).toBe(false);
+			manager.cancel(fresh!.id);
+			freshSetup.release.resolve();
+			await manager.drain();
+			await freshTurn;
+			expect(manager.status(fresh!.id)).toMatchObject({
+				state: "cancelled",
+				childCount: 0,
+				possiblePartialEdits: false,
+			});
+			expect(manager.status(fresh!.id)?.reportLost).toBeUndefined();
+		} finally {
+			firstSetup.release.resolve();
+			freshSetup.release.resolve();
+			if (firstId)
+				for (const task of manager.list().filter((candidate) => !candidate.endedAt)) manager.cancel(task.id);
+			await manager.drain();
+			artifactSpy.mockRestore();
+		}
 	});
 
 	test("suppression releases the shared implementation lease without starting the worker", async () => {

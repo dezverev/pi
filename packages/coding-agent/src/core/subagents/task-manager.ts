@@ -11,6 +11,9 @@ const implementation = "implementationsubagent";
 const minute = 60_000;
 const slots = 32;
 
+/** Host-owned diagnostics only. Never include worker input, reports or exception text. */
+export class ImplementationAdmissionError extends Error {}
+
 export interface TaskOwner {
 	readonly namespace: string;
 	readonly sessionId: string;
@@ -353,11 +356,12 @@ export class SubagentTaskManager {
 	private readonly results = new Map<string, Retained>();
 	private readonly recent = new Map<string, TaskStatus>();
 	private readonly issued = new Set<string>();
-	private readonly rejectedRuns = new Set<string>();
+	// Run ID to blocking task ID, even after the task leaves retention.
+	private readonly rejectedTasks = new Map<string, string>();
 	private readonly nestedImplementations = new WeakSet<TaskStatus>();
 	private recoveryRun?: string;
 	// Inspection permits user-directed recovery only, even after the envelope is evicted.
-	private inspectedLoss = false;
+	private inspectedLossTask?: string;
 	private readonly queue: Live[] = [];
 	private readonly observers = new Set<(event: TaskStatus) => void>();
 	private readonly wake = new Set<() => void>();
@@ -491,7 +495,7 @@ export class SubagentTaskManager {
 		)
 			throw new Error("Irrecoverable failed implementation required");
 		if (status.artifactsInspected) return;
-		this.inspectedLoss = true;
+		this.inspectedLossTask = id;
 		status.artifactsInspected = true;
 	}
 
@@ -601,19 +605,69 @@ export class SubagentTaskManager {
 		);
 	}
 
-	private checkImplementation(status: TaskStatus): void {
-		if (!status.required) throw new Error("Implementation must be required");
-		if (
-			this.rejectedRuns.has(status.runId) ||
-			(this.inspectedLoss && this.recoveryRun !== status.runId) ||
-			[...this.live.values()].some((other) => other.lease) ||
-			[...this.results.values()].some(
-				({ status: prior }) =>
-					(prior.role === implementation || this.nestedImplementations.has(prior)) &&
-					(prior.reportLost ? !prior.artifactsInspected : !prior.acknowledged),
-			)
-		)
-			throw new Error("Implementation busy or fenced");
+	private rejectImplementation(status: TaskStatus): void {
+		this.rejectedTasks.set(status.runId, status.id);
+	}
+
+	private implementationActions(runId: string): string[] {
+		const actions: string[] = [];
+		const writer = [...this.live.values()].find((other) => other.lease)?.status;
+		if (writer) {
+			const outcome = writer.detached ? "call task_result for it" : "use its foreground response";
+			if (writer.state === "draining")
+				actions.push(`Task ${writer.id} is draining; wait for cleanup to finish, then ${outcome} before retrying.`);
+			else if (writer.state === "running")
+				actions.push(
+					`Task ${writer.id} is running; wait for it to finish and drain, then ${outcome} before retrying.`,
+				);
+			else
+				actions.push(
+					`Task ${writer.id} is ${writer.state}; wait for its reservation to commit or roll back before retrying.`,
+				);
+		}
+		const retained = [...this.results.values()]
+			.map(({ status: prior }) => prior)
+			.filter((prior) => prior.role === implementation || this.nestedImplementations.has(prior));
+		const lost = retained.find((prior) => prior.reportLost && !prior.artifactsInspected);
+		if (lost)
+			actions.push(
+				`Task ${lost.id} is ${lost.state} with a lost report; inspect workspace files, diff and ledger, confirm failure and artifact inspection in idle /tasks, then start a fresh user prompt.`,
+			);
+		const delivery = retained.find((prior) => !prior.reportLost && !prior.acknowledged);
+		if (delivery)
+			actions.push(
+				`Task ${delivery.id} is ${delivery.state} with an undelivered report; call task_result for it and confirm successful delivery before retrying.`,
+			);
+		const rejected = this.rejectedTasks.get(runId);
+		if (rejected) {
+			const rejectedState = this.lookup(rejected)?.state;
+			actions.push(
+				`Task ${rejected}${rejectedState ? ` is ${rejectedState} and` : ""} rejected this run; review possible partial work, then start a fresh user prompt.`,
+			);
+		}
+		if (this.inspectedLossTask && this.recoveryRun !== runId)
+			actions.push(
+				`Recovery after the inspected loss in task ${this.inspectedLossTask} is user-only; start a fresh user prompt, then retry.`,
+			);
+		return actions;
+	}
+
+	private checkImplementation({ required, runId }: Pick<TaskStatus, "required" | "runId">): void {
+		if (!required) throw new Error("Implementation must be required");
+		const actions = this.implementationActions(runId);
+		if (actions.length) throw new ImplementationAdmissionError(`Implementation busy or fenced: ${actions.join(" ")}`);
+	}
+
+	private implementationCapacityError(job: Live): Error {
+		const full = this.free <= 0;
+		const active = [...this.live.values()].find(
+			(other) => other.status.startedAt !== undefined && (full || conflicts(job.resources, other.resources)),
+		)?.status;
+		const queued = this.queue.find((other) => conflicts(job.resources, other.resources)) ?? this.queue[0];
+		const blocking = active ?? queued?.status;
+		const cause = blocking ? `task ${blocking.id} is ${blocking.state}` : "no slot is available";
+		const action = blocking?.state === "draining" ? "wait for cleanup" : "wait for active tasks to finish and drain";
+		return new ImplementationAdmissionError(`Implementation busy or fenced: ${cause}; ${action}, then retry.`);
 	}
 
 	private admit<T>(request: TaskRequest<T>, detached: boolean, required: boolean, grouped = false): Live {
@@ -627,7 +681,15 @@ export class SubagentTaskManager {
 			.update(JSON.stringify([turnId, callId]))
 			.digest("hex");
 		if (this.issued.has(key)) throw new Error("Duplicate task admission");
-		if (this.live.size >= this.limit + slots) throw new Error("Task queue full");
+		if (role === implementation) {
+			if (grouped) throw new Error("Implementation not allowed in foreground groups");
+			this.checkImplementation({ required, runId });
+		}
+		if (this.live.size >= this.limit + slots) {
+			if (role === implementation)
+				throw new ImplementationAdmissionError("Task queue full; wait for tasks to drain, then retry.");
+			throw new Error("Task queue full");
+		}
 		const retained = [...this.results.values()];
 		let evict: Retained | undefined;
 		if (detached && retained.length + [...this.live.values()].filter((job) => job.status.detached).length >= slots) {
@@ -635,6 +697,10 @@ export class SubagentTaskManager {
 				({ status }) =>
 					!status.required || (status.acknowledged && (!status.reportLost || status.artifactsInspected)),
 			);
+			if (!evict && role === implementation)
+				throw new ImplementationAdmissionError(
+					"Task retention full; wait for pending tasks, then retrieve outstanding reports with task_result before retrying.",
+				);
 			if (!evict) throw new Error("Task retention full");
 		}
 		const id = randomUUID();
@@ -699,9 +765,7 @@ export class SubagentTaskManager {
 				}),
 		};
 		if (role === implementation) {
-			if (grouped) throw new Error("Implementation not allowed in foreground groups");
-			this.checkImplementation(status);
-			if (this.free <= 0 || this.queue.length || this.blocked(job)) throw new Error("Implementation busy or fenced");
+			if (this.free <= 0 || this.queue.length || this.blocked(job)) throw this.implementationCapacityError(job);
 			this.admitting = true;
 			try {
 				job.lease = this.reserveImplementation?.();
@@ -711,7 +775,10 @@ export class SubagentTaskManager {
 			} finally {
 				this.admitting = false;
 			}
-			if (!job.lease) throw new Error("Implementation busy");
+			if (!job.lease)
+				throw new ImplementationAdmissionError(
+					"Implementation busy: wait for the active writer reservation to drain, then retry.",
+				);
 			if (signal?.aborted || revocationSignal?.aborted || this.closed) {
 				try {
 					job.lease.release();
@@ -858,7 +925,8 @@ export class SubagentTaskManager {
 					throw new Error("Task scope closed");
 				this.checkImplementation(status);
 				const lease = this.reserveImplementation?.();
-				if (!lease) throw new Error("Implementation busy");
+				if (!lease)
+					throw new Error("Implementation busy: wait for the active writer reservation to drain, then retry.");
 				// As for a direct implementation, hold the lease through final cleanup and delivery to the caller.
 				job.lease = lease;
 				this.nestedImplementations.add(status);
@@ -867,7 +935,7 @@ export class SubagentTaskManager {
 					finish: (accepted) => {
 						if (!accepted) {
 							job.rejectedHandoff = true;
-							this.rejectedRuns.add(status.runId);
+							this.rejectImplementation(status);
 						}
 					},
 				};
@@ -1059,7 +1127,7 @@ export class SubagentTaskManager {
 			}
 			if (this.nestedImplementations.has(status) && status.state !== "completed") {
 				status.possiblePartialEdits = true;
-				this.rejectedRuns.add(status.runId);
+				this.rejectImplementation(status);
 			}
 			if (status.role === implementation && status.state !== "completed") {
 				status.possiblePartialEdits = status.detached ? possibleEffects : status.startedAt !== undefined;
@@ -1077,7 +1145,7 @@ export class SubagentTaskManager {
 					worker.failed ||
 					worker.status !== "completed"
 				)
-					this.rejectedRuns.add(status.runId);
+					this.rejectImplementation(status);
 			}
 			this.publish(status);
 			if (job.stop && !thrown && result.state === "failed" && result.retainFailureOnStop)
@@ -1199,7 +1267,7 @@ export class SubagentTaskManager {
 		this.recent.clear();
 		this.observers.clear();
 		this.issued.clear();
-		this.rejectedRuns.clear();
+		this.rejectedTasks.clear();
 	}
 
 	async shutdown(beforeDiscard?: () => void): Promise<void> {

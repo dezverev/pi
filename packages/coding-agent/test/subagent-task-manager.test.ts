@@ -1,5 +1,5 @@
 import { getEventListeners } from "node:events";
-import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -167,6 +167,107 @@ describe("generation and admission", () => {
 		next?.release();
 	});
 
+	// #9: neither cancellation nor delivery authorizes a second writer after a lost handoff.
+	it("keeps real partial edits fenced through draining and lost-report recovery", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "task-recovery-"));
+		const file = join(cwd, "partial.txt");
+		const descendant = gate();
+		try {
+			writeFileSync(file, "original\n");
+			manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+			const entered = gate();
+			const id = launch({
+				role: impl,
+				cwd,
+				async execute(context) {
+					writeFileSync(file, "partial\n");
+					void context.child("readsubagent", async () => descendant.wait);
+					entered.release();
+					return {
+						state: "completed",
+						value: { handoffAccepted: true, text: "late success" },
+					};
+				},
+			});
+			await entered.wait;
+			const denied = (runId: string) => {
+				try {
+					launch({ role: impl, cwd, runId });
+					return "";
+				} catch (error) {
+					return String(error);
+				}
+			};
+			const running = denied("fresh-running");
+			expect(running).toContain(id);
+			expect(running).toMatch(/running.*wait.*finish.*drain.*task_result.*retry/i);
+			expect(readFileSync(file, "utf8")).toBe("partial\n");
+
+			manager.cancel(id);
+			expect(manager.status(id)).toMatchObject({ state: "draining", reason: "cancelled" });
+			const draining = denied("fresh-draining");
+			expect(draining).toContain(id);
+			expect(draining).toMatch(/draining.*wait.*cleanup.*task_result.*retry/i);
+			descendant.release();
+			await manager.drain();
+			expect(readFileSync(file, "utf8")).toBe("partial\n");
+			expect(manager.status(id)).toMatchObject({
+				state: "cancelled",
+				reportLost: true,
+				possiblePartialEdits: true,
+			});
+			manager.acknowledge(id);
+			const unresolved = denied("run");
+			expect(unresolved).toContain(id);
+			expect(unresolved).toMatch(/lost.*inspect.*files.*diff.*ledger.*idle \/tasks.*fresh user prompt/i);
+			expect(unresolved).toMatch(/rejected this run.*review.*partial work.*fresh user prompt/i);
+
+			manager.confirmImplementationInspection(id);
+			const userOnly = denied("fresh");
+			expect(userOnly).toContain(id);
+			expect(userOnly).toMatch(/inspected loss.*user-only.*fresh user prompt/i);
+			manager.setRecoveryRun("fresh");
+			launch({ role: impl, cwd, runId: "fresh" });
+			await manager.drain();
+			expect(readFileSync(file, "utf8")).toBe("partial\n");
+		} finally {
+			descendant.release();
+			await manager.drain();
+			rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	// #9: a fresh prompt alone cannot release an outstanding delivery requirement.
+	it("reports pending delivery and rejection without hiding either recovery action", async () => {
+		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+		const id = launch({
+			role: impl,
+			async execute() {
+				return { state: "blocked", value: { handoffAccepted: false, text: "needs review" } };
+			},
+		});
+		await manager.drain();
+		const denied = () => {
+			try {
+				launch({ role: impl });
+				return "";
+			} catch (error) {
+				return String(error);
+			}
+		};
+		const blocked = denied();
+		expect(blocked).toContain(id);
+		expect(blocked).toMatch(/undelivered.*task_result.*successful delivery.*retry/i);
+		expect(blocked).toMatch(/rejected this run.*partial work.*fresh user prompt/i);
+		manager.acknowledge(id);
+		const rejected = denied();
+		expect(rejected).toContain(id);
+		expect(rejected).toMatch(/rejected this run.*partial work.*fresh user prompt/i);
+		expect(rejected).not.toContain("undelivered");
+		launch({ role: impl, runId: "fresh" });
+		await manager.drain();
+	});
+
 	it("does not infer irrecoverability from a failed state, reason or retrieval", async () => {
 		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
 		const id = launch({
@@ -259,8 +360,9 @@ describe("generation and admission", () => {
 		const lock = vi.fn(() => ({ release, transfer: () => token }));
 		manager = new SubagentTaskManager("s", 1, 1, lock);
 		const next = () => manager.foreground(request({ role: impl }));
-		launch();
-		expect(next).toThrow(/busy/);
+		const occupied = launch();
+		expect(next).toThrow(occupied);
+		expect(next).toThrow(/running.*wait.*finish.*drain.*retry/i);
 		expect(lock).not.toHaveBeenCalled();
 		await manager.drain();
 		expect(() => launch({ role: impl }, false)).toThrow(/required/);

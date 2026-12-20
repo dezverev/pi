@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Starting distinct required background tasks on consecutive turns no longer triggers the empty-control guard. Cancelling an implementation during read-only setup no longer requires lost-report inspection, and blocked retries now explain how to recover ([#9](https://github.com/dezverev/pi/issues/9)).
+
 ## [1.12.1] - 2026-12-20
 
 ### New Features
