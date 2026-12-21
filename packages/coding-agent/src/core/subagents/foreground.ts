@@ -16,6 +16,7 @@ import type { CustomAgentGeneration } from "./custom-generation.ts";
 import type { CustomIssuerSession } from "./custom-issuer.ts";
 import type { SpecialistDelegation } from "./custom-specialist.ts";
 import { type Assistant, type CustomIssue, type DetachedHooks, type NativeTarget, reserveTarget } from "./detached.ts";
+import { IMPLEMENTATION_REVIEW_GUIDELINE } from "./implementation-prompt.ts";
 import type { ForegroundServices } from "./load-managed.ts";
 import { type ManualIssueFactory, type ManualJob, prepareManualJob } from "./manual-group.ts";
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
@@ -578,12 +579,13 @@ export class ForegroundDispatch {
 					{
 						additionalProperties: false,
 						description:
-							"One revised same-design attempt after a rejected foreground handoff. Only under existing user authority, never for a new approval.",
+							"Revised same-design request after reviewing the latest rejected foreground handoff. Only under existing user authority, never for a new approval.",
 					},
 				),
 			);
 			tool = {
 				...tool,
+				promptGuidelines: [...(tool.promptGuidelines ?? []), IMPLEMENTATION_REVIEW_GUIDELINE],
 				parameters: Type.Object({ ...tool.parameters.properties, retry }, { additionalProperties: false }),
 			};
 		}

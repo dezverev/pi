@@ -16,6 +16,7 @@
 - Long prompts no longer rewrap every line on each cursor move or keystroke ([#13054](https://github.com/earendil-works/pi/pull/13054) by [@petrroll](https://github.com/petrroll))
 - Expensive content redraws are spaced out without delaying keyboard input or scrolling ([#13053](https://github.com/earendil-works/pi/pull/13053) by [@petrroll](https://github.com/petrroll))
 - Reduced redraw work in long sessions by reusing unchanged message and tool rows ([#11968](https://github.com/earendil-works/pi/pull/11968), [#13060](https://github.com/earendil-works/pi/pull/13060) by [@petrroll](https://github.com/petrroll))
+- Implementation workers no longer need to copy a checkpoint UUID. Pi counts newly appended scores and lets the parent correct rejected foreground handoffs under existing authority without a one-retry limit ([#13](https://github.com/dezverev/pi/issues/13))
 
 ## [1.12.4] - 2026-12-20
 

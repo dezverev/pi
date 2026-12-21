@@ -343,7 +343,6 @@ interface RejectedImplementation {
 	readonly taskId: string;
 	readonly review?: { design: string; assignment: string; callId: string; digest: string; visible: boolean };
 	readonly userApprovalRequired: boolean;
-	readonly chained: boolean;
 }
 
 function bytes(value: unknown): number {
@@ -674,10 +673,12 @@ export class SubagentTaskManager {
 		const worker = job.implementationWorker;
 		const eligible =
 			request &&
-			!request.retry &&
 			!status.detached &&
 			status.state === "blocked" &&
-			status.reason === "handoff_rejected" &&
+			(status.reason === "handoff_rejected" ||
+				(status.reason === "clean_decomposition" &&
+					request.retry &&
+					status.childCount === 1 + job.verifiedScouts)) &&
 			status.activeChildren === 0 &&
 			worker?.parentId === status.id &&
 			worker.status === "completed" &&
@@ -699,7 +700,6 @@ export class SubagentTaskManager {
 						}
 					: undefined,
 			userApprovalRequired: !!job.approvalRequired,
-			chained: !!request?.retry,
 		});
 	}
 
@@ -783,11 +783,11 @@ export class SubagentTaskManager {
 				actions.push(`${prefix} it explicitly requires a user decision. Ask the user and start a fresh prompt.`);
 			else if (rejected.review?.visible)
 				actions.push(
-					`${prefix} review its report, possible partial work, diff, ledger and validation, then make one revised same-design request with retry taskId ${rejected.taskId}, substantive review and existingAuthority true, or start a fresh user prompt.`,
+					`${prefix} review its report, possible partial work, diff, ledger and validation. If resolved under existing authority, continue this turn with a revised same-design request using retry taskId ${rejected.taskId}, substantive review and existingAuthority true.`,
 				);
 			else
 				actions.push(
-					`${prefix} review possible partial work; ${rejected.chained ? "a reviewed retry has already been used" : "this rejection is not eligible for reviewed retry"}; preserve the work and start a fresh user prompt.`,
+					`${prefix} review possible partial work; this rejection is not eligible for reviewed retry; preserve the work and start a fresh user prompt.`,
 				);
 		}
 		if (this.approvalTask && rejected?.taskId !== this.approvalTask)
@@ -1320,7 +1320,7 @@ export class SubagentTaskManager {
 			}
 			if (status.role === implementation && status.state !== "completed") {
 				status.possiblePartialEdits = status.detached ? possibleEffects : status.startedAt !== undefined;
-				// Only a native foreground decomposition survives as blocked without fencing the run.
+				// An initial clean split can proceed directly. A split after review still needs a revised request.
 				const worker = job.implementationWorker;
 				if (
 					status.detached ||

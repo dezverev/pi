@@ -12,7 +12,8 @@ import type { ImplementationGuidance } from "../settings-schema.ts";
 import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
 import { IMPLEMENTATION_DOC_ROOT, resolveImplementationArtifacts } from "./implementation-docs.ts";
 import {
-	diagnoseImplementationConfidenceCheckpoints,
+	canReviewImplementationReportFormat,
+	diagnoseImplementationConfidenceDelta,
 	diagnoseImplementationPieceReport,
 	evaluateImplementationConfidence,
 	IMPLEMENTATION_CONFIDENCE_THRESHOLD,
@@ -123,16 +124,22 @@ export type ImplementationHandoff = Static<typeof handoffSchema>;
 
 type ImplementationToolDetails = SubagentDisplayDetails & Pick<ChildResult, "modelResolutionFailure">;
 
-export function getImplementationConfidenceMarkerPrompt(confidenceRunId: string): string {
-	return `In the ledger, use the supplied run ID in exact standalone marker lines with your actual scores. Do not repeat the run ID elsewhere in the ledger. Valid examples are:\n<!-- ${NAME}-confidence:${confidenceRunId}:initial:85% -->\n<!-- ${NAME}-confidence:${confidenceRunId}:milestone-1:85% -->\n<!-- ${NAME}-confidence:${confidenceRunId}:final:85% -->\nOmit the milestone example when no milestone exists, and otherwise continue milestone-N sequentially. Report the minimum marked score. Before returning, check this run's marker formatting and order. Correct formatting only: never change scores, phases, or stop history merely to pass the confidence gate. Invalid, duplicated, out-of-order, continued-after-low, or mismatched markers reject the handoff.`;
+export function getImplementationConfidenceMarkerPrompt(): string {
+	return `Append exact standalone marker lines to the ledger with your actual scores. Use the literal label "current" for every checkpoint. Start on a new line and preserve all prior history. Valid examples are:
+<!-- ${NAME}-confidence:current:initial:85% -->
+<!-- ${NAME}-confidence:current:milestone-1:85% -->
+<!-- ${NAME}-confidence:current:final:85% -->
+Omit the milestone example when no milestone exists, and otherwise continue milestone-N sequentially. Report the minimum marked score. Before returning, check this run's marker formatting and order. Correct formatting only: never change scores, phases, or stop history merely to pass the confidence gate. Invalid, duplicated, out-of-order, continued-after-low, or mismatched markers reject the handoff.`;
 }
 
 export function formatImplementationConfidenceVerification(
 	confidence: ImplementationConfidenceEvaluation,
 	reportConfidence: number | undefined,
+	ownerCorrected = false,
 ): readonly string[] {
 	return [
 		`- confidenceEvidenceValid=${confidence.confidenceEvidenceValid}; confidenceGatePassed=${confidence.confidenceGatePassed}; threshold ${IMPLEMENTATION_CONFIDENCE_THRESHOLD}%; report ${reportConfidence === undefined ? "invalid or missing" : `${reportConfidence}%`}; ledger minimum ${confidence.minimumObservedConfidence ?? "missing or invalid"}; ${confidence.confidenceCheckpointCount} valid checkpoint(s)`,
+		...(ownerCorrected ? ["- Automatically bound the new confidence markers to this run."] : []),
 		...(confidence.confidenceError
 			? [`- Confidence rejected [${confidence.confidenceErrorCode}]: ${confidence.confidenceError}`]
 			: []),
@@ -214,16 +221,16 @@ export function createImplementationTool(
 				const ledgerBefore = await readInitialArtifact(ledger.read, "implementation ledger", ledger.path);
 				throwIfImplementationPreflightAborted(signal);
 				const retry = managed ? (params as ManagedImplementationRequest).retry : undefined;
-				// Bind the review to the actual design, ledger and visible foreground report,
-				// not just a path or an ID obtainable via status. Never expose the digest to tools.
-				const reviewDigest = (history: Buffer, response: string) =>
+				// Bind review to the exact design and ledger bytes and visible foreground report.
+				// An absent ledger (null) differs from an empty file (""). Never expose the digest to tools.
+				const reviewDigest = (history: Buffer | undefined, response: string) =>
 					createHash("sha256")
 						.update(
 							JSON.stringify([
 								document.absolute,
-								documentBefore?.toString("utf8"),
+								documentBefore?.toString("base64"),
 								ledger.absolute,
-								history.toString("utf8"),
+								history?.toString("base64") ?? null,
 								response,
 							]),
 						)
@@ -240,7 +247,6 @@ export function createImplementationTool(
 						);
 					if (
 						!prior ||
-						!ledgerBefore ||
 						result?.role !== "toolResult" ||
 						result.isError ||
 						result.content.length !== 1 ||
@@ -257,11 +263,11 @@ export function createImplementationTool(
 					`Read the complete implementation document (read-only): ${document.absolute}`,
 					`Progress ledger: ${ledger.absolute}\n${ledgerBefore === undefined ? "Create it before editing implementation files." : "Read it completely and append this run's progress without discarding prior history."}`,
 					"If a read is truncated, continue reading until the full file has been read. Use the on-disk files, not an embedded copy.",
-					getImplementationConfidenceMarkerPrompt(confidenceRunId),
+					getImplementationConfidenceMarkerPrompt(),
 					`Assigned piece:\n${piece.task}`,
 					params.context ? `Parent context:\n${params.context}` : "",
 					retry
-						? `Reviewed retry of native rejected task ${retry.taskId}:\n${retry.review}\nThe parent attests that the revised request retains existing authority; preserve the original work and rejection evidence.`
+						? `Reviewed retry of native rejected task ${retry.taskId}:\n${retry.review}\nThe parent attests that the revised request retains existing authority; preserve the original work and rejection evidence. For an evidence-only correction, inspect the completed edits and focused checks, then append fresh evidence without redoing the implementation.`
 						: "",
 					params.relevantPaths?.length ? `Relevant paths:\n- ${params.relevantPaths.join("\n- ")}` : "",
 					`Acceptance criteria:\n- ${piece.acceptanceCriteria.join("\n- ")}`,
@@ -287,25 +293,14 @@ export function createImplementationTool(
 				]);
 				const documentUnchanged =
 					documentBefore !== undefined && (documentAfter.content?.equals(documentBefore) ?? false);
-				const historyLost =
-					retry && ledgerBefore && !ledgerAfter.content?.subarray(0, ledgerBefore.length).equals(ledgerBefore);
+				const evidence = diagnoseImplementationConfidenceDelta(ledgerBefore, ledgerAfter.content);
+				const historyLost = !evidence.ok && evidence.code === "confidence-history-replaced";
 				const ledgerUpdated =
 					!historyLost &&
 					ledgerAfter.content !== undefined &&
 					(!ledgerBefore || !ledgerAfter.content.equals(ledgerBefore));
-				const ledgerError =
-					ledgerAfter.error ??
-					(historyLost
-						? "Reviewed retry must append to the existing ledger without replacing history."
-						: undefined);
-				const confidence = evaluateImplementationConfidence(
-					report?.confidence,
-					diagnoseImplementationConfidenceCheckpoints(
-						ledgerAfter.content?.toString("utf8") ?? "",
-						confidenceRunId,
-					),
-					report?.status,
-				);
+				const ledgerError = ledgerAfter.error ?? (historyLost ? evidence.message : undefined);
+				const confidence = evaluateImplementationConfidence(report?.confidence, evidence, report?.status);
 				const state = {
 					...confidence,
 					executionStatus: details.status,
@@ -317,30 +312,33 @@ export function createImplementationTool(
 				if (userApprovalRequired) env.taskContext?.recordImplementationStop?.({ approval: true });
 				const visibleReport = limitReport(text, 40_000);
 				const handoffAccepted = !userApprovalRequired && isImplementationHandoffAccepted(state);
-				const rejectedTaskId =
-					env.onCleanDecomposition &&
-					visibleReport === text &&
-					!retry &&
-					!handoffAccepted &&
-					details.status === "completed" &&
-					report &&
-					report.status !== "needs-decomposition" &&
-					documentUnchanged &&
-					ledgerUpdated &&
-					!userApprovalRequired
-						? env.taskContext?.id
-						: undefined;
-				accepted = handoffAccepted;
-				if (
+				const cleanDecomposition =
 					ledgerOnly &&
-					!retry &&
 					!userApprovalRequired &&
 					report?.status === "needs-decomposition" &&
 					confidence.confidenceEvidenceValid &&
 					documentUnchanged &&
-					ledgerUpdated
-				)
-					env.onCleanDecomposition?.();
+					ledgerUpdated;
+				if (cleanDecomposition) env.onCleanDecomposition?.();
+				// A clean split on a revised assignment must not clear review of earlier partial edits.
+				const reviewable = decision?.ok
+					? decision.report.status !== "needs-decomposition" || (retry && cleanDecomposition)
+					: decision?.kind === "format" && canReviewImplementationReportFormat(text);
+				// Review may correct missing bookkeeping, never substitute for acceptance or lost history.
+				const rejectedTaskId =
+					managed &&
+					env.onCleanDecomposition &&
+					visibleReport === text &&
+					text.trim().length > 0 &&
+					!handoffAccepted &&
+					details.status === "completed" &&
+					reviewable &&
+					documentUnchanged &&
+					ledgerError === undefined &&
+					!userApprovalRequired
+						? env.taskContext?.id
+						: undefined;
+				accepted = handoffAccepted;
 				const parseError =
 					decision && !decision.ok ? `[${decision.kind}:${decision.code}] ${decision.message}` : undefined;
 				const handoff = {
@@ -364,12 +362,21 @@ export function createImplementationTool(
 				const verification = [
 					"## Handoff verification",
 					`- handoffAccepted=${handoffAccepted}; executionStatus=${state.executionStatus}; pieceStatus=${report?.status ?? "missing or invalid"}`,
-					...formatImplementationConfidenceVerification(state, report?.confidence),
+					...formatImplementationConfidenceVerification(
+						state,
+						report?.confidence,
+						evidence.ok && evidence.ownerCorrected,
+					),
 					`- documentUnchanged=${documentUnchanged}: ${document.path}${documentAfter.error ? ` (${documentAfter.error})` : ""}`,
 					`- ledgerUpdated=${ledgerUpdated}: ${ledger.path}${ledgerError ? ` (${ledgerError})` : ""}`,
 					...(rejectedTaskId
 						? [
-								`- Reviewed retry target: native task ${rejectedTaskId}. Review the report, diff, ledger, validation and resolution, revise this assignment, and include retry { taskId, review, existingAuthority: true }.`,
+								`- Reviewed retry target: native task ${rejectedTaskId}. Review this report, diff, ledger and validation. If resolved under existing authority, continue this turn with a revised assignment for the same design and retry { taskId, review, existingAuthority: true }.`,
+							]
+						: []),
+					...(rejectedTaskId && (!report || report.status === "completed")
+						? [
+								"- If only the ledger or report format needs correction, request a bounded evidence-only follow-up: verify the edits and checks, preserve the source and append fresh evidence.",
 							]
 						: []),
 					...(userApprovalRequired
@@ -380,11 +387,11 @@ export function createImplementationTool(
 					...(parseError ? [`- Report rejected: ${parseError}`] : []),
 				].join("\n");
 				const response = `${visibleReport}\n\n${verification}`;
-				if (rejectedTaskId && ledgerAfter.content)
+				if (rejectedTaskId)
 					env.taskContext?.recordImplementationStop?.({ digest: reviewDigest(ledgerAfter.content, response) });
 				return {
 					content: [{ type: "text", text: response }],
-					isError: details.status !== "completed" || !report,
+					isError: details.status !== "completed" || (!report && !rejectedTaskId),
 					structuredContent: handoff,
 					details: {
 						...details,

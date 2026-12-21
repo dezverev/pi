@@ -789,9 +789,12 @@ describe("built-in subagents", () => {
 			expect(prompt).toContain("Advance only when handoffAccepted=true");
 			// #12: only the managed implementation declaration adds the reviewed-retry arguments.
 			expect(surface.includes('"existingAuthority"')).toBe(mode === "managed");
+			// #13: only managed parents can review the latest rejection and continue in the same turn.
+			expect(prompt.includes("only the latest native task ID")).toBe(mode === "managed");
+			expect(prompt.includes("bounded evidence-only follow-up")).toBe(mode === "managed");
 			expect(createHash("sha256").update(surface).digest("hex")).toBe(
 				mode === "managed"
-					? "194f445172290666e905d6f9b8514a7be6202d67584dcec11541b083ebe27e14"
+					? "d31609d4cbec6de2df40e381cb959cad8879a09e3832c372bb5b1e5663b77ee0"
 					: "5af820a2424bde81c1ea300173f48c4f1199b42601becaca50054f7fe0954f64",
 			);
 		}
@@ -4842,6 +4845,24 @@ describe("built-in subagents", () => {
 		});
 	});
 
+	// #13: only a direct foreground rejection can offer reviewed format correction.
+	test("keeps a malformed detached implementation report as a failed task", async () => {
+		const run = await start({ mode: "managed" });
+		const { manager, reserve } = detached(run.session);
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+		writeFileSync(join(root, implementationArgs.implementationDoc), "Approved design");
+		run.setResponses([fauxAssistantMessage("Done")]);
+		const ticket = reserve("implementationsubagent", implementationArgs);
+		ticket.commit();
+		await manager.drain();
+		const result = manager.result(ticket.id);
+		expect(result).toMatchObject({
+			state: "failed",
+			value: { isError: true, structuredContent: { handoffAccepted: false, parseErrorKind: "format" } },
+		});
+		expect(result.value).not.toHaveProperty("structuredContent.rejectedTaskId");
+	});
+
 	test("transfers a required implementation lease only on commit and preserves a rejected gate after filtering", async () => {
 		const run = await start({ mode: "managed" });
 		const { manager, hooks, reserve } = detached(run.session);
@@ -5227,11 +5248,16 @@ describe("built-in subagents", () => {
 			fauxAssistantMessage("Parent handles the handoff"),
 		]);
 		await run.session.prompt("Try the bounded piece");
+		// #13: a visible managed format defect is blocked for review, not accepted or an execution failure.
 		if (mode === "managed")
 			expect(run.session.subagentTaskManager?.list()).toMatchObject([
-				{ state: failure === "malformed report" ? "failed" : "blocked", possiblePartialEdits: true },
+				{ state: "blocked", reason: "handoff_rejected", possiblePartialEdits: true },
 			]);
 		const result = getToolResult(run, name);
+		expect(result.isError).toBe(mode === "legacy" && failure === "malformed report");
+		if (mode === "managed" && failure !== "changed design")
+			expect(result.details).toHaveProperty("rejectedTaskId", run.session.subagentTaskManager!.list()[0].id);
+		else expect(result.details).not.toHaveProperty("rejectedTaskId");
 		expect(result.details).toMatchObject({
 			status: "blocked",
 			executionStatus: "completed",

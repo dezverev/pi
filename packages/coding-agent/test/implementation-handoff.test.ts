@@ -9,6 +9,7 @@ import {
 import { IMPLEMENTATION_DOC_ROOT, resolveImplementationArtifacts } from "../src/core/subagents/implementation-docs.ts";
 import {
 	diagnoseImplementationConfidenceCheckpoints,
+	diagnoseImplementationConfidenceDelta,
 	diagnoseImplementationPieceReport,
 	evaluateImplementationConfidence,
 	isImplementationHandoffAccepted,
@@ -84,25 +85,24 @@ test.each([false, true])("worker write scope follows the approved piece (debuggi
 	expect(worker).toContain("temporary files and directories outside the repository without separate approval");
 	expect(worker).toContain("clean them up even on failure");
 	expect(worker).toContain("change machine/user config, or mutate Git");
+	expect(worker).toContain('using the literal label "current"');
+	expect(worker).not.toContain("supplied run ID");
 	expect(worker).toContain("Immediately before returning, inspect the ledger");
 	expect(worker).toContain("Correct marker formatting only");
 	expect(worker).toContain("Never add, remove, reorder, or change scores");
 });
 
-test("launch guidance gives valid standalone marker examples and check-before-return instructions", () => {
-	const prompt = getImplementationConfidenceMarkerPrompt("fixture-run");
+// #13: the native run ID is no longer a worker input.
+test("launch guidance gives literal standalone marker examples and check-before-return instructions", () => {
+	const prompt = getImplementationConfidenceMarkerPrompt();
+	expect(prompt).not.toContain("run ID");
 	const examples = prompt.split("\n").filter((line) => line.startsWith("<!-- implementationsubagent-confidence:"));
 	expect(examples).toEqual([
-		"<!-- implementationsubagent-confidence:fixture-run:initial:85% -->",
-		"<!-- implementationsubagent-confidence:fixture-run:milestone-1:85% -->",
-		"<!-- implementationsubagent-confidence:fixture-run:final:85% -->",
+		"<!-- implementationsubagent-confidence:current:initial:85% -->",
+		"<!-- implementationsubagent-confidence:current:milestone-1:85% -->",
+		"<!-- implementationsubagent-confidence:current:final:85% -->",
 	]);
-	for (const example of examples) {
-		expect(example.trim()).toBe(example);
-		expect(example).toMatch(
-			/^<!-- implementationsubagent-confidence:fixture-run:(?:initial|milestone-1|final):85% -->$/,
-		);
-	}
+	expect(diagnoseImplementationConfidenceDelta(undefined, Buffer.from(examples.join("\n"))).ok).toBe(true);
 	expect(prompt).toContain("Before returning, check this run's marker formatting and order");
 	expect(prompt).toContain("never change scores, phases, or stop history");
 });
@@ -145,6 +145,143 @@ describe("implementation debugging policy", () => {
 		expect(worker).toMatch(/failure still unexplained after bounded investigation, .*caps confidence at 79%/);
 		expect(worker).toContain("Below 80% at any checkpoint, stop immediately");
 		expect(worker).toContain("Report the minimum score from this run");
+	});
+});
+
+// #13: attribution comes from the leased worker's append, never from a model-supplied ID.
+describe("native implementation confidence delta", () => {
+	const initial = "<!-- implementationsubagent-confidence:current:initial:92% -->";
+	const milestone = "<!-- implementationsubagent-confidence:current:milestone-1:83% -->";
+	const final = "<!-- implementationsubagent-confidence:current:final:91% -->";
+	const markers = [initial, milestone, final].join("\n");
+	const foreign = "01956ea8-2b91-7cda-96b2-99c803cbea34";
+	const labeled = markers.replaceAll("current", foreign);
+	const ownerless = markers.replaceAll("current:", "");
+	const low = milestone.replace("83%", "70%");
+	const append = (before: string, added: string) =>
+		diagnoseImplementationConfidenceDelta(Buffer.from(before), Buffer.from(before + added));
+
+	test("reuses current across CRLF appends without inheriting checkpoints or a prior low", () => {
+		const before = `${markers.replace("83%", "72%").replaceAll("\n", "\r\n")}\r\n`;
+		const added = [`## Stage ${foreign}`, `Prose: ${initial}`, `> ${milestone}`, `  ${initial}`, `\t${final}`];
+		const evidence = append(before, added.join("\r\n"));
+		expect(evidence).toEqual({
+			ok: true,
+			checkpoints: [
+				{ phase: "initial", score: 92 },
+				{ phase: "final", score: 91 },
+			],
+		});
+		expect(evaluateImplementationConfidence(91, evidence, "completed").confidenceGatePassed).toBe(true);
+	});
+
+	test.each([
+		["a fresh UUIDv7", labeled],
+		["a fresh non-UUID", markers.replaceAll("current", "new.run_2")],
+		["an omitted label", ownerless],
+		["an empty label", markers.replaceAll("current", "")],
+	])("binds %s without rewriting bytes or relaxing the keyed helper", (_, added) => {
+		const before = `${markers.replaceAll("current", "older")}\n## Heading mentions ${foreign}`;
+		const text = `${before}\r\n${added}`;
+		const after = Buffer.from(text);
+		const evidence = diagnoseImplementationConfidenceDelta(Buffer.from(before), after);
+		expect(evidence).toMatchObject({ ok: true, ownerCorrected: true });
+		const result = evaluateImplementationConfidence(83, evidence, "completed");
+		expect(result).toMatchObject({ confidenceGatePassed: true, confidenceCheckpointCount: 3 });
+		expect(result.confidenceError).toBeUndefined();
+		const visible = formatImplementationConfidenceVerification(result, 83, evidence.ok && evidence.ownerCorrected);
+		expect(visible.join("\n")).toContain("Automatically bound");
+		expect(visible.join("\n")).not.toContain(foreign);
+		expect(after.toString("utf8")).toBe(text);
+		expect(diagnoseImplementationConfidenceCheckpoints(text, "current")).toMatchObject({ ok: false });
+	});
+
+	test.each([
+		["", markers],
+		["prior text", `\n${markers}`],
+		["prior text\r", `\n${markers}`],
+		["prior text\n", markers],
+		["prior text\r\n  ", labeled],
+		["\uFEFF", labeled],
+	])("accepts complete new lines after %j", (before, added) => {
+		expect(append(before, added).ok).toBe(true);
+	});
+
+	test.each([
+		["unchanged ledger", markers, ""],
+		["prose-only append", markers, `\n## More\nProse: ${initial}`],
+		["earlier initial", `${initial}\n`, final],
+		["marker joined to prose", "existing text", `${initial}\n${final}`],
+		["completed old fragment", initial.slice(0, -4), `${initial.slice(-4)}\n${final}`],
+	])("never credits history for %s", (_, before, added) => {
+		expect(append(before, added)).toMatchObject({ ok: false, code: "confidence-checkpoint-missing" });
+	});
+
+	test.each(["history\r\n  ", "\uFEFF"])("never skips low scores after indentation in %j", (history) => {
+		const added = [initial.replace("92%", "70%"), initial, final].join("\r\n");
+		expect(append(history, added)).toMatchObject({ ok: false, code: "confidence-checkpoint-duplicate" });
+		expect(append(history, added.replace("70%", "70"))).toMatchObject({
+			ok: false,
+			code: "confidence-marker-malformed",
+		});
+	});
+
+	test("requires byte-preserved history, including its original line endings", () => {
+		const before = Buffer.from("keep\r\n");
+		for (const after of [Buffer.from(`keep\n${markers}`), Buffer.from(labeled), undefined]) {
+			expect(diagnoseImplementationConfidenceDelta(before, after)).toMatchObject({
+				ok: false,
+				code: "confidence-history-replaced",
+			});
+		}
+	});
+
+	test.each([
+		["explicit replay", labeled, labeled, "confidence-owner-replayed"],
+		["case variant replay", labeled, labeled.replaceAll(foreign, foreign.toUpperCase()), "confidence-owner-replayed"],
+		["two explicit IDs", "", `${labeled}\n${final.replace("current", "other")}`, "confidence-owner-conflict"],
+		["foreign low", "", `${markers}\n${low.replace("current", foreign)}`, "confidence-owner-conflict"],
+		["mixed ownerless", "", `${initial}\n${final.replace("current:", "")}`, "confidence-owner-conflict"],
+		["malformed extra", "", `${markers}\n${initial} extra`, "confidence-marker-malformed"],
+		["malformed low", "", `${markers}\n${low.replace("<!-- ", "<!--")}`, "confidence-marker-malformed"],
+		["bad separator", "", `${markers}\n${low.replace("confidence:", "confidence ")}`, "confidence-marker-malformed"],
+		["split low", "", markers.replace(milestone, low.replace("<!-- ", "<!--\r\n  ")), "confidence-marker-malformed"],
+		["extra hyphen", "", markers.replace(milestone, low.replace("<!--", "<!---")), "confidence-marker-malformed"],
+		["invalid score", "", labeled.replace("83%", "101%"), "confidence-marker-malformed"],
+		["duplicate", "", `${markers}\n${final}`, "confidence-checkpoint-duplicate"],
+		["reordered", "", `${final}\n${initial}`, "confidence-checkpoint-sequence-invalid"],
+		["gap", "", ownerless.replace("milestone-1", "milestone-2"), "confidence-checkpoint-sequence-invalid"],
+		["continued after low", "", labeled.replace("92%", "74%"), "confidence-continued-after-low"],
+		["recovered low", "", ownerless.replace("83%", "79%"), "confidence-continued-after-low"],
+	])("rejects %s without echoing ledger data", (_, history, added, code) => {
+		const result = evaluateImplementationConfidence(83, append(`${history}\n`, added), "completed");
+		expect(result).toMatchObject({ confidenceGatePassed: false, confidenceErrorCode: code });
+		expect(result.confidenceError).not.toContain(foreign);
+	});
+
+	// #13: any wrap in the reserved name still has to account for the low checkpoint.
+	test("rejects a low score hidden by a line break anywhere in the reserved comment name", () => {
+		for (let i = low.indexOf("implementation"); i <= low.indexOf(":current"); i++) {
+			const wrapped = `${low.slice(0, i)}\r\n  ${low.slice(i)}`;
+			expect(append("", markers.replace(milestone, wrapped))).toMatchObject({
+				ok: false,
+				code: "confidence-marker-malformed",
+			});
+		}
+	});
+
+	test("keeps minimum and threshold gates after rebinding", () => {
+		expect(evaluateImplementationConfidence(91, append("", labeled), "completed")).toMatchObject({
+			confidenceGatePassed: false,
+			confidenceErrorCode: "confidence-minimum-mismatch",
+			minimumObservedConfidence: 83,
+		});
+		const stopped = append("", ownerless.replace("91%", "79%"));
+		expect(evaluateImplementationConfidence(79, stopped, "blocked")).toMatchObject({
+			confidenceEvidenceValid: true,
+			confidenceGatePassed: false,
+			confidenceErrorCode: "confidence-below-threshold",
+		});
 	});
 });
 
@@ -310,6 +447,8 @@ describe("implementation confidence evidence", () => {
 	test.each([
 		["## Status\n\n## Confidence\n85%", "status-value-invalid"],
 		["## Status\nneeds-decomposition\n## Confidence\n85%\n20%", "confidence-value-format"],
+		// #13: a malformed second score is still contradictory evidence.
+		["## Status\ncompleted\n## Confidence\n85%\n70 %", "confidence-value-format"],
 		["## Status\n\nDone\ncompleted\n## Confidence\n85%", "status-value-invalid"],
 		["## Status\n\ncompleted\nextra\n## Confidence\n85%", "status-extra-content"],
 		["## Status\n\ncompleted\n## Summary\nDone.\n## Confidence\n85%", "confidence-not-after-status"],

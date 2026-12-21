@@ -56,6 +56,9 @@ export interface ImplementationConfidenceCheckpoint {
 export type ImplementationConfidenceErrorCode =
 	| "confidence-checkpoint-missing"
 	| "confidence-marker-malformed"
+	| "confidence-history-replaced"
+	| "confidence-owner-replayed"
+	| "confidence-owner-conflict"
 	| "confidence-checkpoint-duplicate"
 	| "confidence-checkpoint-sequence-invalid"
 	| "confidence-continued-after-low"
@@ -71,7 +74,11 @@ export interface ImplementationConfidenceFailure {
 }
 
 export type ImplementationConfidenceParseResult =
-	| { readonly checkpoints: readonly ImplementationConfidenceCheckpoint[]; readonly ok: true }
+	| {
+			readonly checkpoints: readonly ImplementationConfidenceCheckpoint[];
+			readonly ok: true;
+			readonly ownerCorrected?: true;
+	  }
 	| ImplementationConfidenceFailure;
 
 export interface ImplementationConfidenceEvaluation {
@@ -232,7 +239,7 @@ function parseConfidenceStage(markdown: string): StageResult<ParsedConfidenceSta
 	for (let i = confidenceIndex + 1; i < lines.length; i++) {
 		const line = lines[i]!;
 		if (normalizeLevelTwoHeading(line)) break;
-		if (/^\d+%?$/.test(line.trim())) {
+		if (/^[+-]?\d+(?:\.\d+)?\s*(?:$|%|percent\b)/i.test(line.trim())) {
 			return parseFailure("format", "confidence-value-format", "Confidence must contain only one score.");
 		}
 	}
@@ -380,6 +387,29 @@ export function diagnoseImplementationPieceReport(markdown: string): Implementat
 	};
 }
 
+/** A format diagnostic is only the first error. Never use a repaired report for acceptance. */
+export function canReviewImplementationReportFormat(markdown: string): boolean {
+	const headings = ["Status", "Confidence", "Low-confidence reason", "Clarifications needed"];
+	const lines = reportLines(markdown.trim());
+	const normalized = lines.map((line) => {
+		const name = headings.find((heading) => isReservedHeading(line, heading));
+		return name ? `## ${name}` : line;
+	});
+	const text = normalized.join("\n");
+	const parsed = diagnoseImplementationPieceReport(text);
+	if (parsed.ok) return parsed.report.status !== "needs-decomposition";
+	// Missing fields can request fresh evidence, not supply it. Don't guess between scores or statuses.
+	if (parsed.code !== "status-heading-missing" && parsed.code !== "confidence-heading-missing") return false;
+	if (parsed.code === "status-heading-missing" && /\b(?:status|completed|blocked)\b/i.test(text)) return false;
+	if (parsed.code === "confidence-heading-missing") {
+		const status = parseStatusStage(text);
+		if (!status.ok || status.value.status === "needs-decomposition") return false;
+	}
+	return !normalized.some((line) =>
+		/^\d+%?$|\d\s*%|\b(?:confidence|clarifications needed|needs-decomposition)\b/i.test(line.trim()),
+	);
+}
+
 function confidenceFailure(code: ImplementationConfidenceErrorCode, message: string): ImplementationConfidenceFailure {
 	return { code, message, ok: false };
 }
@@ -436,6 +466,17 @@ function diagnoseConfidenceCheckpointSequence(
 	return { checkpoints, ok: true };
 }
 
+const confidenceMarker =
+	/^<!-- implementationsubagent-confidence:(?:([\w.-]{0,128}):)?(initial|final|milestone-[1-9]\d*):(0|[1-9]\d?|100)% -->$/;
+const confidenceOwnerCandidate = /^<!--\s*implementationsubagent-confidence[^\w.-]+([\w.-]+)/i;
+
+function malformedConfidenceMarker(line: number): ImplementationConfidenceFailure {
+	return confidenceFailure(
+		"confidence-marker-malformed",
+		`Malformed current-run confidence marker on ledger line ${line}. Use one exact standalone marker per checkpoint.`,
+	);
+}
+
 export function diagnoseImplementationConfidenceCheckpoints(
 	ledger: string,
 	runId: string,
@@ -447,23 +488,15 @@ export function diagnoseImplementationConfidenceCheckpoints(
 		);
 	}
 	const checkpoints: ImplementationConfidenceCheckpoint[] = [];
-	const prefix = `<!-- implementationsubagent-confidence:${runId}:`;
 	// Identify the reserved comment and its complete ID before enforcing exact syntax.
 	// A heading containing the ID is not evidence, and a malformed low score must not disappear.
 	for (const [index, rawLine] of reportLines(ledger).entries()) {
 		const marker = rawLine.trim();
-		const candidate = /^<!--\s*implementationsubagent-confidence[^\w.-]+([\w.-]+)/i.exec(marker);
+		const candidate = confidenceOwnerCandidate.exec(marker);
 		if (candidate?.[1]?.toLowerCase() !== runId.toLowerCase()) continue;
-		const match =
-			marker.startsWith(prefix) &&
-			/^(initial|final|milestone-[1-9]\d*):(0|[1-9]\d?|100)% -->$/.exec(marker.slice(prefix.length));
-		if (!match) {
-			return confidenceFailure(
-				"confidence-marker-malformed",
-				`Malformed current-run confidence marker on ledger line ${index + 1}. Use one exact standalone marker per checkpoint.`,
-			);
-		}
-		checkpoints.push({ phase: match[1]!, score: Number(match[2]) });
+		const match = confidenceMarker.exec(marker);
+		if (!match || match[1] !== runId) return malformedConfidenceMarker(index + 1);
+		checkpoints.push({ phase: match[2]!, score: Number(match[3]) });
 	}
 	if (checkpoints.length === 0) {
 		return confidenceFailure(
@@ -472,6 +505,76 @@ export function diagnoseImplementationConfidenceCheckpoints(
 		);
 	}
 	return diagnoseConfidenceCheckpointSequence(checkpoints);
+}
+
+/** Recognize a damaged reserved comment even if the marker name wraps over several lines. */
+function startsConfidenceComment(lines: readonly string[], index: number): boolean {
+	const name = "implementationsubagent-confidence";
+	let prefix = "";
+	for (let i = index; i < lines.length; i++) {
+		let part = lines[i]!.replace(/\s/g, "").toLowerCase();
+		if (i === index) part = part.replace(/^<!-+/, "");
+		prefix += part;
+		if (prefix.startsWith(name)) return true;
+		if (!name.startsWith(prefix)) return false;
+	}
+	return false;
+}
+
+/** The exclusive worker's append, not a model-supplied ID, owns the evidence. */
+export function diagnoseImplementationConfidenceDelta(
+	before: Buffer | undefined,
+	after: Buffer | undefined,
+): ImplementationConfidenceParseResult {
+	if (before && !after?.subarray(0, before.length).equals(before)) {
+		return confidenceFailure(
+			"confidence-history-replaced",
+			"Ledger history changed or disappeared. Preserve the original bytes and append new checkpoints only.",
+		);
+	}
+	const history = before?.toString("utf8") ?? "";
+	const previousLines = reportLines(history);
+	const lines = reportLines(after?.subarray(before?.length ?? 0).toString("utf8") ?? "");
+	// A whitespace-only tail (including a BOM) can indent a wholly new standalone marker.
+	// Never count a continuation of old prose or a partially written checkpoint.
+	const start = previousLines.at(-1)?.trim() ? 1 : 0;
+	const checkpoints: ImplementationConfidenceCheckpoint[] = [];
+	let owner: string | undefined;
+	for (let index = start; index < lines.length; index++) {
+		const marker = lines[index]!.trim();
+		if (!marker.startsWith("<!-")) continue;
+		const line = previousLines.length + index;
+		const match = confidenceMarker.exec(marker);
+		if (!match) {
+			if (startsConfidenceComment(lines, index)) return malformedConfidenceMarker(line);
+			continue;
+		}
+		const label = match[1] ?? "";
+		if (owner !== undefined && owner !== label) {
+			return confidenceFailure(
+				"confidence-owner-conflict",
+				`Conflicting confidence marker owners on ledger line ${line}. Use current consistently for all new checkpoints.`,
+			);
+		}
+		owner = label;
+		checkpoints.push({ phase: match[2]!, score: Number(match[3]) });
+	}
+	if (owner && owner !== "current") {
+		const id = owner.toLowerCase();
+		for (const rawLine of previousLines) {
+			const marker = rawLine.trim();
+			const match = confidenceMarker.exec(marker);
+			const prior = match ? match[1] : confidenceOwnerCandidate.exec(marker)?.[1];
+			if (prior?.toLowerCase() === id) {
+				return confidenceFailure(
+					"confidence-owner-replayed",
+					"New confidence markers reuse an earlier explicit ID. Append checkpoints with current instead.",
+				);
+			}
+		}
+	}
+	const evidence = diagnoseConfidenceCheckpointSequence(checkpoints);
+	return evidence.ok && owner !== "current" ? { ...evidence, ownerCorrected: true } : evidence;
 }
 
 export function evaluateImplementationConfidence(
