@@ -1,9 +1,9 @@
-import { access, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createEditTool } from "../src/core/tools/edit.ts";
-import { withFileMutationQueue } from "../src/core/tools/file-mutation-queue.ts";
+import { mutationGuard, withFileMutationQueue, withFileMutationQueues } from "../src/core/tools/file-mutation-queue.ts";
 import { createWriteTool } from "../src/core/tools/write.ts";
 
 function delay(ms: number): Promise<void> {
@@ -96,6 +96,100 @@ describe("withFileMutationQueue", () => {
 
 		expect(order).toEqual(["target:start", "target:end", "alias:start", "alias:end"]);
 	});
+
+	describe("on Windows", () => {
+		const originalPlatform = process.platform;
+		const setPlatform = (platform: NodeJS.Platform) =>
+			Object.defineProperty(process, "platform", { value: platform, configurable: true });
+
+		afterEach(() => {
+			setPlatform(originalPlatform);
+		});
+
+		it("uses the same queue for a missing file named in different casing", async () => {
+			const dir = await createTempDir();
+			setPlatform("win32");
+
+			const order: string[] = [];
+			await Promise.all([
+				withFileMutationQueue(join(dir, "new.txt"), async () => {
+					order.push("lower:start");
+					await delay(30);
+					order.push("lower:end");
+				}),
+				withFileMutationQueue(join(dir, "NEW.txt"), async () => {
+					order.push("upper:start");
+					order.push("upper:end");
+				}),
+			]);
+
+			expect(order).toEqual(["lower:start", "lower:end", "upper:start", "upper:end"]);
+		});
+	});
+});
+
+describe("withFileMutationQueues", () => {
+	it("orders mutations sharing any path, also after one fails, and runs disjoint ones at once", async () => {
+		const dir = await createTempDir();
+		const [a, b, c, d] = ["a", "b", "c", "d"].map((name) => join(dir, name));
+		const held = createDeferred();
+		const order: number[] = [];
+		const first = withFileMutationQueues([a, b, a], async () => {
+			order.push(1);
+			await held.promise;
+			throw new Error("first failed");
+		});
+		const second = withFileMutationQueues([c, b], async () => {
+			order.push(2);
+		});
+		const third = withFileMutationQueues([a, c], async () => {
+			order.push(3);
+		});
+		await withFileMutationQueues([d], async () => {
+			order.push(4);
+		});
+		expect(order).toEqual([1, 4]);
+		held.resolve();
+		await expect(first).rejects.toThrow("first failed");
+		await Promise.all([second, third]);
+		expect(order).toEqual([1, 4, 2, 3]);
+	});
+
+	it("rejects a link loop as the written path but allows it as an unused alternative", async () => {
+		const dir = await createTempDir();
+		const valid = join(dir, "valid.txt");
+		const loop = join(dir, "loop.txt");
+		await writeFile(valid, "before");
+		await symlink(loop, loop);
+
+		const broken = withFileMutationQueues([loop, valid], async () => "unexpected");
+		await expect(broken).rejects.toMatchObject({ code: "ELOOP" });
+		await expect(withFileMutationQueues([valid, loop], () => readFile(valid, "utf8"))).resolves.toBe("before");
+	});
+
+	it("keeps the caller's live guard while a symlink alternative waits on a single-path mutation", async () => {
+		const dir = await createTempDir();
+		const target = join(dir, "target.txt");
+		const alias = join(dir, "alias.txt");
+		await writeFile(target, "before");
+		await symlink(target, alias);
+		const held = createDeferred();
+		const first = withFileMutationQueue(target, () => held.promise);
+		let revoked = false;
+		const guard = () => {
+			if (revoked) throw new Error("revoked");
+		};
+		const second = mutationGuard.run(guard, () =>
+			withFileMutationQueues([join(dir, "other.txt"), alias], async () => mutationGuard.getStore()?.()),
+		);
+
+		await withFileMutationQueue(join(dir, "disjoint.txt"), async () => {
+			revoked = true;
+		});
+		held.resolve();
+		await first;
+		await expect(second).rejects.toThrow("revoked");
+	});
 });
 
 describe("built-in edit and write tools", () => {
@@ -171,6 +265,149 @@ describe("built-in edit and write tools", () => {
 
 		const content = await readFile(filePath, "utf8");
 		expect(content).toBe("replacement\n");
+	});
+
+	it.each([
+		["a.txt", "a.txt"],
+		["meeting\u3000notes.md", "meeting notes.md"],
+	])("keeps an edit of %s ahead of a later write to %s", async (editPath, writePath) => {
+		const dir = await createTempDir();
+		await writeFile(join(dir, writePath), "before");
+		const edit = createEditTool(dir).execute("call-1", {
+			path: editPath,
+			edits: [{ oldText: "before", newText: "after" }],
+		});
+		const write = createWriteTool(dir).execute("call-2", { path: writePath, content: "before replacement" });
+		await Promise.all([edit, write]);
+		expect(await readFile(join(dir, writePath), "utf8")).toBe("before replacement");
+	});
+
+	it("keeps a fallback reservation when a queued create makes a symlinked path resolvable", async () => {
+		const dir = await createTempDir();
+		await mkdir(join(dir, "real"));
+		await symlink(join(dir, "real"), join(dir, "link"), "dir");
+		const alias = join(dir, "link", "O’Brien");
+		const target = join(dir, "real", "O’Brien");
+		const create = createDeferred();
+		const read = createDeferred();
+		const finish = createDeferred();
+		const first = withFileMutationQueue(alias, async () => {
+			await create.promise;
+			await writeFile(alias, "initial");
+		});
+		const edit = createEditTool(dir, {
+			operations: {
+				access,
+				readFile: async (path) => {
+					const data = await readFile(path);
+					read.resolve();
+					await finish.promise;
+					return data;
+				},
+				writeFile,
+			},
+		}).execute("edit", { path: "link/O'Brien", edits: [{ oldText: "initial", newText: "edited" }] });
+		// A disjoint registration proves the edit reserved its keys before the file existed.
+		await withFileMutationQueue(join(dir, "other"), async () => create.resolve());
+		await first;
+		await read.promise;
+		const last = createWriteTool(dir).execute("write", { path: target, content: "replacement" });
+		try {
+			expect(await resolvesWithin(last, 30)).toBe(false);
+		} finally {
+			finish.resolve();
+			await Promise.all([edit, last]);
+		}
+		expect(await readFile(alias, "utf8")).toBe("replacement");
+	});
+
+	it("rejects an already cancelled edit before resolving queue keys", async () => {
+		const dir = await createTempDir();
+		const loop = join(dir, "loop");
+		await symlink(loop, loop);
+		const edit = createEditTool(dir).execute(
+			"edit",
+			{ path: loop, edits: [{ oldText: "a", newText: "b" }] },
+			AbortSignal.abort(),
+		);
+		await expect(edit).rejects.toThrow("Operation aborted");
+	});
+
+	it("reserves both spellings during lookup but lets a disjoint write proceed", async () => {
+		const dir = await createTempDir();
+		const written = "meeting\u3000notes.md";
+		const fallback = "meeting notes.md";
+		await writeFile(join(dir, fallback), "before");
+		const lookupStarted = createDeferred();
+		const finishLookup = createDeferred();
+		const edit = createEditTool(dir, {
+			operations: {
+				access: async (path) => {
+					lookupStarted.resolve();
+					await finishLookup.promise;
+					await access(path);
+				},
+				readFile,
+				writeFile,
+			},
+		}).execute("call-1", { path: written, edits: [{ oldText: "before", newText: "after" }] });
+		await lookupStarted.promise;
+		const write = createWriteTool(dir);
+		const exactWrite = write.execute("call-2", { path: written, content: "new" });
+		const fallbackWrite = write.execute("call-3", { path: fallback, content: "replacement" });
+		try {
+			await write.execute("call-4", { path: "other.md", content: "other" });
+			await expect(access(join(dir, written))).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await readFile(join(dir, fallback), "utf8")).toBe("before");
+		} finally {
+			finishLookup.resolve();
+			await Promise.all([edit, exactWrite, fallbackWrite]);
+		}
+		expect(await readFile(join(dir, written), "utf8")).toBe("new");
+		expect(await readFile(join(dir, fallback), "utf8")).toBe("replacement");
+	});
+
+	it.each(["queue wait", "custom lookup"])("blocks a fallback edit revoked during the %s", async (when) => {
+		const dir = await createTempDir();
+		const written = "meeting\u3000notes.md";
+		const target = join(dir, "meeting notes.md");
+		await writeFile(target, "before");
+		const held = createDeferred();
+		const first = withFileMutationQueue(target, () => held.promise);
+		const calls: string[] = [];
+		let revoked = false;
+		const guard = () => {
+			calls.push("guard");
+			if (revoked) throw new Error("revoked");
+		};
+		const tool = createEditTool(dir, {
+			operations: {
+				access: async (path) => {
+					calls.push(path);
+					await access(path);
+					if (when === "custom lookup") revoked = true;
+				},
+				readFile: async (path) => {
+					calls.push("read");
+					return readFile(path);
+				},
+				writeFile,
+			},
+		});
+		const edit = mutationGuard.run(guard, () =>
+			tool.execute("call-1", { path: written, edits: [{ oldText: "before", newText: "after" }] }),
+		);
+
+		// This disjoint registration runs after the edit has reserved its place behind the held fallback.
+		await withFileMutationQueue(join(dir, "other.md"), async () => {
+			calls.push("waiting");
+			if (when === "queue wait") revoked = true;
+		});
+		held.resolve();
+		await first;
+		await expect(edit).rejects.toThrow("revoked");
+		expect(calls).toEqual(["waiting", join(dir, written), target, "read", "guard"]);
+		expect(await readFile(target, "utf8")).toBe("before");
 	});
 
 	it("keeps write queue locked while an aborted write is still in flight", async () => {

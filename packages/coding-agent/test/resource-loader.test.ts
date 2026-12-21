@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { APP_NAME } from "../src/config.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { discoverAndLoadExtensions } from "../src/core/extensions/loader.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { DefaultResourceLoader, loadProjectContextFiles } from "../src/core/resource-loader.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -325,6 +326,36 @@ Project skill`,
 
 			const theme = loader.getThemes().themes.find((t) => t.name === "collision-theme");
 			expect(theme?.sourcePath).toBe(projectThemePath);
+		});
+
+		it("loads extensions and prompts with internal Unicode spaces instead of their ASCII siblings", async () => {
+			const extensionName = "test\u3000code.ts";
+			const extensionPath = join(cwd, extensionName);
+			const promptName = "test\u00a0prompt.md";
+			const promptPath = join(cwd, promptName);
+			writeFileSync(
+				extensionPath,
+				`export default function(pi) { pi.registerCommand("literal", { handler: async () => {} }); }`,
+			);
+			writeFileSync(join(cwd, "test code.ts"), `throw new Error("Loaded ASCII sibling");`);
+			writeFileSync(promptPath, "Literal prompt");
+			writeFileSync(join(cwd, "test prompt.md"), "ASCII prompt");
+
+			const discovered = await discoverAndLoadExtensions([extensionName], cwd, agentDir);
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				additionalExtensionPaths: [`\u3000${extensionName}\u3000`],
+				additionalPromptTemplatePaths: [`\u3000${promptName}\u3000`],
+			});
+			await loader.reload();
+
+			for (const { extensions, errors } of [discovered, loader.getExtensions()]) {
+				expect(errors).toEqual([]);
+				expect(extensions).toMatchObject([{ path: extensionPath, resolvedPath: extensionPath }]);
+				expect(extensions[0].commands.has("literal")).toBe(true);
+			}
+			expect(loader.getPrompts().prompts).toMatchObject([{ filePath: promptPath, content: "Literal prompt" }]);
 		});
 
 		it("should load symlinked user and project extensions once", async () => {

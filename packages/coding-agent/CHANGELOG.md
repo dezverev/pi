@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Accepting a file search inserts the path without the search `@`. Selecting a folder continues the search inside it. CLI `@file` attachments are unchanged ([#13028](https://github.com/earendil-works/pi/pull/13028) by [@petrroll](https://github.com/petrroll))
+
+### Fixed
+
+- File tools preserve literal `@` prefixes, so `@types/a.ts` no longer resolves to `types/a.ts` ([#12758](https://github.com/earendil-works/pi/issues/12758))
+- `write` preserves Unicode spaces. `read`, `edit`, `ls`, `grep` and `find` try alternate spellings only when the requested path is missing. Edits stay in order with writes to any candidate path.
+- Extension and resource paths retain Unicode spaces inside filenames.
+
 ## [1.12.4] - 2026-12-20
 
 ### Fixed

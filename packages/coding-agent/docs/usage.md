@@ -12,11 +12,17 @@ The transcript shows your prompts, Pi's responses, tool calls, results, and erro
 
 Type a request and press `Enter` to send it. Use `Shift+Enter` to add a line, or press `Ctrl+G` to work on a longer prompt in your configured external editor.
 
-To include files or images:
+To mention a file or include an image:
 
-- Type `@` to search for a file and add it to your prompt.
+- Type `@` to search for a file. Selecting a result inserts its plain path, not its contents. Select a folder to keep searching inside it.
 - Press `Tab` to complete a path.
 - Paste an image or drag it into a compatible terminal.
+
+Pi removes the search `@` only when you accept a result. It keeps any `@` in the filename. If you dismiss the search, your text stays unchanged.
+
+On the command line, `pi @file` attaches the file instead. Use `pi @@types/a.ts` to attach `@types/a.ts`.
+
+File tools use the path as written, including a leading `@` and Unicode spaces. Only if the path is missing do `read`, `edit`, `ls`, `grep`, and `find` try other spellings of spaces, accents, or apostrophes. `write` never tries another spelling.
 
 ## Follow Pi's work
 

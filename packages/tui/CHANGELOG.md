@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AutocompleteItem.trigger` marks a prefix that opens completion but should not appear in the accepted text. File search uses it to remove the search `@` while keeping literal `@` characters in filenames ([#13028](https://github.com/earendil-works/pi/pull/13028) by [@petrroll](https://github.com/petrroll))
+
+### Fixed
+
+- Accepting a suggestion while a new list is loading no longer replaces the wrong text. Completion state is cleared when a draft is reset or replaced.
+
 ## [1.12.4] - 2026-12-20
 
 ### Fixed

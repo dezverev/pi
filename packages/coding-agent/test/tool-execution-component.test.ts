@@ -1,11 +1,16 @@
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { resetCapabilitiesCache, setCapabilities, Text, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, onTestFinished, test, vi } from "vitest";
 
 import { getReadmePath } from "../src/config.ts";
 import type { ToolDefinition } from "../src/core/extensions/types.ts";
 import { type BashOperations, createBashToolDefinition } from "../src/core/tools/bash.ts";
+import { createEditTool, createEditToolDefinition } from "../src/core/tools/edit.ts";
+import * as editDiff from "../src/core/tools/edit-diff.ts";
 import { createReadTool, createReadToolDefinition } from "../src/core/tools/read.ts";
 import { withBuiltInRenderers } from "../src/core/tools/renderers/index.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
@@ -173,6 +178,82 @@ describe("ToolExecutionComponent parity", () => {
 		expect(rendered).toContain("edit");
 		expect(rendered).toContain("README.md");
 		expect(rendered).not.toContain(":1");
+	});
+
+	test.each([
+		["O'Brien.md", "O\u2019Brien.md"],
+		["O\u2019Brien.md", "O'Brien.md"],
+	])("updates the edit header and link from %s to %s even with the same diff", async (preview, settled) => {
+		setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+		const dir = await mkdtemp(join(tmpdir(), "pi-edit-render-"));
+		onTestFinished(() => rm(dir, { recursive: true, force: true }));
+		await writeFile(join(dir, preview), "before\n");
+		const args = { path: "O'Brien.md", edits: [{ oldText: "before", newText: "after" }] };
+		const component = new ToolExecutionComponent(
+			"edit",
+			"tool-edit",
+			args,
+			{},
+			createEditToolDefinition(dir),
+			createFakeTui(),
+			dir,
+		);
+		const expectTarget = (name: string) => {
+			const rendered = component.render(120).join("\n");
+			const text = stripAnsi(rendered);
+			expect(text).toContain(`edit ${name}`);
+			expect(rendered).toContain(`\x1b]8;;${pathToFileURL(join(dir, name)).href}\x1b\\`);
+			expect(text.match(/\+1 after/g)).toHaveLength(1);
+			expect(text).not.toContain("Successfully replaced");
+		};
+		component.setArgsComplete();
+		await vi.waitFor(() => expectTarget(preview));
+
+		// Only the spelling changes between local preview and queued execution.
+		await rename(join(dir, preview), join(dir, settled));
+		const result = await createEditTool(dir).execute("tool-edit", args);
+		component.updateResult({ ...result, isError: false });
+		expectTarget(settled);
+	});
+
+	test.each([
+		[false, false],
+		[true, false],
+		[true, true],
+	])("settled edit supersedes the preview (error: %s, preview already rendered: %s)", async (isError, rendered) => {
+		const late = Promise.resolve({ diff: "+1 preview", firstChangedLine: 1, selectedPath: "O\u2019Brien.md" });
+		const preview = vi.spyOn(editDiff, "computeEditsDiff").mockReturnValueOnce(late);
+		onTestFinished(() => preview.mockRestore());
+		const component = new ToolExecutionComponent(
+			"edit",
+			"tool-edit-late",
+			{ file_path: "O'Brien.md", oldText: "before", newText: "after" },
+			{},
+			createEditToolDefinition(process.cwd()),
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.setArgsComplete();
+		expect(preview).toHaveBeenCalledOnce();
+		if (rendered) {
+			await late;
+			expect(stripAnsi(component.render(120).join("\n"))).toContain("edit O\u2019Brien.md");
+		}
+		component.updateResult(
+			isError
+				? { content: [{ type: "text", text: "edit failed" }], isError }
+				: { content: [], details: { diff: "+1 final", firstChangedLine: 1 }, isError },
+		);
+		const settled = component.render(120);
+		const text = stripAnsi(settled.join("\n"));
+		expect(text).toContain("edit O'Brien.md");
+		expect(text).toContain(isError ? "edit failed" : "+1 final");
+		expect(text).not.toContain("+1 preview");
+
+		const invalidate = vi.spyOn(component, "invalidate");
+		await late;
+		expect(invalidate).not.toHaveBeenCalled();
+		expect(component.render(120)).toEqual(settled);
 	});
 
 	test("preserves legacy file_path rendering compatibility for built-in tools", () => {

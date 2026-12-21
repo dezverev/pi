@@ -80,8 +80,14 @@ function getRenderablePreviewInput(args: RenderableEditArgs | undefined): { path
 
 	return null;
 }
-function formatEditCall(args: RenderableEditArgs | undefined, theme: Theme, cwd: string): string {
-	const pathDisplay = renderToolPath(str(args?.file_path ?? args?.path), theme, cwd);
+function formatEditCall(
+	args: RenderableEditArgs | undefined,
+	preview: EditPreview | undefined,
+	theme: Theme,
+	cwd: string,
+): string {
+	const selectedPath = preview && !("error" in preview) ? preview.selectedPath : undefined;
+	const pathDisplay = renderToolPath(str(selectedPath ?? args?.file_path ?? args?.path), theme, cwd);
 	return `${theme.fg("toolTitle", theme.bold("edit"))} ${pathDisplay}`;
 }
 function formatEditResult(
@@ -91,7 +97,7 @@ function formatEditResult(
 	theme: Theme,
 	isError: boolean,
 ): string | undefined {
-	const rawPath = str(args?.file_path ?? args?.path);
+	const rawPath = str(result.details?.selectedPath ?? args?.file_path ?? args?.path);
 	const previewDiff = preview && !("error" in preview) ? preview.diff : undefined;
 	const previewError = preview && "error" in preview ? preview.error : undefined;
 	if (isError) {
@@ -138,7 +144,7 @@ function buildEditCallComponent(
 	component.setBgFn(getEditHeaderBg(component.preview, component.settledError, theme));
 	component.setPaddingX(outputPad);
 	component.clear();
-	component.addChild(new Text(formatEditCall(args, theme, cwd), 0, 0));
+	component.addChild(new Text(formatEditCall(args, component.preview, theme, cwd), 0, 0));
 
 	if (!component.preview) {
 		return component;
@@ -163,7 +169,9 @@ function setEditPreview(
 			: "error" in current !== "error" in preview) ||
 		(!("error" in current) &&
 			!("error" in preview) &&
-			(current.diff !== preview.diff || current.firstChangedLine !== preview.firstChangedLine));
+			(current.diff !== preview.diff ||
+				current.firstChangedLine !== preview.firstChangedLine ||
+				current.selectedPath !== preview.selectedPath));
 	component.preview = preview;
 	component.previewArgsKey = argsKey;
 	component.previewPending = false;
@@ -183,11 +191,14 @@ export const editRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rende
 			component.settledError = false;
 		}
 
-		if (context.argsComplete && previewInput && !component.preview && !component.previewPending) {
+		if (!context.isPartial) {
+			// The settled result owns the call box, even if a local preview is still in flight.
+			component.previewPending = false;
+		} else if (context.argsComplete && previewInput && !component.preview && !component.previewPending) {
 			component.previewPending = true;
 			const requestKey = argsKey;
 			void computeEditsDiff(previewInput.path, previewInput.edits, context.cwd).then((preview) => {
-				if (component.previewArgsKey === requestKey) {
+				if (component.previewPending && component.previewArgsKey === requestKey) {
 					setEditPreview(component, preview, requestKey);
 					context.invalidate();
 				}
@@ -210,11 +221,20 @@ export const editRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rende
 		const resultDiff = !context.isError ? typedResult.details?.diff : undefined;
 		let changed = false;
 		if (callComponent) {
+			// A failed execution may have selected a different spelling from the speculative preview.
+			if (context.isError && callComponent.preview) {
+				callComponent.preview = undefined;
+				changed = true;
+			}
 			if (typeof resultDiff === "string") {
 				changed =
 					setEditPreview(
 						callComponent,
-						{ diff: resultDiff, firstChangedLine: typedResult.details?.firstChangedLine },
+						{
+							diff: resultDiff,
+							firstChangedLine: typedResult.details?.firstChangedLine,
+							selectedPath: typedResult.details?.selectedPath,
+						},
 						argsKey,
 					) || changed;
 			}

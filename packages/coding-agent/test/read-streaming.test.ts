@@ -1,13 +1,15 @@
 import { execFileSync } from "child_process";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import type * as fsPromises from "fs/promises";
 import { tmpdir } from "os";
-import { join, resolve } from "path";
+import { dirname, join, resolve } from "path";
 import { pathToFileURL } from "url";
 import type * as util from "util";
-import { afterAll, describe, expect, it, vi } from "vitest";
-import { createReadToolDefinition, type ReadOperations } from "../src/core/tools/read.ts";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ExtensionToolContext } from "../src/core/extensions/types.ts";
+import { createReadTool, createReadToolDefinition, type ReadOperations } from "../src/core/tools/read.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "../src/core/tools/truncate.ts";
+import { createWriteTool } from "../src/core/tools/write.ts";
 
 // Runs when the read tool decodes a chunk: the file is open and partly read, so a test can change it mid-read.
 const decodeHook = vi.hoisted(() => ({ run: undefined as (() => void) | undefined }));
@@ -86,7 +88,8 @@ function referenceRead(
 
 type ReadOutcome = { text: string; details: unknown } | { error: string };
 
-const FILE_PATH = join(tmpdir(), "pi-read-streaming-test-missing", "file.txt");
+// Keep the virtual stream's reference hint independent of shell quoting in the host's temp path.
+const FILE_PATH = "pi-read-streaming-test-missing/file.txt";
 
 function referenceOutcome(text: string, offset: number | undefined, limit: number | undefined): ReadOutcome {
 	try {
@@ -154,6 +157,171 @@ const TEXT_CASES: Record<string, string> = {
 	"exactly 50KB, an empty line and more": `${FIFTY_KB_OF_LINES}\n\nmore`,
 	"multi-byte characters over 50KB": lines(700, (i) => `${i} ${"€😀".repeat(13)}`),
 };
+
+describe("read and write paths", () => {
+	let dir: string;
+
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "pi-read-path-"));
+	});
+	afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+	// #12758: tool arguments are paths, not CLI attachments.
+	it.each([
+		["@types/a.ts", "types/a.ts"],
+		["会議\u3000メモ.md", "会議 メモ.md"],
+		["my\u00A0notes.md", "my notes.md"],
+		["10 AM.txt", "10\u202FAM.txt"],
+		["Capture d'écran.txt", "Capture d’écran.txt"],
+	])("writes and reads %s without touching %s", async (path, sibling) => {
+		const other = join(dir, sibling);
+		mkdirSync(dirname(other), { recursive: true });
+		writeFileSync(other, "sibling");
+		const read = createReadTool(dir);
+		if (path.startsWith("@")) {
+			await expect(read.execute("missing", { path })).rejects.toMatchObject({ code: "ENOENT" });
+		} else {
+			expect((await read.execute("fallback", { path })).content).toEqual([{ type: "text", text: "sibling" }]);
+		}
+		await createWriteTool(dir).execute("write", { path, content: "literal" });
+		expect(readFileSync(join(dir, path), "utf8")).toBe("literal");
+		expect(readFileSync(other, "utf8")).toBe("sibling");
+		expect((await read.execute("read", { path })).content).toEqual([{ type: "text", text: "literal" }]);
+	});
+
+	it("reads a macOS screenshot through a file URL but writes only the requested spelling", async () => {
+		const sibling = join(dir, "100%#10\u202FAM.txt");
+		const plain = join(dir, "100%#10 AM.txt");
+		const path = pathToFileURL(plain).href;
+		writeFileSync(sibling, "shot");
+		const result = await createReadTool(dir).execute("read", { path });
+		expect(result.content).toEqual([{ type: "text", text: "shot" }]);
+		await createWriteTool(dir).execute("write", { path, content: "new" });
+		expect(readFileSync(plain, "utf8")).toBe("new");
+		expect(readFileSync(sibling, "utf8")).toBe("shot");
+	});
+
+	it("does not read a sibling when the exact entry is a dangling link or directory", async () => {
+		const read = createReadTool(dir);
+		writeFileSync(join(dir, "my file"), "sibling");
+		const path = "my\u00A0file";
+		symlinkSync("missing", join(dir, path));
+		await expect(read.execute("link", { path })).rejects.toMatchObject({ code: "ENOENT" });
+		rmSync(join(dir, path));
+		mkdirSync(join(dir, path));
+		await expect(read.execute("dir", { path })).rejects.toMatchObject({ code: "EISDIR" });
+	});
+
+	it.each([
+		["long\u00A0line", "long line", "'long line'"],
+		["a'b'\u3000$(date);$x&[1]", "a'b' $(date);$x&[1]", "'a'\\''b'\\'' $(date);$x&[1]'"],
+		["-", "-", "./-"],
+		["-n", "-n", "./-n"],
+		["-long\u00A0line", "-long line", "'./-long line'"],
+	])(
+		"names the selected file as one sed operand in the oversized-line hint for %s",
+		async (path, selected, operand) => {
+			const text = "a".repeat(DEFAULT_MAX_BYTES + 1);
+			writeFileSync(join(dir, selected), text);
+			const result = await outcome(() => createReadTool(dir).execute("read", { path }));
+			expect(result).toEqual(referenceRead(text, operand, undefined, undefined));
+		},
+	);
+
+	it("uses the decoded, selected filesystem path in an oversized-line hint for a file URL", async () => {
+		const selected = join(dir, "100%#long line");
+		const path = pathToFileURL(join(dir, "100%#long\u00A0line")).href;
+		const text = `short\n${"a".repeat(DEFAULT_MAX_BYTES + 1)}`;
+		writeFileSync(selected, text);
+		const result = await outcome(() => createReadTool(dir).execute("read", { path, offset: 2 }));
+		expect(result).toEqual(referenceRead(text, `'${selected.replaceAll("'", "'\\''")}'`, 2, undefined));
+	});
+
+	it("asks the custom store as a method, once per spelling, even when the exact file exists locally", async () => {
+		const path = "@my\u00A0notes.md";
+		writeFileSync(join(dir, path), "local");
+		const operations = {
+			file: join(dir, "@my notes.md"),
+			asked: [] as string[],
+			async access(candidate: string) {
+				this.asked.push(candidate);
+				if (candidate !== this.file) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+			},
+			readFile: vi.fn(async () => Buffer.from("remote")),
+		};
+		const read = createReadTool(dir, { operations });
+		const result = await read.execute("read", { path });
+		expect(result.content).toEqual([{ type: "text", text: "remote" }]);
+		expect(operations.asked).toEqual([join(dir, path), operations.file]);
+		expect(operations.readFile).toHaveBeenCalledExactlyOnceWith(operations.file);
+		operations.asked.length = 0;
+		await read.execute("single", { path: "@my notes.md" });
+		expect(operations.asked).toEqual([operations.file]);
+	});
+
+	it.each(["EACCES", "ENOTDIR", "EIO", undefined])("does not retry a custom access error (%s)", async (code) => {
+		const error = Object.assign(new Error("unavailable"), { code });
+		const access = vi.fn<ReadOperations["access"]>().mockRejectedValue(error);
+		const readFile = vi.fn<ReadOperations["readFile"]>();
+		const read = createReadTool(dir, { operations: { access, readFile } });
+		const path = "my\u00A0notes.md";
+		await expect(read.execute("read", { path })).rejects.toBe(error);
+		expect(access).toHaveBeenCalledExactlyOnceWith(join(dir, path));
+		expect(readFile).not.toHaveBeenCalled();
+	});
+
+	it.each(["before access", "during a miss", "during MIME detection"])("stops work when aborted %s", async (when) => {
+		const controller = new AbortController();
+		const access = vi.fn(async () => {
+			if (when === "during a miss") {
+				controller.abort();
+				throw Object.assign(new Error("missing"), { code: "ENOENT" });
+			}
+		});
+		const detectImageMimeType = vi.fn(async () => {
+			controller.abort();
+			return undefined;
+		});
+		const readFile = vi.fn<ReadOperations["readFile"]>();
+		const read = createReadTool(dir, { operations: { access, detectImageMimeType, readFile } });
+		const path = when === "before access" ? "plain.md" : "my\u00A0notes.md";
+		const result = read.execute("read", { path }, controller.signal);
+		if (when === "before access") controller.abort();
+		await expect(result).rejects.toThrow("Operation aborted");
+		// Abort rejects the tool immediately. Let the outstanding lookup finish before checking for extra work.
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(access).toHaveBeenCalledTimes(when === "before access" ? 0 : 1);
+		expect(detectImageMimeType).toHaveBeenCalledTimes(when === "during MIME detection" ? 1 : 0);
+		expect(readFile).not.toHaveBeenCalled();
+	});
+
+	it("keeps text-only restrictions and non-vision notes after fallback", async () => {
+		writeFileSync(join(dir, "binary file"), "a\0b");
+		await expect(
+			createReadTool(dir, { textOnly: true }).execute("binary", { path: "binary\u00A0file" }),
+		).rejects.toThrow("Binary reading is disabled.");
+		const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
+		const operations: ReadOperations = {
+			async access(candidate) {
+				if (candidate !== join(dir, "my image.png")) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+			},
+			detectImageMimeType: async () => "image/png",
+			readFile: vi.fn(async () => Buffer.from(png, "base64")),
+		};
+		const path = "my\u3000image.png";
+		const restricted = createReadTool(dir, { operations, textOnly: true });
+		await expect(restricted.execute("image", { path })).rejects.toThrow("Image reading is disabled.");
+		expect(operations.readFile).not.toHaveBeenCalled();
+		const read = createReadToolDefinition(tmpdir(), { operations, autoResizeImages: false });
+		const ctx = { cwd: dir, model: { input: ["text"] } } as ExtensionToolContext;
+		const result = await read.execute("image", { path }, undefined, undefined, ctx);
+		expect(result.content[0]).toMatchObject({
+			text: expect.stringContaining("Current model does not support images"),
+		});
+		expect(result.content[1]).toEqual({ type: "image", data: png, mimeType: "image/png" });
+		expect(operations.readFile).toHaveBeenCalledExactlyOnceWith(join(dir, "my image.png"));
+	});
+});
 
 describe("read tool streaming", () => {
 	const tempDir = mkdtempSync(join(tmpdir(), "pi-read-streaming-"));

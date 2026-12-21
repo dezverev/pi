@@ -713,8 +713,10 @@ editor.setAutocompleteProvider(provider);
 **Features:**
 - Type `/` to see slash commands
 - Press `Tab` for file path completion
-- Works with `~/`, `./`, `../`, and `@` prefix
-- Filters to attachable files for `@` prefix
+- Works with `~/`, `./`, and `../`
+- Type `@` for fuzzy file search (pass the `fd` executable as the third constructor argument). Selecting a directory continues the search inside it.
+
+Search items set `trigger: "@"`. `Editor` removes only that prefix when you accept an item, so `@@types/a.ts` inserts `@types/a.ts`. While you continue the path, the provider still sees the search `@`. Keep `AutocompleteItem.trigger` when wrapping items, or the editor will insert the prefix too.
 
 ## Key Detection
 

@@ -2221,7 +2221,7 @@ Use `promptGuidelines` to add tool-specific bullets to the `<rules>` section of 
 
 **Important:** `promptGuidelines` bullets are appended flat to the `<rules>` section with no tool name prefix or grouping. Each guideline must name the tool it refers to — avoid "Use this tool when..." because the LLM cannot tell which tool "this" means. Write "Use my_tool when..." instead.
 
-Note: Some models include the @ prefix in tool path arguments. Built-in tools strip a leading @ before resolving paths. If your custom tool accepts a path, normalize a leading @ as well.
+Treat tool paths literally. Keep leading `@` characters and Unicode spaces: `@types/a.ts` and `types/a.ts` are different paths. Interactive file search inserts a plain path. Only the CLI treats `@file` as an attachment (`@@types/a.ts` attaches `@types/a.ts`).
 
 If your custom tool mutates files, use `withFileMutationQueue()` so it participates in the same per-file queue as built-in `edit` and `write`. This matters because tool calls run in parallel by default. Without the queue, two tools can read the same old file contents, compute different updates, and then whichever write lands last overwrites the other.
 
@@ -2449,6 +2449,16 @@ pi.registerTool({
 ```
 
 `ReadOperations.createReadStream` is optional. When it returns the file as an async iterable of chunks (a Node `Readable` works), `read` keeps only the lines it shows in memory, so large files can be read with `offset`/`limit`; without it, `read` loads the whole file through `readFile`.
+
+**Path lookup:** `read`, `edit`, `ls`, `grep`, and `find` try the exact spelling first. Only if it is missing do they try macOS screenshot spaces (U+202F), decomposed accents, and curly apostrophes, then repeat with Unicode spaces replaced by plain spaces. `write` never tries another spelling. Local lookup uses `lstat`, so even a directory or dangling symlink stops the search.
+
+Custom operations must distinguish missing paths from other failures:
+
+- `ls` and `find`: return `false` from `exists` only for a missing path.
+- `read` and `edit`: reject `access` with `error.code === "ENOENT"` for a missing path.
+- `grep`: reject `isDirectory` with `ENOENT` for a missing path. Returning `false` means the path exists but is not a directory.
+
+Any other error, including `EACCES` or `ENOTDIR`, stops lookup at that spelling. The SSH example's `test -r` cannot distinguish missing files from unreadable ones, so it reports neither as `ENOENT` and never tries another spelling.
 
 The `create*ToolDefinition()` factories, such as `createReadToolDefinition()`, return complete tool definitions, including the built-in prompt snippet and guidelines, for the same purpose. Rendering does not need copying: a tool registered under a built-in name inherits the built-in renderer for each slot it leaves out (see [Overriding Built-in Tools](#overriding-built-in-tools)).
 
@@ -3044,6 +3054,10 @@ Typical pattern:
 - return your own suggestions when your extension-specific syntax matches
 - otherwise delegate to `current.getSuggestions(...)`
 - delegate `applyCompletion(...)` unless you need custom insertion behavior
+
+The optional `AutocompleteItem.trigger` marks the prefix of `value` that opened completion. The editor removes only that prefix on acceptance. A file item with `value: "@src/"` and `trigger: "@"` inserts `src/`. Preserve `trigger` when wrapping items (`{ ...item, label }`), or the `@` stays in the prompt.
+
+While the cursor stays in the completed path, the editor restores the trigger in the `lines` passed to `getSuggestions`, `applyCompletion`, and `shouldTriggerFileCompletion`. This lets search continue inside a selected directory. In `applyCompletion`, replace only the `prefix` before the cursor and keep the rest of the line intact.
 
 ```typescript
 pi.on("session_start", (_event, ctx) => {
