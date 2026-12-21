@@ -53,7 +53,9 @@ class RadiusLoginMenuComponent extends ExtensionSelectorComponent {
 		if (this.animating) {
 			const shimmer = radiusShimmer(text, performance.now() - this.animationStart);
 			const animatedLine = theme.fg("accent", "→ ") + shimmer + label.slice(text.length);
-			lines[index] = new Text(animatedLine, 1, 0).render(width)[0] ?? "";
+			const animated = lines.slice();
+			animated[index] = new Text(animatedLine, 1, 0).render(width)[0] ?? "";
+			return animated;
 		}
 		return lines;
 	}

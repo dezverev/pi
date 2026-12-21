@@ -2,7 +2,14 @@ import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { resetCapabilitiesCache, setCapabilities, Text, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import {
+	type Container,
+	resetCapabilitiesCache,
+	setCapabilities,
+	Text,
+	type TUI,
+	type TuiMouseEvent,
+} from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeAll, describe, expect, onTestFinished, test, vi } from "vitest";
 
@@ -133,6 +140,108 @@ describe("ToolExecutionComponent parity", () => {
 		expect(component.render(120)).toEqual([]);
 	});
 
+	// #13060: the shell can reuse its framed rows, but the child still renders every frame.
+	test("reuses unchanged self-rendered rows and tracks live content and mouse geometry", () => {
+		const rows = ["pending"];
+		const render = vi.fn(() => rows);
+		const handleMouse = vi.fn((_event: TuiMouseEvent) => ({ handled: true }));
+		const component = new ToolExecutionComponent(
+			"tool",
+			"tool-live-self",
+			{},
+			{},
+			{ renderShell: "self", renderCall: () => ({ render, handleMouse, invalidate: () => {} }) },
+			createFakeTui(),
+			process.cwd(),
+		);
+		const first = component.render(120);
+		expect(component.render(120)).toBe(first);
+		expect(render).toHaveBeenCalledTimes(2);
+
+		rows[0] = "done";
+		const changed = component.render(120);
+		expect(changed).not.toBe(first);
+		expect(changed).toEqual(["", "done"]);
+		expect(first).toEqual(["", "pending"]);
+
+		rows.push("detail");
+		const taller = component.render(120);
+		expect(taller).toEqual(["", "done", "detail"]);
+		expect(component.render(120)).toBe(taller);
+		const click: TuiMouseEvent = {
+			type: "click",
+			button: "left",
+			x: 0,
+			y: 2,
+			screenX: 0,
+			screenY: 2,
+			width: 120,
+			height: taller.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+			clickCount: 1,
+		};
+		expect(component.handleMouse({ ...click, y: 0 })).toBeUndefined();
+		expect(component.handleMouse(click)?.handled).toBe(true);
+		expect(handleMouse).toHaveBeenCalledWith(expect.objectContaining({ y: 1, height: 2 }));
+
+		const resized = component.render(80);
+		expect(resized).not.toBe(taller);
+		expect(resized).toEqual(taller);
+		expect(component.render(80)).toBe(resized);
+	});
+
+	test("drops self-rendered rows on empty, hidden and image frames even if the same source returns", () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		const component = new ToolExecutionComponent(
+			"tool",
+			"tool-self-bypass",
+			{},
+			{},
+			{ renderShell: "self" },
+			createFakeTui(),
+			process.cwd(),
+		);
+		// Hold the joined source stable so a new Container snapshot cannot mask a retained shell cache.
+		const shell = component as unknown as { selfRenderContainer: Container; hideComponent: boolean };
+		const source = ["call"];
+		const render = vi.spyOn(shell.selfRenderContainer, "render").mockReturnValue(source);
+		onTestFinished(() => render.mockRestore());
+		const first = component.render(120);
+		expect(component.render(120)).toBe(first);
+		render.mockReturnValueOnce([]);
+		expect(component.render(120)).toEqual([]);
+		const afterEmpty = component.render(120);
+		expect(afterEmpty).not.toBe(first);
+		expect(afterEmpty).toEqual(["", "call"]);
+
+		shell.hideComponent = true;
+		expect(component.render(120)).toEqual([]);
+		shell.hideComponent = false;
+		const afterHidden = component.render(120);
+		expect(afterHidden).not.toBe(afterEmpty);
+		expect(afterHidden).toEqual(first);
+
+		const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+		component.updateResult({ content: [{ type: "image", data, mimeType: "image/png" }], isError: false });
+		const image = component.render(120);
+		expect(image.slice(0, 3)).toEqual(["", "call", ""]);
+		expect(image[3]).toContain(`;${data}`);
+		expect(component.render(120)).not.toBe(image);
+		component.setShowImages(false);
+		const afterImage = component.render(120);
+		expect(afterImage).not.toBe(afterHidden);
+		expect(afterImage).toEqual(first);
+		expect(component.render(120)).toBe(afterImage);
+
+		component.setShowImages(true);
+		render.mockReturnValueOnce([]);
+		const imageOnly = component.render(120);
+		expect(imageOnly[0]).toBe("");
+		expect(imageOnly[1]).toContain(`;${data}`);
+	});
+
 	// Issue #8036: a wrapped edit diff can exceed V8's function argument limit.
 	test("keeps every row of a large self-rendered result in order after the spacer and call", () => {
 		const resultLines = Array.from({ length: 200_000 }, (_, index) => `line-${index}`);
@@ -157,6 +266,7 @@ describe("ToolExecutionComponent parity", () => {
 		expect(lines).toHaveLength(resultLines.length + 2);
 		expect(lines.slice(0, 2)).toEqual(["", "call"]);
 		expect(resultLines.findIndex((line, index) => lines[index + 2] !== line)).toBe(-1);
+		expect(component.render(120)).toBe(lines);
 	});
 
 	test("uses built-in rendering for built-in overrides without custom renderers", () => {

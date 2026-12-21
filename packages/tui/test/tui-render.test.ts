@@ -2,10 +2,12 @@ import assert from "node:assert";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { performance } from "node:perf_hooks";
+import { describe, it, type TestContext } from "node:test";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Image } from "../src/components/image.ts";
 import { Input } from "../src/components/input.ts";
+import { ScrollView } from "../src/components/scroll-view.ts";
 import type { Terminal } from "../src/terminal.ts";
 import {
 	deleteKittyImage,
@@ -15,8 +17,9 @@ import {
 	setCellDimensions,
 } from "../src/terminal-image.ts";
 import { type Component, CURSOR_MARKER, renderFakeCursor, type TUI } from "../src/tui.ts";
+import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
-import { sliceByColumn } from "../src/utils.ts";
+import { sliceByColumn, stripTerminalSequences } from "../src/utils.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 class TestComponent implements Component {
@@ -116,6 +119,55 @@ function getCellItalic(terminal: VirtualTerminal, row: number, col: number): num
 	return cell.isItalic();
 }
 
+class TimedComponent extends InputComponent {
+	costMs = 0;
+	workMs = 0;
+	onRender: (() => void) | undefined;
+
+	override render(width: number): string[] {
+		this.workMs += this.costMs;
+		this.onRender?.();
+		return super.render(width);
+	}
+}
+
+function nextTick(): Promise<void> {
+	return new Promise((resolve) => process.nextTick(resolve));
+}
+
+function startTimedTui<T extends TUI>(
+	t: TestContext,
+	Screen: new (terminal: Terminal) => T,
+	costs = [40, 40, 40, 40, 0],
+) {
+	const terminal = new VirtualTerminal(80, 10);
+	const tui = new Screen(terminal);
+	const component = new TimedComponent();
+	component.lines = Array.from({ length: 30 }, (_, i) => `Line ${i}`);
+	// Advance idle time with the fake timers and charge synchronous render work without firing nested timers.
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	t.mock.method(performance, "now", () => Date.now() + component.workMs);
+	tui.addChild(component);
+	tui.setFocus(component);
+	tui.start();
+	t.after(() => tui.stop({ preserveScreen: true }));
+	for (const cost of costs) {
+		component.costMs = cost;
+		tui.renderNow();
+	}
+	component.costMs = 0;
+
+	async function expectFrameAfter(delay: number): Promise<void> {
+		const before = component.renderCount;
+		await nextTick();
+		t.mock.timers.tick(delay - 1);
+		assert.strictEqual(component.renderCount, before, `rendered before ${delay} ms`);
+		t.mock.timers.tick(1);
+		assert.strictEqual(component.renderCount, before + 1, `expected one render after ${delay} ms`);
+	}
+	return { tui, terminal, component, expectFrameAfter };
+}
+
 describe("TUI render scheduling", () => {
 	it("renders keyboard input without waiting for a throttled frame", async () => {
 		const terminal = new VirtualTerminal(40, 10);
@@ -139,6 +191,151 @@ describe("TUI render scheduling", () => {
 		assert.strictEqual(component.renderCount, renderCountBeforeInput + 1);
 		assert.deepStrictEqual(component.lines, ["typed"]);
 		tui.stop();
+	});
+
+	for (const Screen of [TuiMainScreen, TuiAltScreen]) {
+		it(`paces ${Screen.name} from the last start using only the last five content costs`, async (t) => {
+			const costs = [80, 80, 80, 80, 80, 2, 22, 160, 40, 10];
+			const { tui, expectFrameAfter } = startTimedTui<TUI>(t, Screen, costs);
+			tui.requestRender();
+			tui.requestRender();
+			await expectFrameAfter(34); // 2 × 22 ms median minus the 10 ms already spent rendering
+		});
+	}
+
+	it("keeps the 16 ms floor after a single slow outlier", async (t) => {
+		const { tui, expectFrameAfter } = startTimedTui(t, TuiMainScreen, [2, 2, 160, 2, 2]);
+		tui.requestRender();
+		await expectFrameAfter(14);
+	});
+
+	it("caps start-to-start spacing at 100 ms", async (t) => {
+		const { tui, expectFrameAfter } = startTimedTui(t, TuiMainScreen, [60, 60, 60, 60, 60]);
+		tui.requestRender();
+		await expectFrameAfter(40);
+	});
+
+	it("keeps requests made during a frame and paces them with its newly recorded cost", async (t) => {
+		const { tui, component, expectFrameAfter } = startTimedTui(t, TuiMainScreen, [0, 40, 40, 0, 0]);
+		component.costMs = 40;
+		component.onRender = () => {
+			component.onRender = undefined;
+			tui.requestRender();
+			tui.requestRender();
+		};
+		tui.requestRender();
+		await expectFrameAfter(16);
+		component.costMs = 0;
+		await expectFrameAfter(40); // median rose from 0 to 40 ms
+	});
+
+	for (const first of ["content", "view"]) {
+		it(`batches a pending ${first} timer with the other request at view speed and samples it`, async (t) => {
+			const { tui, component, expectFrameAfter } = startTimedTui(t, TuiAltScreen, [40, 40, 40, 0, 0]);
+			component.lines = component.lines.map((line, i) => (i === 19 ? "new content" : line));
+			if (first === "content") tui.requestRender();
+			else tui.scrollBy(-1);
+			await nextTick();
+			t.mock.timers.tick(5);
+			if (first === "content") tui.scrollBy(-1);
+			else tui.requestRender();
+			await expectFrameAfter(11);
+			assert.match(tui.getScreenLines()[0], /new content/);
+
+			// Only a sampled mixed frame can lower the median from 40 ms to 0 ms here.
+			tui.requestRender();
+			await expectFrameAfter(16);
+			t.mock.timers.tick(100);
+			assert.strictEqual(component.renderCount, 7);
+		});
+	}
+
+	it("recomputes fullscreen layout for scroll, scrollbar and selection without sampling view frames", async (t) => {
+		const { tui, terminal, component, expectFrameAfter } = startTimedTui(t, TuiAltScreen);
+		tui.setLayoutRoot(new ScrollView(component, { primary: true, follow: "end", scrollbar: "always" }));
+		tui.setCopyOnSelect(false);
+		tui.renderNow();
+		component.lines = component.lines.map((line, i) => (i === 0 ? "updated" : line));
+		tui.scrollToTop();
+		await expectFrameAfter(16);
+		assert.match(tui.getScreenLines()[0], /updated/);
+		terminal.sendInput("\x1b[<65;2;2M");
+		await expectFrameAfter(16);
+		assert.strictEqual(tui.viewportTop, 1);
+		terminal.sendInput("\x1b[6~");
+		await expectFrameAfter(16);
+		terminal.sendInput("\x1b[<0;80;10M");
+		await expectFrameAfter(16);
+		terminal.sendInput("\x1b[<32;80;1M");
+		await expectFrameAfter(16);
+		assert.strictEqual(tui.viewportTop, 0);
+		terminal.sendInput("\x1b[<0;80;1m");
+		terminal.sendInput("\x1b[<0;1;2M");
+		await expectFrameAfter(16);
+		terminal.sendInput("\x1b[<32;4;2M");
+		await expectFrameAfter(16);
+		assert.ok(tui.hasActiveSelection());
+		terminal.sendInput("\x1b[<0;4;2m");
+		await expectFrameAfter(16);
+		tui.requestRender();
+		await expectFrameAfter(80);
+	});
+
+	it("prioritizes opening, typing in, navigating and closing transcript search", async (t) => {
+		const { tui, terminal, component, expectFrameAfter } = startTimedTui(t, TuiAltScreen);
+		const screenText = () => stripTerminalSequences(tui.getScreenLines().join("\n"));
+		component.lines = ["needle one", "needle two", ...component.lines];
+		tui.scrollToTop();
+		await expectFrameAfter(16);
+		component.costMs = 40;
+		terminal.sendInput("\x1b[102;6u");
+		await expectFrameAfter(16);
+		assert.match(screenText(), /Find in transcript/);
+		component.costMs = 0;
+		terminal.sendInput("needle");
+		await nextTick();
+		assert.match(screenText(), /1\/2/);
+		terminal.sendInput("\r");
+		await expectFrameAfter(16);
+		assert.match(screenText(), /2\/2/);
+		terminal.sendInput("\x1b");
+		await expectFrameAfter(16);
+		assert.strictEqual(tui.getFocusedComponent(), component);
+	});
+
+	it("preempts slow timers for input and force, and consumes queued work synchronously on renderNow", async (t) => {
+		const { tui, terminal, component, expectFrameAfter } = startTimedTui(t, TuiMainScreen);
+		tui.requestRender();
+		await nextTick();
+		terminal.sendInput("typed");
+		await nextTick();
+		assert.strictEqual(component.renderCount, 6);
+		tui.requestRender();
+		await nextTick();
+		tui.requestRender(true);
+		tui.requestRender(true);
+		await nextTick();
+		assert.strictEqual(component.renderCount, 7);
+		tui.requestRender();
+		await expectFrameAfter(16); // both immediate frames counted toward the median
+		tui.requestRender(true);
+		tui.renderNow();
+		assert.strictEqual(component.renderCount, 9);
+		tui.requestRender();
+		await expectFrameAfter(16);
+	});
+
+	it("cancels pending timers and immediate work on stop, including across a restart", async (t) => {
+		const { tui, expectFrameAfter } = startTimedTui(t, TuiAltScreen);
+		tui.scrollToTop();
+		await nextTick();
+		tui.stop({ preserveScreen: true });
+		tui.start();
+		await expectFrameAfter(80);
+		tui.requestRender(true);
+		tui.stop({ preserveScreen: true });
+		tui.start();
+		await expectFrameAfter(80);
 	});
 });
 

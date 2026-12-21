@@ -34,6 +34,8 @@ export class ToolExecutionComponent extends Container {
 	private contentTextRegion: MouseRegion;
 	private selfRenderContainer: Container;
 	private selfRenderHeight = 0;
+	// Reuse the leading spacer and content while the joined rows are unchanged.
+	private selfLines?: { source: string[]; lines: string[] };
 	private callRendererComponent?: Component;
 	private resultRendererComponent?: Component;
 	private rendererState: any = {};
@@ -236,15 +238,19 @@ export class ToolExecutionComponent extends Container {
 	override render(width: number): string[] {
 		if (this.argsPending) this.updateDisplay();
 		if (this.hideComponent) {
+			this.selfLines = undefined;
 			return [];
 		}
 
 		if (this.hasRendererDefinition() && this.getRenderShell() === "self") {
 			const contentLines = this.selfRenderContainer.render(width);
 			this.selfRenderHeight = contentLines.length;
-			if (contentLines.length === 0 && this.imageComponents.length === 0) {
+			const hasImages = this.imageComponents.length > 0;
+			if (contentLines.length === 0 && !hasImages) {
+				this.selfLines = undefined;
 				return [];
 			}
+			if (!hasImages && this.selfLines?.source === contentLines) return this.selfLines.lines;
 
 			const lines: string[] = [];
 			if (contentLines.length > 0) {
@@ -262,6 +268,8 @@ export class ToolExecutionComponent extends Container {
 					lines.push(...imageComponent.render(width));
 				}
 			}
+			// Image rows can change independently of the joined content.
+			this.selfLines = hasImages ? undefined : { source: contentLines, lines };
 			return lines;
 		}
 

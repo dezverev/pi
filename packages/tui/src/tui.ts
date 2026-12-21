@@ -119,7 +119,8 @@ export interface Component {
 	/**
 	 * Render the component to lines for the given viewport width
 	 * @param width - Current viewport width
-	 * @returns Array of strings, each representing a line
+	 * @returns Borrowed lines. Components may reuse this array; copy before modifying it,
+	 * including when decorating the result of super.render().
 	 */
 	render(width: number): string[];
 
@@ -359,12 +360,108 @@ type ActiveOverlayFocusRestoreState = EligibleOverlayFocusRestoreState | Blocked
 type OverlayFocusRestoreState = { status: "inactive" } | ActiveOverlayFocusRestoreState;
 type OverlayFocusRestorePolicy = "clear" | "preserve";
 
+/** @internal Only these render implementations return stable arrays. Overrides may reuse mutable rows. */
+export const stableRenderers = new WeakSet<Component["render"]>();
+
+type ChildLines = {
+	width: number;
+	children: Component[];
+	// Keep the last drawn heights separately: a child can resize its own array between draws.
+	heights: number[];
+	parts: string[][];
+	lines: string[];
+};
+
+function matchesRows(part: string[], lines: string[], start: number): boolean {
+	for (let i = 0; i < part.length; i++) {
+		if (part[i] !== lines[start + i]) return false;
+	}
+	return true;
+}
+
+/** Size the child slots once. Only the prefix verified against this frame's output can be kept. */
+function childLayout(width: number, count: number, previous?: ChildLines, height = 0): ChildLines {
+	return {
+		width,
+		children: previous?.children.slice() ?? new Array<Component>(count),
+		heights: previous?.heights.slice() ?? new Array<number>(count),
+		parts: previous?.parts.slice() ?? new Array<string[]>(count),
+		lines: previous?.lines.slice(0, height) ?? [],
+	};
+}
+
+/** @internal Render every child once. Only join the current parts if the layout or output changed. */
+export function renderChildLines(
+	children: Component[],
+	width: number,
+	previous: ChildLines | undefined,
+	trustJoined = true,
+): ChildLines {
+	const count = children.length;
+	let layout = previous?.width === width && previous.children.length === count ? previous : childLayout(width, count);
+	let height = 0;
+	// As with for-of, a renderer may add or remove a later sibling during this pass.
+	let index = 0;
+	for (; index < children.length; index++) {
+		const child = children[index]!;
+		const part = child.render(width);
+		if (layout === previous) {
+			// Extension components can update an array in place. Compare against the joined
+			// snapshot, not the previous part, which would alias those writes.
+			const stable = trustJoined && part === layout.parts[index] && stableRenderers.has(child.render);
+			if (
+				child === layout.children[index] &&
+				part.length === layout.heights[index] &&
+				(stable || matchesRows(part, layout.lines, height))
+			) {
+				// A new but equal array becomes the candidate for the next identity check.
+				layout.parts[index] = part;
+				height += part.length;
+				continue;
+			}
+			layout = childLayout(width, count, previous, height);
+		}
+		// Capture each changed part before a later child can reuse its buffer.
+		layout.children[index] = child;
+		layout.heights[index] = part.length;
+		layout.parts[index] = part;
+		// A transcript often ends with one large chat container. Copy that tail in one allocation
+		// instead of growing the parent's array thousands of times for each streamed update.
+		if (index === count - 1 && part.length > layout.lines.length && stableRenderers.has(child.render)) {
+			layout.lines = layout.lines.concat(part);
+		} else {
+			for (let row = 0; row < part.length; row++) layout.lines.push(part[row]!);
+		}
+	}
+	if (index < layout.children.length) {
+		if (layout === previous) layout = childLayout(width, index, previous, height);
+		layout.children.length = layout.heights.length = layout.parts.length = index;
+	}
+	// A render override may have appended rows without changing the original prefix.
+	if (layout === previous && layout.lines.length !== height) layout.lines = layout.lines.slice(0, height);
+	return layout;
+}
+
+/** @internal Dispatch against the last draw, even if the live child list has changed since. */
+export function dispatchMouseToChildLines(
+	layout: ChildLines,
+	event: TuiMouseEvent,
+): TuiMouseDispatchResult | undefined {
+	let y = event.y;
+	for (let i = 0; i < layout.children.length; i++) {
+		const height = layout.heights[i]!;
+		if (y < height) return dispatchMouseEvent(layout.children[i]!, { ...event, y, width: layout.width, height });
+		y -= height;
+	}
+	return undefined;
+}
+
 /**
  * Container - a component that contains other components
  */
 export class Container implements Component {
 	children: Component[] = [];
-	private mouseLayout?: { width: number; children: Array<{ component: Component; height: number }> };
+	private childLines?: ChildLines;
 
 	addChild(component: Component): void {
 		this.children.push(component);
@@ -389,40 +486,21 @@ export class Container implements Component {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
 		if (event.y < 0 || event.y >= event.height) return undefined;
-		const mouseChildren =
-			this.mouseLayout?.width === event.width
-				? this.mouseLayout.children
-				: this.children.map((component) => ({ component, height: component.render(event.width).length }));
-		let childY = 0;
-		for (const { component: child, height: childHeight } of mouseChildren) {
-			if (event.y >= childY && event.y < childY + childHeight) {
-				const result = dispatchMouseEvent(child, {
-					...event,
-					y: event.y - childY,
-					height: childHeight,
-				});
-				if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
-				return result;
-			}
-			childY += childHeight;
-		}
-		return undefined;
+		const layout = this.childLines ?? renderChildLines(this.children, event.width, undefined);
+		const result = dispatchMouseToChildLines(layout, event);
+		if (result?.focus && (this as Component).handleInput) return { ...result, focusTarget: this };
+		return result;
 	}
 
 	render(width: number): string[] {
-		const lines: string[] = [];
-		const mouseChildren: Array<{ component: Component; height: number }> = [];
-		for (const child of this.children) {
-			const childLines = child.render(width);
-			mouseChildren.push({ component: child, height: childLines.length });
-			for (const line of childLines) {
-				lines.push(line);
-			}
-		}
-		this.mouseLayout = { width, children: mouseChildren };
-		return lines;
+		// An override may have decorated super.render() in place. Check the joined rows in that case.
+		const trustJoined = this.render === Container.prototype.render;
+		this.childLines = renderChildLines(this.children, width, this.childLines, trustJoined);
+		return this.childLines.lines;
 	}
 }
+
+stableRenderers.add(Container.prototype.render);
 
 /**
  * TUI - Main class for managing terminal UI with differential rendering
@@ -522,11 +600,17 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
 	public onDebug?: () => void;
-	private renderRequested = false;
+	// A single frame may have both priorities: run it at view speed but still measure the content work.
+	private contentRequested = false;
+	private viewRequested = false;
 	private immediateRenderScheduled = false;
 	private renderTimer: NodeJS.Timeout | undefined;
 	private lastRenderAt = 0;
 	private static readonly MIN_RENDER_INTERVAL_MS = 16;
+	private static readonly MAX_RENDER_INTERVAL_MS = 100;
+	private static readonly FRAME_COST_SAMPLES = 5;
+	private readonly frameCosts: number[] = [];
+	private frameCostIndex = 0;
 	private showHardwareCursor = false;
 	private clearOnShrink = false;
 	protected fullRedrawCount = 0;
@@ -1022,7 +1106,7 @@ export abstract class TuiBase extends Container implements TUI {
 	stop(options: TuiStopOptions = {}): void {
 		this.stopped = true;
 		process.off("exit", this.exitRestoreHandler);
-		this.cancelRenderTimer();
+		this.clearRenderRequests();
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031l");
 		}
@@ -1034,10 +1118,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	renderNow(force = false): void {
 		if (force) this.resetRenderState();
-		this.renderRequested = false;
-		this.cancelRenderTimer();
-		this.lastRenderAt = performance.now();
-		this.doRender();
+		this.renderFrame(true);
 	}
 
 	requestRender(force = false): void {
@@ -1046,26 +1127,57 @@ export abstract class TuiBase extends Container implements TUI {
 			this.requestImmediateRender();
 			return;
 		}
-		if (this.renderRequested) return;
-		this.renderRequested = true;
-		process.nextTick(() => this.scheduleRender());
+		if (this.stopped || this.contentRequested) return;
+		this.contentRequested = true;
+		if (!this.viewRequested) process.nextTick(() => this.scheduleRender());
+	}
+
+	/** Scroll and selection changes keep the minimum interval, even while streaming expensive content. */
+	protected requestViewRender(): void {
+		if (this.stopped || this.viewRequested) return;
+		this.viewRequested = true;
+		if (this.renderTimer) {
+			// Promote the pending content frame once, without postponing it on subsequent wheel events.
+			this.cancelRenderTimer();
+			this.scheduleRender();
+		} else if (!this.contentRequested) {
+			process.nextTick(() => this.scheduleRender());
+		}
 	}
 
 	private requestImmediateRender(): void {
+		if (this.stopped || this.immediateRenderScheduled) return;
 		this.cancelRenderTimer();
-		this.renderRequested = true;
-		if (this.immediateRenderScheduled) return;
 		this.immediateRenderScheduled = true;
 		process.nextTick(() => {
-			this.immediateRenderScheduled = false;
-			if (this.stopped || !this.renderRequested) return;
-			// A previously queued scheduleRender() can create a timer before this
-			// callback runs. User input must preempt that throttled frame.
-			this.cancelRenderTimer();
-			this.renderRequested = false;
-			this.lastRenderAt = performance.now();
-			this.doRender();
+			if (this.immediateRenderScheduled) this.renderFrame(true);
 		});
+	}
+
+	private clearRenderRequests(): void {
+		this.cancelRenderTimer();
+		this.contentRequested = false;
+		this.viewRequested = false;
+		this.immediateRenderScheduled = false;
+	}
+
+	private renderFrame(measure: boolean): void {
+		// Consume only the current requests. Components can queue another frame while rendering.
+		this.clearRenderRequests();
+		const start = performance.now();
+		this.lastRenderAt = start;
+		this.doRender();
+		if (!measure) return;
+		this.frameCosts[this.frameCostIndex] = performance.now() - start;
+		this.frameCostIndex = (this.frameCostIndex + 1) % TuiBase.FRAME_COST_SAMPLES;
+	}
+
+	private getRenderInterval(): number {
+		if (this.viewRequested || !this.frameCosts.length) return TuiBase.MIN_RENDER_INTERVAL_MS;
+		// Leave roughly half the interval free. The median ignores isolated stalls such as GC pauses.
+		const sorted = [...this.frameCosts].sort((a, b) => a - b);
+		const interval = 2 * sorted[Math.floor(sorted.length / 2)]!;
+		return Math.min(TuiBase.MAX_RENDER_INTERVAL_MS, Math.max(TuiBase.MIN_RENDER_INTERVAL_MS, interval));
 	}
 
 	private cancelRenderTimer(): void {
@@ -1075,22 +1187,13 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private scheduleRender(): void {
-		if (this.stopped || this.renderTimer || !this.renderRequested) {
-			return;
-		}
+		if (this.stopped || this.renderTimer || this.immediateRenderScheduled) return;
+		if (!this.contentRequested && !this.viewRequested) return;
 		const elapsed = performance.now() - this.lastRenderAt;
-		const delay = Math.max(0, TuiBase.MIN_RENDER_INTERVAL_MS - elapsed);
+		const delay = Math.max(0, this.getRenderInterval() - elapsed);
 		this.renderTimer = setTimeout(() => {
 			this.renderTimer = undefined;
-			if (this.stopped || !this.renderRequested) {
-				return;
-			}
-			this.renderRequested = false;
-			this.lastRenderAt = performance.now();
-			this.doRender();
-			if (this.renderRequested) {
-				this.scheduleRender();
-			}
+			this.renderFrame(this.contentRequested);
 		}, delay);
 	}
 

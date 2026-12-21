@@ -4,6 +4,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Chalk } from "chalk";
+import { Lexer } from "marked";
 import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
 import { resetCapabilitiesCache, setCapabilities } from "../src/terminal-image.ts";
 import type { Component, TUI } from "../src/tui.ts";
@@ -121,6 +122,126 @@ describe("Markdown component", () => {
 			markdown.render(80);
 			markdown.setText("[a][x]\n\n[x]: https://two.example");
 			assert.ok(stripAnsi(markdown.render(80).join("\n")).includes("https://two.example"));
+		});
+	});
+
+	// #6665: a streaming message used to re-lex all inline text on every frame.
+	describe("Streaming lex", () => {
+		afterEach(() => resetCapabilitiesCache());
+
+		it("skips unchanged inline work, but never borrows the last block or an older generation", (t) => {
+			const { mock } = t.mock.method(Lexer.prototype, "inlineTokens");
+			const markdown = new Markdown("", 0, 0, defaultMarkdownTheme);
+			function lexed(text: string): string[] {
+				mock.resetCalls();
+				markdown.setText(text);
+				markdown.render(80);
+				return mock.calls.map((call) => call.arguments[0]);
+			}
+
+			const prefix = "First **one**.\n\n- [x] done\n  - nested\n\n> quote\n\n| Head |\n|---|\n| Cell |\n\n";
+			assert.ok(lexed(`${prefix}Second`).includes("Cell"));
+			assert.deepStrictEqual(lexed(`${prefix}Second grows.\n\nThird`), ["Second grows.", "Third"]);
+			assert.deepStrictEqual(lexed("Third\n\nFourth"), ["Third", "Fourth"]);
+			assert.deepStrictEqual(lexed("Fourth\n\nThird"), ["Fourth", "Third"]);
+			assert.deepStrictEqual(lexed("Second grows.\n\nFifth"), ["Second grows.", "Fifth"]);
+			assert.deepStrictEqual(lexed(""), []);
+			assert.deepStrictEqual(lexed("Second grows.\n\nSixth"), ["Second grows.", "Sixth"]);
+		});
+
+		it("releases reusable inline work after garbage collection", async (t) => {
+			setFlagsFromString("--expose-gc");
+			const gc = runInNewContext("gc") as () => void;
+			const markdown = new Markdown("First\n\nSecond", 0, 0, defaultMarkdownTheme);
+			markdown.render(80);
+			await new Promise((resolve) => setImmediate(resolve));
+			gc();
+			const { mock } = t.mock.method(Lexer.prototype, "inlineTokens");
+			markdown.setText("First\n\nSecond grows.");
+			markdown.render(80);
+			assert.deepStrictEqual(
+				mock.calls.map((call) => call.arguments[0]),
+				["First", "Second grows."],
+			);
+		});
+
+		it("renders every streamed prefix as a fresh render does", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: false });
+			const texts = [
+				"# Title\n\nSee issue\n#6665 for details.\n\n- one\n- two\n  - nested *em*\n\n1. Both\n+++ answers\n",
+				"Intro.\n\n```ts\nconst a = 1;\n```\n\n| a | b |\n|---|---|\n| *x* | `y` |\n\n> quote **bold**\n> more\n\nEnd.",
+				"One.\n\n<!-- c1 -->\n\n- item\n  <!-- c2 -->\n\nTwo $x^2$.\n$$\n\\frac{1}{2}\n$$\n\nThree.\n",
+				"A <a href=x>open\n\nwww.example.com\n\n</a> www.example.org\n\nB <pre>raw\n\n*text*\n\n</pre> *em*\n",
+				"See [foo].\n\nMore [foo].\n\n[foo]: https://a.example\n\nTail [foo].\n",
+				"> - first\n>   - nested\nlazy continuation\n> - second\n\nAfter **quote**.\n\nTail",
+				"CRLF **one**\r\n\r\n- a\r\n- b\r\n\r\nTwo\r\rThree\r",
+				"**这是测试。**后面 www.example.com，后面\n\n![alt](image.png)  \nnext\n\nEnd.",
+			];
+			for (const text of texts) {
+				for (const step of [1, 5]) {
+					const markdown = new Markdown("", 1, 0, defaultMarkdownTheme);
+					for (let start = 0; start < text.length; start += step) {
+						const prefix = text.slice(0, start + step);
+						markdown.setText(prefix);
+						const fresh = new Markdown(prefix, 1, 0, defaultMarkdownTheme);
+						const width = step === 5 && start % 2 ? 40 : 60;
+						assert.deepStrictEqual(markdown.render(width), fresh.render(width), JSON.stringify(prefix));
+					}
+				}
+			}
+		});
+
+		it("preserves multiline links and hidden comments before later display math", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const link = new Markdown("[see\nlink](https://example.org)\n|---|---|\n\n$$x$$", 0, 0, defaultMarkdownTheme);
+			assert.ok(link.render(50).join("\n").includes("\x1b]8;;https://example.org"));
+			const comment = new Markdown("ok <!--\nmeta\n|---|---|\nsecret -->\n\n$$x$$", 0, 0, defaultMarkdownTheme);
+			assert.deepStrictEqual(
+				comment.render(40).map((line) => stripAnsi(line).trim()),
+				["ok", "", "x"],
+			);
+		});
+
+		it("keeps distinct merged paragraphs with identical raw source separate across frames", () => {
+			const paragraph = "a\n    b\n";
+			const first = `${paragraph}|---|---|\n\n${paragraph}<!-- -->\nx`;
+			const tail = `${paragraph}---\n\n$$x$$`;
+			const markdown = new Markdown(first, 0, 0, defaultMarkdownTheme);
+			const rows = markdown.render(60).map((line) => stripAnsi(line).trimEnd());
+			assert.deepStrictEqual(
+				rows.filter((line) => line.trim() === "b"),
+				["b", "    b"],
+			);
+			for (const source of [`${first}\n\n$$x$$`, `${paragraph}<!-- -->\n---\n\n${tail}`, tail]) {
+				markdown.setText(source);
+				assert.deepStrictEqual(markdown.render(60), new Markdown(source, 0, 0, defaultMarkdownTheme).render(60));
+			}
+		});
+
+		it("does not reuse identical source across changes in block kind, inline state or fence cleanup", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const markdown = new Markdown("", 0, 0, defaultMarkdownTheme);
+			const url = "www.example.org\n\nTail";
+			const quote = "> ```\n> code\n> ``";
+			for (const source of [
+				"a\n    b\n<!-- -->\nx\n\n$$x$$",
+				"a\n    b\n|---|---|\n\n$$x$$",
+				// The display-math extension cuts the paragraph at $$, leaving the same raw # as the heading.
+				"#\n\nTail",
+				"#$$x^2$$\nTail",
+				"[foo]\n\n[foo]: https://example.org\n\nTail",
+				"[foo]\n\nTail",
+				url,
+				`A <a href=x>open\n\n${url}`,
+				url,
+				quote,
+				`${quote}\n\n<!-- hidden -->`,
+				quote,
+			]) {
+				markdown.setText(source);
+				const fresh = new Markdown(source, 0, 0, defaultMarkdownTheme);
+				assert.deepStrictEqual(markdown.render(60), fresh.render(60), JSON.stringify(source));
+			}
 		});
 	});
 

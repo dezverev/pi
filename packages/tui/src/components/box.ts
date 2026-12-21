@@ -1,4 +1,11 @@
-import { type Component, dispatchMouseEvent, type TuiMouseDispatchResult, type TuiMouseEvent } from "../tui.ts";
+import {
+	type Component,
+	dispatchMouseToChildLines,
+	renderChildLines,
+	stableRenderers,
+	type TuiMouseDispatchResult,
+	type TuiMouseEvent,
+} from "../tui.ts";
 import { flattenLines, visibleWidth } from "../utils.ts";
 
 type RenderCache = {
@@ -19,7 +26,8 @@ export class Box implements Component {
 
 	// Cache for rendered output
 	private cache?: RenderCache;
-	private mouseLayout?: { width: number; children: Array<{ component: Component; height: number }> };
+	private childLines?: ReturnType<typeof renderChildLines>;
+	private drawnPaddingX?: number;
 
 	constructor(paddingX = 1, paddingY = 1, bgFn?: (text: string) => string) {
 		this.paddingX = paddingX;
@@ -51,23 +59,13 @@ export class Box implements Component {
 	}
 
 	setPaddingX(paddingX: number): void {
+		if (this.paddingX === paddingX) return;
 		this.paddingX = paddingX;
 		this.invalidateCache();
 	}
 
 	private invalidateCache(): void {
 		this.cache = undefined;
-	}
-
-	private matchCache(width: number, childLines: string[], bgSample: string | undefined): boolean {
-		const cache = this.cache;
-		return (
-			!!cache &&
-			cache.width === width &&
-			cache.bgSample === bgSample &&
-			cache.childLines.length === childLines.length &&
-			cache.childLines.every((line, i) => line === childLines[i])
-		);
 	}
 
 	invalidate(): void {
@@ -78,66 +76,42 @@ export class Box implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseDispatchResult | undefined {
-		const contentWidth = Math.max(1, event.width - this.paddingX * 2);
-		const contentY = event.y - this.paddingY;
-		const contentX = event.x - this.paddingX;
-		if (contentY < 0 || contentX < 0 || contentX >= contentWidth) return undefined;
+		const contentWidth = this.childLines?.width ?? Math.max(1, event.width - this.paddingX * 2);
+		const y = event.y - this.paddingY;
+		const x = event.x - (this.drawnPaddingX ?? this.paddingX);
+		if (y < 0 || x < 0 || x >= contentWidth) return undefined;
 
-		const mouseChildren =
-			this.mouseLayout?.width === contentWidth
-				? this.mouseLayout.children
-				: this.children.map((component) => ({ component, height: component.render(contentWidth).length }));
-		let childY = 0;
-		for (const { component: child, height: childHeight } of mouseChildren) {
-			if (contentY >= childY && contentY < childY + childHeight) {
-				return dispatchMouseEvent(child, {
-					...event,
-					x: contentX,
-					y: contentY - childY,
-					width: contentWidth,
-					height: childHeight,
-				});
-			}
-			childY += childHeight;
-		}
-		return undefined;
+		const layout = this.childLines ?? renderChildLines(this.children, contentWidth, undefined);
+		return dispatchMouseToChildLines(layout, { ...event, x, y });
 	}
 
 	render(width: number): string[] {
-		if (this.children.length === 0) {
-			return [];
-		}
-
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
-		const leftPad = " ".repeat(this.paddingX);
+		const layout = renderChildLines(this.children, contentWidth, this.childLines);
+		const lines = this.renderPadded(layout.lines, width);
+		this.childLines = layout;
+		this.drawnPaddingX = this.paddingX;
+		// Keep the cached padding isolated from overrides decorating super.render() in place.
+		return this.render === Box.prototype.render ? lines : lines.slice();
+	}
 
-		// Render all children. Keep the child lines unpadded: children usually return the same string
-		// objects every frame, so the cache check below is a cheap identity comparison per line.
-		// Padding here would create new strings that must be compared character by character.
-		const childLines: string[] = [];
-		const mouseChildren: Array<{ component: Component; height: number }> = [];
-		for (const child of this.children) {
-			const lines = child.render(contentWidth);
-			mouseChildren.push({ component: child, height: lines.length });
-			for (const line of lines) {
-				childLines.push(line);
-			}
-		}
-		this.mouseLayout = { width: contentWidth, children: mouseChildren };
-
+	private renderPadded(childLines: string[], width: number): string[] {
 		if (childLines.length === 0) {
-			return [];
+			this.cache = undefined;
+			return childLines;
 		}
 
 		// Check if bgFn output changed by sampling
 		const bgSample = this.bgFn ? this.bgFn("test") : undefined;
 
 		// Check cache validity
-		if (this.matchCache(width, childLines, bgSample)) {
-			return this.cache!.lines;
+		const cache = this.cache;
+		if (cache?.childLines === childLines && cache.width === width && cache.bgSample === bgSample) {
+			return cache.lines;
 		}
 
 		// Apply background and padding
+		const leftPad = " ".repeat(this.paddingX);
 		const result: string[] = [];
 
 		// Top padding
@@ -170,3 +144,5 @@ export class Box implements Component {
 		return this.bgFn ? this.bgFn(padded) : padded;
 	}
 }
+
+stableRenderers.add(Box.prototype.render);

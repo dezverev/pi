@@ -1,4 +1,4 @@
-import { Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens, type TokensList } from "marked";
+import { Lexer, Marked, type Token, Tokenizer, type TokenizerExtension, type Tokens, type TokensList } from "marked";
 import markedCjkFriendly from "marked-cjk-friendly";
 import { renderLatex } from "../latex.ts";
 import { fitsHyperlinkLimit, getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
@@ -154,6 +154,7 @@ const LATEX_MARKDOWN_EXTENSIONS: readonly TokenizerExtension[] = [
 		name: "latexBlock",
 		level: "block",
 		start(source) {
+			// Even a match beyond a blank line affects how Marked merges clipped paragraphs.
 			const match = /(?:^|\n) {0,3}(?:\$\$|\\\[)/.exec(source);
 			return match ? match.index + (match[0].startsWith("\n") ? 1 : 0) : undefined;
 		},
@@ -236,6 +237,105 @@ markdownParser.use({
 	extensions: [...LATEX_MARKDOWN_EXTENSIONS],
 });
 
+interface InlineBlock {
+	type: string;
+	entries: Lexer["inlineQueue"];
+}
+
+interface LexResult {
+	source: string;
+	tokens: TokensList;
+	inline: Map<string, InlineBlock>;
+	reuseBlocks: boolean;
+	lastBeforeCleanup: Token | undefined;
+}
+
+/** Collect the destinations of Marked's queued inline work in block order, before inline lexing fills them. */
+function collectInlineTargets(token: Token, targets: { tokens?: Token[] }[]): void {
+	switch (token.type) {
+		case "list":
+			for (const item of token.items) {
+				for (const child of item.tokens) collectInlineTargets(child, targets);
+			}
+			break;
+		case "blockquote":
+			for (const child of token.tokens ?? []) collectInlineTargets(child, targets);
+			break;
+		case "table":
+			for (const cell of token.header) targets.push(cell);
+			for (const row of token.rows) for (const cell of row) targets.push(cell);
+			break;
+		case "heading":
+		case "paragraph":
+		case "text":
+			targets.push(token);
+			break;
+	}
+}
+
+/** Keep Marked's full block pass: even a seemingly finished paragraph can grow when a trailing `#` becomes `#123`. */
+function lexReusingInline(source: string, previous?: ReadonlyMap<string, InlineBlock>): LexResult {
+	// The only block-start hook scans the remaining source for display math before every
+	// paragraph. Skip those repeated scans when neither opener occurs anywhere in this message.
+	const defaults = markdownParser.defaults;
+	const lexer = new Lexer(
+		defaults.extensions && !source.includes("$$") && !source.includes("\\[")
+			? { ...defaults, extensions: { ...defaults.extensions, startBlock: undefined } }
+			: defaults,
+	);
+	const tokens = lexer.tokens;
+	// Match Lexer.lex's normalization, which blockTokens alone does not do.
+	lexer.blockTokens(source.replace(/\r\n?/g, "\n"), tokens);
+	const queue = lexer.inlineQueue;
+	const inline = new Map<string, InlineBlock>();
+	const targets: { tokens?: Token[] }[] = [];
+	const stateClear = () => !lexer.state.inLink && !lexer.state.inRawBlock;
+	let next = 0;
+	// Reference definitions anywhere in the document can change earlier inline tokens and rendered lines.
+	let reuseBlocks = Object.keys(tokens.links).length === 0;
+	if (reuseBlocks) {
+		// Never take or save the last block: trimPartialClosingFences can rewrite it in place.
+		for (let i = 0; i < tokens.length - 1; i++) {
+			const token = tokens[i];
+			targets.length = 0;
+			collectInlineTargets(token, targets);
+			if (!targets.length) continue;
+			// If Marked queued work outside the final block tree, drain the rest in its original order.
+			const end = next + targets.length;
+			if (end > queue.length || !targets.every((target, index) => target.tokens === queue[next + index].tokens)) {
+				reuseBlocks = false;
+				break;
+			}
+			const clearBefore = stateClear();
+			const cached = clearBefore ? previous?.get(token.raw) : undefined;
+			if (
+				cached?.type === token.type &&
+				cached.entries.length === targets.length &&
+				cached.entries.every((entry, index) => entry.src === queue[next + index].src)
+			) {
+				// Keep the newly parsed block structure; only the inline arrays are borrowed.
+				for (let j = 0; j < targets.length; j++) targets[j].tokens = cached.entries[j].tokens;
+				inline.set(token.raw, cached);
+			} else {
+				// The same raw block can have different inline source after paragraph merging.
+				// Do not let cached rendered rows mask the newly lexed content in that case.
+				if (cached) reuseBlocks = false;
+				for (let j = next; j < end; j++) lexer.inlineTokens(queue[j].src, queue[j].tokens);
+				// An unclosed <a> or <pre> changes how later blocks lex, even with identical source.
+				if (!stateClear()) reuseBlocks = false;
+				else if (clearBefore) inline.set(token.raw, { type: token.type, entries: queue.slice(next, end) });
+			}
+			next = end;
+		}
+	}
+	for (; next < queue.length; next++) lexer.inlineTokens(queue[next].src, queue[next].tokens);
+	lexer.inlineQueue = [];
+	const lastBeforeCleanup = tokens.at(-1);
+	trimPartialClosingFences(tokens);
+	removeHtmlCommentBlocks(tokens);
+	return { source, tokens, inline, reuseBlocks, lastBeforeCleanup };
+}
+
 /**
  * Default text styling for markdown content.
  * Applied to all text unless overridden by markdown formatting.
@@ -298,6 +398,11 @@ interface InlineStyleContext {
 
 /** A top-level block of the last render, keyed by its source, reused by the next render. */
 interface RenderedBlock {
+	type: string;
+	/** Marked can merge identical raw paragraphs differently, even within the same frame. */
+	paragraphText: string | undefined;
+	/** A trailing comment can hide whether this block was eligible for partial-fence trimming. */
+	wasLast: boolean;
 	/** Width and type of the following block (which decides the spacing) that the lines were rendered for. */
 	width: number;
 	nextTokenType: string | undefined;
@@ -322,7 +427,8 @@ export class Markdown implements Component {
 	// Parsed tokens depend only on the source, so they survive theme and width invalidation. Held weakly: a token tree is
 	// about ten times the size of its source, and every message of a long transcript keeps a Markdown component. The
 	// tokens survive a burst of re-renders, such as a theme preview, and are collected afterwards.
-	private cachedTokens?: WeakRef<{ source: string; tokens: TokensList }>;
+	// The same weak reference holds the last lex's reusable inline arrays, never earlier generations.
+	private cachedTokens?: WeakRef<LexResult>;
 	// The last render's top-level blocks. While a message streams only its last block changes, so a render styles and
 	// wraps only that block. Each render keeps only the blocks it used, which drops a streamed block's earlier versions.
 	// Held weakly like the tokens: the blocks repeat the source in their keys and the code in their highlighting, and
@@ -377,6 +483,7 @@ export class Markdown implements Component {
 
 		// Don't render anything if there's no actual text
 		if (!text || text.trim() === "") {
+			this.cachedTokens = undefined;
 			this.blocks = undefined;
 			const result: string[] = [];
 			// Update cache
@@ -390,18 +497,13 @@ export class Markdown implements Component {
 		const normalizedText = text.replace(/\t/g, "   ");
 
 		// Parse markdown to HTML-like tokens
-		const cached = this.cachedTokens?.deref();
-		let tokens = cached?.source === normalizedText ? cached.tokens : undefined;
-		if (!tokens) {
-			tokens = markdownParser.lexer(normalizedText);
-			trimPartialClosingFences(tokens);
-			removeHtmlCommentBlocks(tokens);
-			this.cachedTokens = new WeakRef({ source: normalizedText, tokens });
+		let lexed = this.cachedTokens?.deref();
+		if (lexed?.source !== normalizedText) {
+			lexed = lexReusingInline(normalizedText, lexed?.inline);
+			this.cachedTokens = new WeakRef(lexed);
 		}
 
-		// A reference link resolves through a definition anywhere in the text, so blocks with the same source can render
-		// differently; such texts are rare in practice and render without reusing blocks.
-		const reuseBlocks = Object.keys(tokens.links).length === 0;
+		const { tokens, reuseBlocks } = lexed;
 		const previousBlocks = this.blocks?.deref();
 		const blocks = new Map<string, RenderedBlock>();
 		this.blocks = new WeakRef(blocks);
@@ -409,9 +511,23 @@ export class Markdown implements Component {
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
 			const nextTokenType = tokens[i + 1]?.type;
+			const wasLast = token === lexed.lastBeforeCleanup;
 			const reused = reuseBlocks ? (blocks.get(token.raw) ?? previousBlocks?.get(token.raw)) : undefined;
-			const block = reused ?? { width: -1, nextTokenType, lines: [], highlightedCode: new Map() };
-			if (block.width !== width || block.nextTokenType !== nextTokenType) {
+			const paragraphText = token.type === "paragraph" ? token.text : undefined;
+			const block =
+				reused?.type === token.type && reused.paragraphText === paragraphText
+					? reused
+					: {
+							type: token.type,
+							paragraphText,
+							wasLast,
+							width: -1,
+							nextTokenType,
+							lines: [],
+							highlightedCode: new Map(),
+						};
+			if (block.width !== width || block.nextTokenType !== nextTokenType || block.wasLast !== wasLast) {
+				block.wasLast = wasLast;
 				this.renderBlock(block, token, nextTokenType, width, contentWidth);
 			}
 			if (reuseBlocks) blocks.set(token.raw, block);

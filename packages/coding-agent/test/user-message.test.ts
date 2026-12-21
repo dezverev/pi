@@ -1,4 +1,5 @@
-import { describe, expect, test } from "vitest";
+import { Container } from "@earendil-works/pi-tui";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -9,12 +10,15 @@ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 const BG_RESET = "\x1b[49m";
 
 describe("UserMessageComponent", () => {
+	afterEach(() => vi.restoreAllMocks());
+
 	test("keeps user message height stable while moving closing OSC markers off line end", () => {
 		initTheme("dark");
 
 		const component = new UserMessageComponent("hello");
 		const lines = component.render(20);
 
+		expect(component.render(20)).toBe(lines);
 		expect(lines).toHaveLength(3);
 		expect(lines[0]).toContain(OSC133_ZONE_START);
 		expect(lines[0].endsWith(BG_RESET)).toBe(true);
@@ -22,6 +26,33 @@ describe("UserMessageComponent", () => {
 		expect(lines[1]).toContain("hello");
 		expect(lines[2].startsWith(OSC133_ZONE_END + OSC133_ZONE_FINAL)).toBe(true);
 		expect(lines[2].endsWith(BG_RESET)).toBe(true);
+	});
+
+	// #9549: Container may return the same lines across frames.
+	test("reuses a marked copy without modifying shared rows and replaces it on source changes", () => {
+		initTheme("dark");
+		const component = new UserMessageComponent("hello");
+		const source = ["hello"];
+		Object.freeze(source);
+		const render = vi.spyOn(Container.prototype, "render").mockReturnValue(source);
+		const first = component.render(20);
+		expect(component.render(20)).toBe(first);
+		expect(first).toEqual([`${OSC133_ZONE_END}${OSC133_ZONE_FINAL}${OSC133_ZONE_START}hello`]);
+
+		const updated = ["top", "hello", "bottom"];
+		render.mockReturnValue(updated);
+		const second = component.render(20);
+		expect(second).not.toBe(first);
+		expect(component.render(20)).toBe(second);
+		expect(second).toEqual([`${OSC133_ZONE_START}top`, "hello", `${OSC133_ZONE_END}${OSC133_ZONE_FINAL}bottom`]);
+		expect(updated).toEqual(["top", "hello", "bottom"]);
+
+		const empty: string[] = [];
+		render.mockReturnValueOnce(empty);
+		expect(component.render(20)).toBe(empty);
+		const restored = component.render(20);
+		expect(restored).not.toBe(second);
+		expect(restored).toEqual(second);
 	});
 
 	test("chains Markdown transformers with user message context", () => {

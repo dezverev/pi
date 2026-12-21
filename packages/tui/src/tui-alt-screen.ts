@@ -270,7 +270,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			},
 		};
 		this.implicitScrollView = new ScrollView(this.implicitDocument, { follow: "end", primary: true });
-		this.flashes = new AltScreenFlashContainer(() => this.requestRender());
+		this.flashes = new AltScreenFlashContainer(() => this.requestViewRender());
 		this.wheelScroll = new WheelScrollAccelerator(options.wheelScrollLines ?? 1);
 		this.mouseEnabled = options.mouse ?? true;
 		this.searchMatchStyle = options.searchMatchStyle ?? ((text) => `\x1b[4m${text}\x1b[24m`);
@@ -506,17 +506,17 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	scrollBy(lines: number): void {
 		this.getPrimaryScrollView().scrollBy(lines);
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	scrollToTop(): void {
 		this.getPrimaryScrollView().scrollToStart();
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	scrollToBottom(): void {
 		this.getPrimaryScrollView().scrollToEnd();
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	private scrollToPrompt(direction: -1 | 1): void {
@@ -528,7 +528,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		for (let row = scrollView.scrollTop + direction; row >= 0 && row < lines.length; row += direction) {
 			if (!OSC133_PROMPT_START.test(lines[row] ?? "")) continue;
 			scrollView.scrollTo(row);
-			this.requestRender();
+			this.requestViewRender();
 			return;
 		}
 	}
@@ -558,6 +558,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			minWidth: 32,
 			margin: 1,
 		});
+		this.requestViewRender();
 	}
 
 	private closeSearch(): void {
@@ -565,7 +566,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (!search) return;
 		this.activeSearch = undefined;
 		search.overlay?.hide();
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	private updateSearchQuery(query: string): void {
@@ -576,14 +577,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		search.query = query;
 		search.selectionMode = "query";
 		search.component.setResult(-1, 0);
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	private navigateSearch(direction: -1 | 1): void {
 		const search = this.activeSearch;
 		if (!search?.query) return;
 		search.selectionMode = direction < 0 ? "previous" : "next";
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	private getSearchNavigationDirectionAt(x: number, y: number): -1 | 1 | undefined {
@@ -600,7 +601,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const search = this.activeSearch;
 		if (!search) return false;
 		const direction = this.getSearchNavigationDirectionAt(event.x, event.y);
-		if (search.component.setHoveredNavigationDirection(direction)) this.requestRender();
+		if (search.component.setHoveredNavigationDirection(direction)) this.requestViewRender();
 		if (direction === undefined || event.release || (event.button & 32) !== 0 || (event.button & 3) !== 0) {
 			return false;
 		}
@@ -702,7 +703,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.selectionPressActive = false;
 			this.stopSelectionAutoScroll();
 			this.stopScrollbarHover();
-			if (this.activeSearch?.component.setHoveredNavigationDirection(undefined)) this.requestRender();
+			if (this.activeSearch?.component.setHoveredNavigationDirection(undefined)) this.requestViewRender();
 			this.stopScrollbarDrag();
 			this.pressedUrl = undefined;
 			this.selectionDragged = false;
@@ -713,7 +714,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.selectionFocus = undefined;
 				this.selectionGranularity = "character";
 				this.selectionInitialRange = undefined;
-				if (hadNonEmptyActiveSelection) this.requestRender();
+				if (hadNonEmptyActiveSelection) this.requestViewRender();
 			}
 			this.lastClick = undefined;
 			return { consume: true };
@@ -730,7 +731,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const overlay = this.dispatchMouseToOverlay(event);
 			const result = overlay.result ?? (overlay.hit ? undefined : this.dispatchMouseToLayout(event));
 			if (result) {
-				if (this.applyMouseDispatchResult(event, result)) this.requestRender();
+				if (this.applyMouseDispatchResult(event, result)) this.requestComponentMouseRender();
 				return { consume: true };
 			}
 			this.routeWheel(wheelEvent, wheelDelta);
@@ -883,6 +884,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		);
 	}
 
+	private requestComponentMouseRender(): void {
+		// A component handling a wheel or click may change content, but still needs interactive pacing.
+		this.requestRender();
+		this.requestViewRender();
+	}
+
 	private dispatchMouseToTarget(
 		event: TuiMouseEvent,
 		target: TuiMouseDispatchTarget,
@@ -946,7 +953,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				}
 				this.clearComponentMouseGesture();
 			}
-			if (render) this.requestRender();
+			if (render) this.requestComponentMouseRender();
 			return;
 		}
 
@@ -971,7 +978,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.mousePressPoint = { x: raw.x, y: raw.y };
 				this.mousePressMoved = false;
 			}
-			if (render) this.requestRender();
+			if (render) this.requestComponentMouseRender();
 			return;
 		}
 
@@ -1019,7 +1026,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const primary = this.getPrimaryScrollView();
 		if (remaining !== 0 && !seen.has(primary)) primary.scrollBy(remaining);
 		this.updateScrollbarHover(event.x, event.y);
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	private parseSgrMouseEvent(data: string): SgrMouseEvent | undefined {
@@ -1324,7 +1331,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		const point = this.getScrollSelectionPoint(scrollView, pointer.x, pointer.y);
 		if (point) this.updateSelectionFocus(point);
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	private stopSelectionAutoScroll(): void {
@@ -1362,7 +1369,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				} catch {
 					// URL activation is best-effort.
 				}
-				this.requestRender();
+				this.requestViewRender();
 				return;
 			}
 			if (isClick) {
@@ -1374,12 +1381,12 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				if (result) {
 					const render = this.applyMouseDispatchResult(clickEvent, result);
 					this.clearTextSelection();
-					if (render) this.requestRender();
+					if (render) this.requestComponentMouseRender();
 					return;
 				}
 			}
 			if (this.copyOnSelect) void this.copySelectionToClipboard();
-			this.requestRender();
+			this.requestViewRender();
 			return;
 		}
 		if ((event.button & 32) !== 0) {
@@ -1389,7 +1396,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.pressedUrl = undefined;
 			this.updateSelectionFocus(point);
 			this.updateSelectionAutoScroll(event);
-			this.requestRender();
+			this.requestViewRender();
 			return;
 		}
 		this.stopSelectionAutoScroll();
@@ -1413,7 +1420,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 					this.previousScreen[Math.max(0, Math.min(this.terminal.rows - 1, event.y))] ?? "",
 					Math.max(0, Math.min(this.terminal.columns - 1, event.x)),
 				);
-		this.requestRender();
+		this.requestViewRender();
 	}
 
 	private getSelectionBounds(): { start: SelectionPoint; end: SelectionPoint } | undefined {
@@ -1699,9 +1706,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const width = Math.max(1, this.terminal.columns);
 		const height = Math.max(1, this.terminal.rows);
 		const root = this.layoutRoot ?? this.implicitScrollView;
-		let nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender());
+		// ScrollView uses this callback for scroll and scrollbar changes. Always recompute the full layout.
+		const requestViewRender = () => this.requestViewRender();
+		let nextLayout = renderLayoutFrame(root, width, height, requestViewRender);
 		if (this.refreshSearch(nextLayout)) {
-			nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender());
+			nextLayout = renderLayoutFrame(root, width, height, requestViewRender);
 		}
 		// Resolve fake cursors before highlighting and compositing, which only track SGR codes
 		let screen = this.resolveFakeCursors(nextLayout.lines.map((line) => line.replace(OSC133_ZONE_PREFIX, "")));

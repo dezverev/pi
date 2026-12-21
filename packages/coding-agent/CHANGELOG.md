@@ -11,6 +11,11 @@
 - File tools preserve literal `@` prefixes, so `@types/a.ts` no longer resolves to `types/a.ts` ([#12758](https://github.com/earendil-works/pi/issues/12758))
 - `write` preserves Unicode spaces. `read`, `edit`, `ls`, `grep` and `find` try alternate spellings only when the requested path is missing. Edits stay in order with writes to any candidate path.
 - Extension and resource paths retain Unicode spaces inside filenames.
+- Accepting a suggestion while a new list is loading no longer replaces the wrong text. Completion state is cleared when a draft is reset or replaced.
+- Streaming Markdown reuses unchanged inline text while checking block boundaries against the full message ([#12982](https://github.com/earendil-works/pi/pull/12982) by [@petrroll](https://github.com/petrroll))
+- Long prompts no longer rewrap every line on each cursor move or keystroke ([#13054](https://github.com/earendil-works/pi/pull/13054) by [@petrroll](https://github.com/petrroll))
+- Expensive content redraws are spaced out without delaying keyboard input or scrolling ([#13053](https://github.com/earendil-works/pi/pull/13053) by [@petrroll](https://github.com/petrroll))
+- Reduced redraw work in long sessions by reusing unchanged message and tool rows ([#11968](https://github.com/earendil-works/pi/pull/11968), [#13060](https://github.com/earendil-works/pi/pull/13060) by [@petrroll](https://github.com/petrroll))
 
 ## [1.12.4] - 2026-12-20
 

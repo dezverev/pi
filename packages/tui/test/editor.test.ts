@@ -8,7 +8,7 @@ import { type AutocompleteProvider, CombinedAutocompleteProvider } from "../src/
 import { Editor, wordWrapLine } from "../src/components/editor.ts";
 import { FAKE_CURSOR_START, renderFakeCursor, type TUI } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
-import { stripTerminalSequences, visibleWidth } from "../src/utils.ts";
+import { getGraphemeSegmenter, stripTerminalSequences, visibleWidth } from "../src/utils.ts";
 import { defaultEditorTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
@@ -738,6 +738,155 @@ describe("Editor component", () => {
 			for (const line of lines) {
 				assert.strictEqual(visibleWidth(line), width, `line exceeds width ${width}: ${JSON.stringify(line)}`);
 			}
+		});
+	});
+
+	describe("Shared visual layout", () => {
+		// Inspect identity and release without adding a public cache API or relying on elapsed time.
+		const layoutKey = "visualLayout";
+		const cachedLayout = (editor: Editor) => editor[layoutKey];
+		const content = (lines: string[]) => lines.slice(1, -1).map((line) => stripTerminalSequences(line).trimEnd());
+
+		// Regression for #8029: Up used to wrap the entire prompt several times per key.
+		it("moves through a large prompt without rewrapping distant lines", (t) => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const lines = Array.from({ length: 1000 }, (_, i) => `${String(i).padStart(4, "0")}${"x".repeat(161)}`);
+			editor.setText(lines.join("\n"));
+			const segment = t.mock.method(getGraphemeSegmenter(), "segment");
+			const wrappedFirstLine = () => segment.mock.calls.some((call) => call.arguments[0] === lines[0]);
+			editor.render(80);
+			const layout = cachedLayout(editor);
+			assert.ok(layout);
+			assert.ok(wrappedFirstLine());
+			segment.mock.resetCalls();
+
+			for (let i = 0; i < 200; i++) {
+				editor.handleInput("\x1b[A");
+				assert.strictEqual(editor.render(80).length, 9); // Seven visible rows and two borders
+				assert.ok(cachedLayout(editor) === layout);
+			}
+			// Three rows per line, with seven characters in the last row.
+			assert.deepStrictEqual(editor.getCursor(), { line: 933, col: 7 });
+			assert.ok(!wrappedFirstLine());
+		});
+
+		it("rewraps an edited line and keeps only the current lines' chunks, even after reordering", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setText("abcdefghij\n12345678");
+			assert.deepStrictEqual(content(editor.render(9)), ["abcdefgh", "ij", "12345678"]);
+			const unchanged = cachedLayout(editor)?.chunks.get("abcdefghij");
+			assert.ok(unchanged);
+
+			editor.handleInput("9");
+			assert.deepStrictEqual(content(editor.render(9)), ["abcdefgh", "ij", "12345678", "9"]);
+			const edited = cachedLayout(editor)!;
+			assert.strictEqual(edited.chunks.get("abcdefghij"), unchanged);
+			assert.deepStrictEqual([...edited.chunks.keys()], ["abcdefghij", "123456789"]);
+			editor.handleInput("\x1b[A");
+			assert.deepStrictEqual(editor.getCursor(), { line: 1, col: 1 });
+			editor.handleInput("\x1f"); // Undo
+			assert.deepStrictEqual(content(editor.render(9)), ["abcdefgh", "ij", "12345678"]);
+
+			editor.setText("12345678\nabcdefghij\nabcdefghij");
+			editor.render(9);
+			const moved = cachedLayout(editor)!;
+			assert.strictEqual(moved.chunks.get("abcdefghij"), unchanged);
+			assert.deepStrictEqual(moved.firstRows, [0, 1, 3]);
+			assert.strictEqual(moved.chunks.size, 2);
+		});
+
+		it("shares scrolled rows with mouse and page movement, then rewraps on resize", () => {
+			const editor = new Editor(createTestTUI(10, 16), defaultEditorTheme, { paddingX: 1 });
+			editor.setText("aaaabbbbccccdddd\n1111222233334444\nAAAABBBBCCCCDDDD\n5555666677778888");
+			const frame = editor.render(10);
+			const narrow = cachedLayout(editor)!;
+			assert.strictEqual(stripTerminalSequences(frame[3]!).trim(), "CCCCDDDD");
+			editor.handleMouse({
+				type: "click",
+				button: "left",
+				x: 3,
+				y: 3,
+				screenX: 3,
+				screenY: 3,
+				width: 10,
+				height: frame.length,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.deepStrictEqual(editor.getCursor(), { line: 2, col: 10 });
+			assert.ok(editor.render(10)[3]!.startsWith(` CC${FAKE_CURSOR_START}`));
+			editor.handleInput("\x1b[5~"); // PageUp: five rows
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 2 });
+			editor.handleInput("\x1b[6~"); // PageDown
+			assert.deepStrictEqual(editor.getCursor(), { line: 2, col: 10 });
+			assert.strictEqual(cachedLayout(editor), narrow);
+
+			assert.strictEqual(editor.render(18).length, 6); // Four unwrapped lines and two borders
+			editor.handleInput("\x1b[A");
+			assert.deepStrictEqual(editor.getCursor(), { line: 1, col: 10 });
+		});
+
+		it("rewraps identical text when the registered paste IDs change", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.handleInput("A");
+			editor.handleInput(`\x1b[200~${"line\n".repeat(20).trimEnd()}\x1b[201~`);
+			// The marker fits in 20 columns by itself, but not after the A.
+			assert.deepStrictEqual(content(editor.render(21)), ["A", "[paste #1 +20 lines]"]);
+			editor.handleInput("\x1b[D");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 1 });
+
+			editor.setText(editor.getText()); // Clears the paste registry, leaving ordinary words.
+			assert.deepStrictEqual(content(editor.render(21)), ["A[paste #1 +20", "lines]"]);
+			editor.handleInput("\x1b[D");
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 20 });
+		});
+
+		it("drops the layout immediately on invalidate, private reset and submit", () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const submitted: string[] = [];
+			editor.onSubmit = (text) => submitted.push(text);
+			editor.setText("private draft");
+			const frame = editor.render(9);
+			assert.ok(cachedLayout(editor));
+			editor.invalidate();
+			assert.strictEqual(cachedLayout(editor), undefined);
+			assert.deepStrictEqual(editor.render(9), frame);
+			assert.ok(cachedLayout(editor));
+			editor.resetAfterSubmit();
+			assert.strictEqual(cachedLayout(editor), undefined);
+			editor.handleInput("\x1f"); // Undo cannot recover the private draft.
+			assert.strictEqual(editor.getText(), "");
+			assert.deepStrictEqual(submitted, []);
+
+			editor.setText("public draft");
+			editor.render(9);
+			editor.handleInput("\r");
+			assert.strictEqual(cachedLayout(editor), undefined);
+			assert.deepStrictEqual(submitted, ["public draft"]);
+		});
+
+		it("draws an overlong provider cursor at the end of its own wrapped line", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			editor.setText("ab\nsecond\nthird");
+			editor.setAutocompleteProvider({
+				getSuggestions: async () => ({ prefix: "ab", items: [{ value: "abcdefghij", label: "abcdefghij" }] }),
+				applyCompletion: (lines, cursorLine, _col, item) => ({
+					lines: [item.value, ...lines.slice(1)],
+					cursorLine,
+					cursorCol: 20,
+				}),
+			});
+			editor.handleInput("\x1b[A");
+			editor.handleInput("\x1b[A");
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			const frame = editor.render(9);
+			assert.ok(frame[2]!.startsWith(`ij${renderFakeCursor(" ")}`));
+			assert.strictEqual(frame.filter((line) => line.includes(FAKE_CURSOR_START)).length, 1);
+			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 20 });
+			editor.handleInput("\x1b[B");
+			assert.deepStrictEqual(editor.getCursor(), { line: 1, col: 6 });
 		});
 	});
 
@@ -2805,6 +2954,32 @@ describe("Editor component", () => {
 			assert.strictEqual(editor.getText(), "src/");
 			await typeX(editor);
 			assert.deepStrictEqual(requests, ["@sr", "@src/a"]);
+		});
+
+		it("forgets the virtual trigger on vertical moves, including a snap to a grapheme boundary", async () => {
+			for (const above of ["abcdef", "abcd\u0301f"]) {
+				const editor = new Editor(createTestTUI(), defaultEditorTheme);
+				const requests: string[] = [];
+				editor.setAutocompleteProvider({
+					getSuggestions: async (lines, cursorLine, cursorCol) => {
+						const prefix = lines[cursorLine]!.slice(0, cursorCol);
+						requests.push(prefix);
+						return prefix === "@sr" ? { prefix, items: [{ value: "@src/", label: "src/", trigger: "@" }] } : null;
+					},
+					applyCompletion,
+				});
+				editor.setText(`${above}\n@sr`);
+				editor.handleInput("\t");
+				await flushAutocomplete();
+				editor.render(20);
+				editor.handleInput("\x1b[A");
+				assert.deepStrictEqual(editor.getCursor(), { line: 0, col: above === "abcdef" ? 4 : 3 });
+				editor.handleInput("\x1b[B");
+				assert.deepStrictEqual(editor.getCursor(), { line: 1, col: 4 });
+				editor.handleInput("\t");
+				await flushAutocomplete();
+				assert.deepStrictEqual(requests, ["@sr", "src/"]);
+			}
 		});
 
 		it("forgets the trigger on provider change and resetAfterSubmit without sending the draft", async () => {

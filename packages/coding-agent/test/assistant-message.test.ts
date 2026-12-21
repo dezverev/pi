@@ -1,5 +1,5 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import type { TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Container, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
@@ -72,9 +72,51 @@ describe("AssistantMessageComponent", () => {
 		const component = new AssistantMessageComponent(createAssistantMessage([{ type: "text", text: "hello" }]));
 		const lines = component.render(40);
 
+		expect(component.render(40)).toBe(lines);
 		expect(lines).not.toHaveLength(0);
 		expect(lines[0]).toContain(OSC133_ZONE_START);
 		expect(lines[lines.length - 1].startsWith(OSC133_ZONE_END + OSC133_ZONE_FINAL)).toBe(true);
+	});
+
+	// #9549: a shared single-row source needs both markers without mutating the container.
+	test("decorates a shared row once and discards the copy when the message becomes empty", () => {
+		initTheme("dark");
+		const component = new AssistantMessageComponent();
+		const source = ["hello"];
+		Object.freeze(source);
+		const render = vi.spyOn(Container.prototype, "render").mockReturnValue(source);
+		const first = component.render(40);
+		expect(component.render(40)).toBe(first);
+		expect(first).toEqual([`${OSC133_ZONE_END}${OSC133_ZONE_FINAL}${OSC133_ZONE_START}hello`]);
+
+		const empty: string[] = [];
+		render.mockReturnValueOnce(empty);
+		expect(component.render(40)).toBe(empty);
+		const restored = component.render(40);
+		expect(restored).not.toBe(first);
+		expect(restored).toEqual(first);
+	});
+
+	test("drops OSC 133 decoration for a tool call even when the visible rows do not change", () => {
+		initTheme("dark");
+		const message = createAssistantMessage([{ type: "text", text: "calling tool" }]);
+		const component = new AssistantMessageComponent(message);
+		const source = ["", "calling tool"];
+		vi.spyOn(Container.prototype, "render").mockReturnValue(source);
+		const first = component.render(60);
+		expect(component.render(60)).toBe(first);
+		expect(first).toEqual([OSC133_ZONE_START, `${OSC133_ZONE_END}${OSC133_ZONE_FINAL}calling tool`]);
+
+		component.updateContent(
+			createAssistantMessage([...message.content, { type: "toolCall", id: "tool-1", name: "read", arguments: {} }]),
+		);
+		expect(component.render(60)).toBe(source);
+		expect(source).toEqual(["", "calling tool"]);
+
+		component.updateContent(message);
+		const restored = component.render(60);
+		expect(restored).not.toBe(first);
+		expect(restored).toEqual(first);
 	});
 
 	test("does not add OSC 133 zone markers when assistant message contains tool calls", () => {

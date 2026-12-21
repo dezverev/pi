@@ -17,6 +17,7 @@ export class UserMessageComponent extends Container {
 	private markdownTransformers: readonly MarkdownTransformer[];
 	private messageId?: string;
 	private timestamp?: string;
+	private zoneLines?: { source: readonly string[]; lines: string[] };
 
 	constructor(
 		text: string,
@@ -73,11 +74,17 @@ export class UserMessageComponent extends Container {
 	override render(width: number): string[] {
 		const lines = super.render(width);
 		if (lines.length === 0) {
+			this.zoneLines = undefined;
 			return lines;
 		}
 
-		lines[0] = OSC133_ZONE_START + lines[0];
-		lines[lines.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + lines[lines.length - 1];
-		return lines;
+		// Container output can be shared across frames. Decorate a copy once per source.
+		if (this.zoneLines?.source !== lines) {
+			const zoned = lines.slice();
+			zoned[0] = OSC133_ZONE_START + zoned[0];
+			zoned[zoned.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + zoned[zoned.length - 1];
+			this.zoneLines = { source: lines, lines: zoned };
+		}
+		return this.zoneLines.lines;
 	}
 }
