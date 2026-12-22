@@ -348,6 +348,7 @@ describe("InteractiveMode pending user bash output", () => {
 			"updatePendingMessagesDisplay",
 			"getAllQueuedMessages",
 			"flushPendingBashComponents",
+			"resolvePendingFailure",
 			"handleEvent",
 		]) {
 			fakeThis[name] = (InteractiveMode as any).prototype[name].bind(fakeThis);

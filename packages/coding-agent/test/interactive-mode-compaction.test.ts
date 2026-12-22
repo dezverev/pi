@@ -107,10 +107,18 @@ describe("InteractiveMode compaction events", () => {
 		);
 		const [items, messageMeta] = fakeThis.renderSessionItems.mock.calls[0] as [
 			unknown[],
-			Map<unknown, { id: string; timestamp: string }>,
+			Map<unknown, { id: string; timestamp: string; suppressError: boolean }>,
 		];
-		expect(messageMeta.get(items[0])).toEqual({ id: "current", timestamp: "2025-01-02T00:00:00Z" });
-		expect(messageMeta.get(items[2])).toEqual({ id: "previous", timestamp: "2025-01-01T00:00:00Z" });
+		expect(messageMeta.get(items[0])).toEqual({
+			id: "current",
+			timestamp: "2025-01-02T00:00:00Z",
+			suppressError: false,
+		});
+		expect(messageMeta.get(items[2])).toEqual({
+			id: "previous",
+			timestamp: "2025-01-01T00:00:00Z",
+			suppressError: false,
+		});
 	});
 
 	test("renders retained entries and appends the latest summary cost at the bottom", async () => {
