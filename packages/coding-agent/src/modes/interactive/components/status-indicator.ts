@@ -1,4 +1,4 @@
-import { type Component, Loader, type TUI, truncateToWidth } from "@earendil-works/pi-tui";
+import { type Component, Loader, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { WorkingIndicatorOptions } from "../../../core/extensions/index.ts";
 import { theme } from "../theme/theme.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
@@ -50,27 +50,42 @@ export class WorkingStatusIndicator extends StatusIndicator {
 
 export class RetryStatusIndicator extends StatusIndicator {
 	private countdown: CountdownTimer | undefined;
+	private retryLabel = "";
+	private readonly reason: string;
 
-	constructor(ui: TUI, attempt: number, maxAttempts: number, delayMs: number) {
-		const retryMessage = (seconds: number) =>
-			`Retrying (${attempt}/${maxAttempts}) in ${seconds}s... (${keyText("app.interrupt")} to cancel)`;
+	constructor(ui: TUI, attempt: number, maxAttempts: number, delayMs: number, errorMessage = "") {
 		super(
 			"retry",
 			ui,
 			(spinner) => theme.fg("warning", spinner),
 			(text) => theme.fg("muted", text),
-			retryMessage(Math.ceil(delayMs / 1000)),
+			"",
 		);
+		this.reason = /\bconnection[ _-](?:error|reset|interrupted|lost|refused|was closed)\b|\bECONNRESET\b/i.test(
+			errorMessage,
+		)
+			? "Connection interrupted. "
+			: "";
 		this.countdown = new CountdownTimer(
 			delayMs,
 			ui,
 			(seconds) => {
-				this.setMessage(retryMessage(seconds));
+				this.retryLabel = `Retrying (${attempt}/${maxAttempts}) in ${seconds}s... (${keyText("app.interrupt")} to cancel)`;
+				this.setMessage(this.reason + this.retryLabel);
 			},
 			() => {
 				this.countdown = undefined;
 			},
 		);
+	}
+
+	override renderInBorder(width: number): string {
+		// On narrow terminals keep the countdown and cancel binding ahead of the reason.
+		const spinner = this.getRenderedIndicator();
+		if (this.reason && visibleWidth(`${spinner} ${this.reason}${this.retryLabel}`) > width) {
+			return truncateToWidth(`${spinner} ${theme.fg("muted", this.retryLabel)}`, width, "");
+		}
+		return super.renderInBorder(width);
 	}
 
 	override dispose(): void {

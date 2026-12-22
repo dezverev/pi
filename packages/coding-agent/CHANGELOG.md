@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the interactive transcript leaving error messages behind after a successful automatic retry. Connection interruptions now appear in the retry countdown.
+
 ## [1.12.5] - 2026-12-21
 
 ### Changed

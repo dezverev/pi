@@ -1,8 +1,12 @@
+import { stripVTControlCharacters } from "node:util";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, Terminal, TUI, WheelScrollLines } from "@earendil-works/pi-tui";
 import { Container, getKeybindings, isViewportTUI, ScrollView, setKeybindings, Text } from "@earendil-works/pi-tui";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import type { AgentSessionEvent } from "../src/core/agent-session.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import type { SessionEntry } from "../src/core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
 import {
 	BranchSummaryStatusIndicator,
@@ -400,6 +404,267 @@ describe("InteractiveMode transcript rebuild", () => {
 		} finally {
 			ui.stop();
 		}
+	});
+});
+
+describe("InteractiveMode live retries", () => {
+	const failure: AssistantMessage = {
+		role: "assistant",
+		content: [],
+		api: "openai-responses",
+		provider: "openai",
+		model: "test",
+		timestamp: 1,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "error",
+		errorMessage: "Connection error.",
+	};
+
+	const base = { parentId: null, timestamp: new Date(1).toISOString() };
+	function entry(id: string, message: AssistantMessage): SessionEntry {
+		return { ...base, type: "message", id, message };
+	}
+	function omit(targetId: string): SessionEntry {
+		return { ...base, type: "context_edit", id: `omit-${targetId}`, targetId, replacement: null };
+	}
+
+	function liveTranscript() {
+		initTheme("dark");
+		const chat = new Container();
+		const status = new Container();
+		const editor = { onEscape: () => {}, setWorkingStatusIndicator: vi.fn() };
+		const session = {
+			retryAttempt: 0,
+			abortRetry: vi.fn(),
+			sessionManager: { getCwd: () => process.cwd() },
+			settingsManager: {
+				getShowImages: () => false,
+				getImageWidthCells: () => 80,
+				getShowTerminalProgress: () => false,
+				getShowCacheMissNotices: () => false,
+				getCodeBlockIndent: () => "  ",
+			},
+		};
+		const pendingTools = new Map<string, { updateResult: (result: unknown) => void }>();
+		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+			isInitialized: true,
+			runtimeHost: { session },
+			chatContainer: chat,
+			statusContainer: status,
+			defaultEditor: editor,
+			editor,
+			options: { tuiMode: "regular" },
+			ui: { requestRender: vi.fn(), getClearOnShrink: () => false },
+			footer: { invalidate: vi.fn() },
+			programStatus: { handleEvent: vi.fn() },
+			getMarkdownTransformers: () => [],
+			pendingTools,
+			pendingBashComponents: [],
+			getRegisteredToolDefinition: () => undefined,
+		}) as {
+			handleEvent(event: AgentSessionEvent): Promise<void>;
+			clearStatusIndicator(): void;
+			renderSessionEntries(entries: SessionEntry[]): void;
+		};
+		const rebuild = (...entries: SessionEntry[]) => {
+			chat.clear();
+			mode.renderSessionEntries(entries);
+			chat.invalidate();
+		};
+		onTestFinished(() => mode.clearStatusIndicator());
+		const send = (event: AgentSessionEvent) => mode.handleEvent(event);
+		const transcript = () => stripVTControlCharacters(chat.render(120).join("\n"));
+		const fail = async (message = failure, willRetry = true) => {
+			await send({ type: "message_start", message });
+			expect(transcript()).not.toMatch(/Error:|\/bug/);
+			await send({ type: "message_update", message, assistantMessageEvent: { type: "start", partial: message } });
+			expect(transcript()).not.toMatch(/Error:|\/bug/);
+			await send({ type: "message_end", message });
+			chat.invalidate();
+			expect(transcript()).not.toMatch(/Error:|\/bug/);
+			await send({ type: "agent_end", messages: [message], willRetry });
+		};
+		const retry = async (errorMessage = "Connection error.") => {
+			session.retryAttempt = 1;
+			await send({ type: "auto_retry_start", attempt: 1, maxAttempts: 1, delayMs: 3000, errorMessage });
+			return status.render(120).join("\n");
+		};
+		return { send, fail, retry, chat, status, transcript, editor, session, pendingTools, rebuild };
+	}
+
+	it("restores raw partial text but only the last failure on exhaustion", () => {
+		const { rebuild, transcript } = liveTranscript();
+		const partial = entry("first", { ...failure, content: [{ type: "text", text: "partial" }] });
+		rebuild(partial, omit("first"), entry("second", failure), omit("second"));
+		expect(transcript().trim()).toBe("partial");
+		rebuild(partial, omit("first"), entry("second", failure), omit("second"), entry("last", { ...failure }));
+		expect(transcript()).toContain("partial");
+		expect(transcript().match(/Error: Connection error\./g)).toHaveLength(1);
+	});
+
+	it("ignores unrelated edits and honors the latest replacement without projecting its content", () => {
+		const { rebuild, transcript } = liveTranscript();
+		rebuild(
+			entry("raw", { ...failure, content: [{ type: "text", text: "original" }] }),
+			omit("raw"),
+			{ ...base, type: "context_edit", id: "restore", targetId: "raw", replacement: { content: "edited" } },
+			entry("fatal", { ...failure, errorMessage: "Invalid credentials" }),
+			omit("fatal"),
+			entry("tool", { ...failure, content: [{ type: "toolCall", id: "tool", name: "read", arguments: {} }] }),
+			omit("tool"),
+		);
+		expect(transcript()).toContain("original");
+		expect(transcript()).not.toContain("edited");
+		expect(transcript()).toContain("Error: Invalid credentials");
+		expect(transcript().match(/Connection error\./g)).toHaveLength(2);
+	});
+
+	it.each([true, false])("keeps the visible failure pending across rebuild (retry: %s)", async (willRetry) => {
+		const { send, rebuild, transcript, retry, chat } = liveTranscript();
+		await send({ type: "message_start", message: failure });
+		await send({ type: "message_end", message: failure });
+		const component = chat.children[0];
+		rebuild(entry("pending", failure));
+		expect(chat.children[0]).toBe(component);
+		expect(transcript()).not.toContain("Error:");
+		await send({ type: "agent_end", messages: [failure], willRetry });
+		if (willRetry) {
+			await retry();
+			expect(chat.children).toHaveLength(0);
+		} else {
+			expect(transcript()).toContain("Error: Connection error.");
+		}
+	});
+
+	it("reports both terminal failures when a second assistant starts before agent_end", async () => {
+		const { send, transcript } = liveTranscript();
+		const second = { ...failure, errorMessage: "Invalid credentials" };
+		for (const message of [failure, second]) {
+			await send({ type: "message_start", message });
+			await send({ type: "message_end", message });
+		}
+		expect(transcript()).toContain("Error: Connection error.");
+		expect(transcript()).not.toContain("Invalid credentials");
+		await send({ type: "agent_end", messages: [failure, second], willRetry: false });
+		expect(transcript()).toContain("Error: Invalid credentials");
+		expect(transcript().match(/Error:/g)).toHaveLength(2);
+	});
+
+	it.each(["Retry cancelled", "Other failure"])("keeps a permanent error alongside %s", async (finalError) => {
+		const { send, fail, retry, transcript } = liveTranscript();
+		await fail();
+		await retry();
+		await send({ type: "agent_start" });
+		await fail({ ...failure, errorMessage: "Invalid credentials" }, false);
+		await send({ type: "auto_retry_end", success: false, attempt: 1, finalError });
+		await send({ type: "agent_settled", aborted: true });
+		expect(transcript()).toContain("Error: Invalid credentials");
+		expect(transcript()).toContain(`Retry failed after 1 attempts: ${finalError}`);
+		expect(transcript().match(/Error:/g)).toHaveLength(2);
+	});
+
+	it("keeps partial text but never flashes or restores a recovered failure", async () => {
+		const { send, fail, retry, chat, status, transcript } = liveTranscript();
+		const message: AssistantMessage = { ...failure, content: [{ type: "text", text: "partial" }] };
+		await fail(Object.freeze(message));
+		expect(transcript()).toContain("partial");
+		expect(transcript()).not.toContain("Error:");
+		expect(await retry()).toMatch(/Connection interrupted.*Retrying \(1\/1\) in 3s.*to cancel/);
+		chat.invalidate();
+		expect(transcript()).not.toMatch(/Error:|Connection error/);
+		await send({ type: "agent_start" });
+		await send({ type: "turn_start" });
+		const success: AssistantMessage = {
+			...failure,
+			stopReason: "stop",
+			errorMessage: undefined,
+			content: [{ type: "text", text: "recovered" }],
+		};
+		await send({ type: "message_start", message: success });
+		await send({ type: "message_end", message: success });
+		await send({ type: "auto_retry_end", success: true, attempt: 1 });
+		await send({ type: "agent_end", messages: [success], willRetry: false });
+		await send({ type: "agent_settled", aborted: false });
+		chat.invalidate();
+		expect(transcript()).toMatch(/partial[\s\S]*recovered/);
+		expect(transcript()).not.toMatch(/Error:|Connection error|\/bug/);
+		expect(status.render(120)).toEqual([]);
+	});
+
+	it("shows only the final retry failure on exhaustion", async () => {
+		const { send, fail, retry, chat, transcript } = liveTranscript();
+		await fail();
+		await retry();
+		expect(chat.children).toHaveLength(0);
+		await send({ type: "agent_start" });
+		await fail(failure, false);
+		expect(transcript()).toBe("");
+		await send({ type: "auto_retry_end", success: false, attempt: 1, finalError: failure.errorMessage });
+		await send({ type: "agent_settled", aborted: false });
+		chat.invalidate();
+		expect(transcript().trim()).toBe("Error: Retry failed after 1 attempts: Connection error.");
+	});
+
+	it.each(["Connection error.", "Invalid credentials"])("shows a non-retried %s once", async (errorMessage) => {
+		const { send, fail, transcript } = liveTranscript();
+		await fail({ ...failure, errorMessage }, false);
+		expect(transcript()).toContain(`Error: ${errorMessage}`);
+		await send({ type: "agent_settled", aborted: false });
+		expect(transcript().match(/Error:/g)).toHaveLength(1);
+	});
+
+	it("still reports aborts immediately", async () => {
+		const { send, transcript } = liveTranscript();
+		const message: AssistantMessage = { ...failure, stopReason: "aborted", errorMessage: undefined };
+		await send({ type: "message_start", message });
+		await send({ type: "message_end", message });
+		expect(transcript()).toContain("Operation aborted");
+	});
+
+	it("leaves tool call failures with the tool renderer", async () => {
+		const { send, pendingTools, transcript } = liveTranscript();
+		const updateResult = vi.fn();
+		pendingTools.set("tool", { updateResult });
+		const message: AssistantMessage = {
+			...failure,
+			content: [{ type: "toolCall", id: "tool", name: "read", arguments: {} }],
+		};
+		await send({ type: "message_start", message });
+		await send({ type: "message_end", message });
+		expect(updateResult).toHaveBeenCalledWith({
+			content: [{ type: "text", text: "Connection error." }],
+			isError: true,
+		});
+		await send({ type: "agent_settled", aborted: false });
+		expect(transcript()).not.toContain("Error:");
+	});
+
+	it("flushes an announced retry that never starts", async () => {
+		const { send, fail, transcript } = liveTranscript();
+		await fail();
+		await send({ type: "agent_settled", aborted: false });
+		expect(transcript()).toContain("Error: Connection error.");
+	});
+
+	it("keeps unrelated retries generic and reports cancellation", async () => {
+		const { send, fail, retry, transcript, editor, session } = liveTranscript();
+		const originalEscape = editor.onEscape;
+		await fail({ ...failure, errorMessage: "Rate limited" });
+		expect(await retry("Rate limited")).not.toContain("Connection interrupted");
+		editor.onEscape();
+		expect(session.abortRetry).toHaveBeenCalledOnce();
+		await send({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" });
+		await send({ type: "agent_settled", aborted: true });
+		expect(editor.onEscape).toBe(originalEscape);
+		expect(transcript()).toContain("Retry cancelled");
+		expect(transcript()).not.toContain("Rate limited");
 	});
 });
 

@@ -29,6 +29,8 @@ interface MarkdownSlot {
  * Component that renders a complete assistant message
  */
 export class AssistantMessageComponent extends Container {
+	// Live attempts can be invalidated before the session decides whether to retry.
+	deferError = false;
 	private contentContainer: Container;
 	private hideThinkingBlock: boolean;
 	private markdownTheme: MarkdownTheme;
@@ -71,6 +73,10 @@ export class AssistantMessageComponent extends Container {
 		if (message) {
 			this.updateContent(message);
 		}
+	}
+
+	hasContent(): boolean {
+		return this.contentContainer.children.length > 0;
 	}
 
 	override invalidate(): void {
@@ -256,7 +262,7 @@ export class AssistantMessageComponent extends Container {
 						: "Operation aborted";
 				this.contentContainer.addChild(new Spacer(1));
 				this.contentContainer.addChild(new Text(theme.fg("error", abortMessage), this.outputPad, 0));
-			} else if (message.stopReason === "error") {
+			} else if (message.stopReason === "error" && !this.deferError) {
 				const errorMsg = message.errorMessage || "Unknown error";
 				this.contentContainer.addChild(new Spacer(1));
 				this.contentContainer.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));

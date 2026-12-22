@@ -95,6 +95,26 @@ describe("status indicators", () => {
 		}
 	});
 
+	it("keeps the cancel hint and countdown when the connection reason does not fit", () => {
+		initTheme("dark");
+		vi.useFakeTimers();
+		const tui = { requestRender: vi.fn() } as unknown as TUI;
+		const indicator = new RetryStatusIndicator(
+			tui,
+			1,
+			3,
+			3000,
+			"Connection error.: EPROTO: The TLS handshake failed.",
+		);
+		try {
+			expect(stripAnsi(indicator.renderInBorder(80))).toContain("Connection interrupted. Retrying (1/3) in 3s");
+			vi.advanceTimersByTime(1000);
+			expect(stripAnsi(indicator.renderInBorder(45))).toMatch(/Retrying \(1\/3\) in 2s.*to cancel\)/);
+		} finally {
+			indicator.dispose();
+		}
+	});
+
 	it("disposes retry countdown updates", () => {
 		initTheme("dark");
 		vi.useFakeTimers();

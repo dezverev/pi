@@ -580,6 +580,7 @@ export class InteractiveMode {
 
 	// Auto-retry state
 	private retryEscapeHandler?: () => void;
+	private pendingFailure?: { component: AssistantMessageComponent; message: AssistantMessage };
 
 	// Messages queued while compaction is running
 	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
@@ -2434,6 +2435,7 @@ export class InteractiveMode {
 		this.pendingMessagesContainer.clear();
 		this.pendingBashComponents = [];
 		this.compactionQueuedMessages = [];
+		this.pendingFailure = undefined;
 		this.streamingComponent = undefined;
 		this.streamingMessage = undefined;
 		this.pendingTools.clear();
@@ -3839,6 +3841,19 @@ export class InteractiveMode {
 		});
 	}
 
+	private resolvePendingFailure(action: "show" | "discard"): void {
+		if (!this.pendingFailure) return;
+		const { component, message } = this.pendingFailure;
+		this.pendingFailure = undefined;
+		if (action === "show") {
+			component.deferError = false;
+			component.updateContent(message);
+			this.maybeSuggestBugReport(message);
+		} else if (!component.hasContent()) {
+			this.chatContainer.removeChild(component);
+		}
+	}
+
 	private async handleEvent(event: AgentSessionEvent): Promise<void> {
 		if (!this.isInitialized) {
 			await this.init();
@@ -3854,6 +3869,7 @@ export class InteractiveMode {
 
 		switch (event.type) {
 			case "agent_start":
+				this.resolvePendingFailure("show");
 				this.pendingTools.clear();
 				// Restore main escape handler if retry handler is still active
 				// (retry success event fires later, but we need main handler now)
@@ -3948,6 +3964,7 @@ export class InteractiveMode {
 					this.updatePendingMessagesDisplay();
 					this.ui.requestRender();
 				} else if (event.message.role === "assistant") {
+					this.resolvePendingFailure("show");
 					this.streamingComponent = new AssistantMessageComponent(
 						undefined,
 						this.hideThinkingBlock,
@@ -3956,6 +3973,7 @@ export class InteractiveMode {
 						this.outputPad,
 						this.getMarkdownTransformers(),
 					);
+					this.streamingComponent.deferError = true;
 					this.streamingMessage = event.message;
 					this.chatContainer.addChild(this.streamingComponent);
 					this.streamingComponent.updateContent(this.streamingMessage, true);
@@ -4025,7 +4043,14 @@ export class InteractiveMode {
 							});
 						}
 						this.pendingTools.clear();
-						this.maybeSuggestBugReport(this.streamingMessage);
+						if (
+							this.streamingMessage.stopReason === "error" &&
+							!this.streamingMessage.content.some((block) => block.type === "toolCall")
+						) {
+							this.pendingFailure = { component: this.streamingComponent, message: this.streamingMessage };
+						} else {
+							this.maybeSuggestBugReport(this.streamingMessage);
+						}
 					} else {
 						// Args are now complete - trigger diff computation for edit tools
 						for (const [, component] of this.pendingTools.entries()) {
@@ -4093,6 +4118,8 @@ export class InteractiveMode {
 			}
 
 			case "agent_end":
+				// Exhaustion also reports willRetry=false, but auto_retry_end owns its final error.
+				if (!event.willRetry && !this.session.retryAttempt) this.resolvePendingFailure("show");
 				if (this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(false);
 				}
@@ -4108,6 +4135,7 @@ export class InteractiveMode {
 				break;
 
 			case "agent_settled":
+				this.resolvePendingFailure("show");
 				// The session records deferred user bash results when the run settles; show them there too.
 				this.flushPendingBashComponents();
 				this.ui.requestRender();
@@ -4187,19 +4215,22 @@ export class InteractiveMode {
 			}
 
 			case "auto_retry_start": {
+				this.resolvePendingFailure("discard");
 				// Set up escape to abort retry
 				this.retryEscapeHandler = this.defaultEditor.onEscape;
 				this.defaultEditor.onEscape = () => {
 					this.session.abortRetry();
 				};
-				this.showStatusIndicator(
-					new RetryStatusIndicator(this.ui, event.attempt, event.maxAttempts, event.delayMs),
-				);
+				const { attempt, maxAttempts, delayMs, errorMessage } = event;
+				this.showStatusIndicator(new RetryStatusIndicator(this.ui, attempt, maxAttempts, delayMs, errorMessage));
 				this.ui.requestRender();
 				break;
 			}
 
 			case "auto_retry_end": {
+				// A late cancellation can end the retry without reporting the last assistant failure.
+				const represented = !event.success && event.finalError === this.pendingFailure?.message.errorMessage;
+				this.resolvePendingFailure(represented ? "discard" : "show");
 				// Restore escape handler
 				if (this.retryEscapeHandler) {
 					this.defaultEditor.onEscape = this.retryEscapeHandler;
@@ -4324,7 +4355,7 @@ export class InteractiveMode {
 
 	private addMessageToChat(
 		message: AgentMessage,
-		options?: { populateHistory?: boolean; messageId?: string; timestamp?: string },
+		options?: { populateHistory?: boolean; messageId?: string; timestamp?: string; suppressError?: boolean },
 	): void {
 		switch (message.role) {
 			case "bashExecution": {
@@ -4444,8 +4475,12 @@ export class InteractiveMode {
 				break;
 			}
 			case "assistant": {
+				if (this.pendingFailure?.message === message) {
+					this.chatContainer.addChild(this.pendingFailure.component);
+					break;
+				}
 				const assistantComponent = new AssistantMessageComponent(
-					message,
+					undefined,
 					this.hideThinkingBlock,
 					this.getMarkdownThemeWithSettings(),
 					this.hiddenThinkingLabel,
@@ -4454,6 +4489,9 @@ export class InteractiveMode {
 					options?.messageId,
 					options?.timestamp,
 				);
+				assistantComponent.deferError = options?.suppressError ?? false;
+				assistantComponent.updateContent(message);
+				if (assistantComponent.deferError && !assistantComponent.hasContent()) break;
 				this.chatContainer.addChild(assistantComponent);
 				break;
 			}
@@ -4469,7 +4507,7 @@ export class InteractiveMode {
 
 	private renderSessionItems(
 		items: readonly RenderSessionItem[],
-		messageMeta?: Map<AgentMessage, { id: string; timestamp: string }>,
+		messageMeta?: Map<AgentMessage, { id: string; timestamp: string; suppressError: boolean }>,
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 	): void {
 		this.pendingTools.clear();
@@ -4504,6 +4542,7 @@ export class InteractiveMode {
 			if (message.role === "assistant") {
 				const meta = messageMeta?.get(message);
 				this.addMessageToChat(message, {
+					suppressError: meta?.suppressError,
 					messageId: meta?.id,
 					timestamp: meta?.timestamp,
 				});
@@ -4583,14 +4622,25 @@ export class InteractiveMode {
 	): void {
 		// Selection coordinates point into the transcript being replaced (#9311).
 		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
-		const messageMeta = new Map<AgentMessage, { id: string; timestamp: string }>();
+		// Keep the raw transcript; only use the latest edit to identify omitted retry failures.
+		const omitted = new Set<string>();
+		for (const entry of entries) {
+			if (entry.type !== "context_edit") continue;
+			if (entry.replacement === null) omitted.add(entry.targetId);
+			else omitted.delete(entry.targetId);
+		}
+		const messageMeta = new Map<AgentMessage, { id: string; timestamp: string; suppressError: boolean }>();
 		const items = entries.flatMap((entry): RenderSessionItem[] => {
 			if (entry.type === "custom" || (entry.type === "usage" && entry.kind === "cache_warm")) {
 				return [entry];
 			}
 			const messages = sessionEntryToContextMessages(entry);
 			for (const msg of messages) {
-				messageMeta.set(msg, { id: entry.id, timestamp: entry.timestamp });
+				messageMeta.set(msg, {
+					id: entry.id,
+					timestamp: entry.timestamp,
+					suppressError: omitted.has(entry.id) && msg.role === "assistant" && isRetryableAssistantError(msg),
+				});
 			}
 			if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage && messages.length > 0) {
 				return [...messages, { type: "compaction_cost", kind: entry.type, usage: entry.usage }];
