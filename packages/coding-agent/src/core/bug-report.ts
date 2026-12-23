@@ -191,7 +191,8 @@ export function collectBugReportDiagnostics(
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		assistantMessageCount++;
 		const message = entry.message;
-		const diagnostics = message.diagnostics ?? [];
+		// Local transport sampling must not pull successful turns and provider text into diagnostics.json.
+		const diagnostics = message.diagnostics?.filter((record) => record.type !== "openai_transport") ?? [];
 		if (
 			diagnostics.length === 0 &&
 			message.stopReason !== "error" &&

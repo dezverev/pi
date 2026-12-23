@@ -26,6 +26,7 @@ import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import { prepareResponsesPrompt, processResponsesStream } from "./openai-responses-shared.ts";
+import { instrumentResponsesFetch } from "./openai-responses-transport.ts";
 import { buildBaseOptions, resolveSamplingParams } from "./simple-options.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
@@ -193,7 +194,9 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				apiKey,
 				options?.headers,
 				options?.identity,
-				options?.fetch,
+				model.provider === "openai" && getProviderEnvValue("PI_OPENAI_TRANSPORT_DIAGNOSTICS", options?.env) === "1"
+					? instrumentResponsesFetch(output, options?.fetch ?? globalThis.fetch)
+					: options?.fetch,
 				cacheSessionId,
 			);
 			let params = buildParams(

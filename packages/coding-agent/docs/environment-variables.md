@@ -87,6 +87,7 @@ These variables are read by Pi itself. zzpi keeps the Pi config and session dire
 | `PI_TELEMETRY` | Override provider attribution headers: `1`/`true`/`yes` or `0`/`false`/`no` |
 | `PI_CODEMODE_MAX_WORKERS` | Maximum codemode workers alive at once across all sessions in the process; default `2`. Each worker's script may use up to 256 MB. Raise it when one process runs several sessions, such as in-process subagents. Further scripts wait for a free worker. See [Codemode](codemode.md) |
 | `PI_CACHE_RETENTION` | Set to `long` for extended provider prompt caching where supported |
+| `PI_OPENAI_TRANSPORT_DIAGNOSTICS` | Set to `1` to record [OpenAI Responses request diagnostics](#openai-responses-request-diagnostics) in assistant messages. Off by default. |
 | `PI_SHARE_VIEWER_URL` | Override the base URL used by `/share` |
 | `PI_RADIUS_GATEWAY` | Override the Radius gateway origin used by `/bug` uploads |
 | `PI_CLEAR_ON_SHRINK` | Set to `1` to clear empty rows when rendered content shrinks; the `terminal.clearOnShrink` setting takes precedence. See [Settings](settings.md) |
@@ -101,3 +102,15 @@ These variables are read by Pi itself. zzpi keeps the Pi config and session dire
 | `HTTP_PROXY`, `HTTPS_PROXY` | Proxy outbound HTTP requests |
 
 Provider credentials such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and provider-specific configuration are listed in [Providers](providers.md#use-an-api-key-from-the-environment).
+
+## OpenAI Responses request diagnostics
+
+Run `PI_OPENAI_TRANSPORT_DIAGNOSTICS=1 zzpi` to compare successful requests with intermittent failures on the `openai` provider's `openai-responses` API. Each fetch attempt adds an `openai_transport` record to the assistant message's `diagnostics` array. Provider retries increment `attempt`; a session retry starts a new assistant message. The records are saved with [persistent sessions](session-format.md). `/bug` excludes them from `diagnostics.json`, but they remain in the transcript if you choose to share it. The diagnostics do not copy prompts, response bodies, URLs, headers, credentials, stacks or error text. The session itself still contains the conversation.
+
+`requestBytes` is the serialized UTF-8 JSON body size, not the number of bytes delivered. `elapsedMs` runs from fetch start until response headers (`headers`, with HTTP status), rejection (`failed`, with a known network code when available), or cancellation (`aborted`). It does not isolate DNS, TCP, TLS or upload time. A stream can still fail after headers. Compare the runtime and version alongside `stopReason` and `durationMs` on the final message.
+
+Run [`zzpi transport-summary`](cli.md#openai-transport-summary) for aggregate failure rates by runtime, request size and error code. To inspect individual attempts in one saved session:
+
+```sh
+jq -c 'select(.type == "message" and .message.role == "assistant") | .message as $m | $m.diagnostics[]? | select(.type == "openai_transport") | {timestamp, details, stopReason: $m.stopReason, durationMs: $m.durationMs}' session.jsonl
+```

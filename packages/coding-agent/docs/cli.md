@@ -15,6 +15,7 @@ pi config [options]
 pi auth login <provider> [--api-key] [--no-browser]
 pi auth logout <provider>
 pi auth <check|print-api-key|print-bearer-token> [options]
+zzpi transport-summary [--session-dir <dir>]
 pi mcp <add|remove|list|login|logout> [options]
 ```
 
@@ -306,6 +307,21 @@ export PI_SELF_UPDATE_COMMAND="mise use -g npm:{packageName}@{version}"
 - `pi update --extension <source>` is an alias for `pi update <source>`.
 - `-a`, `--approve` trusts project-local files for one command. `-na`, `--no-approve` ignores trust-gated project-local files.
 - Append `-h` or `--help` to a command for its exact usage and option constraints.
+
+## OpenAI transport summary
+
+Enable [request diagnostics](environment-variables.md#openai-responses-request-diagnostics) on each machine for normal OpenAI Responses sessions. Later, run the summary locally. No API key or network access is needed to read the report.
+
+```sh
+PI_OPENAI_TRANSPORT_DIAGNOSTICS=1 zzpi
+zzpi transport-summary
+```
+
+The report groups recorded fetch attempts by runtime version and serialized request size. Failure rates and individual error-code rates use all non-aborted attempts in that group as the denominator. Any HTTP response, including a 429 or 503, means headers arrived. Only a fetch that failed before headers counts as a transport failure. Later stream errors are not counted. Retries count separately. Aborts are listed separately.
+
+The command reads `.jsonl` files in the session directory and one level of project directories. It ignores symlinks and deduplicates attempts copied into forked sessions. It uses `--session-dir <dir>`, then `PI_CODING_AGENT_SESSION_DIR`, then the global `sessionDir` setting, then the agent profile's `sessions` directory. Project settings are ignored. Use `--session-dir` for a separate project or subagent session directory.
+
+Share the summary rather than the session files. It contains aggregate numbers and known runtime and network labels, not file paths, session IDs, messages or raw errors. Sessions recorded without diagnostics have no samples.
 
 ## Credential commands
 

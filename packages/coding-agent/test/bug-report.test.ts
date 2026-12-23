@@ -9,8 +9,9 @@ import {
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import type { AgentSession } from "../src/core/agent-session.ts";
-import { redactJsonValue, redactUrl } from "../src/core/bug-report.ts";
+import { collectBugReportDiagnostics, redactJsonValue, redactUrl } from "../src/core/bug-report.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 import { reportBug } from "../src/modes/interactive/bug-report.ts";
 import { ExtensionEditorComponent } from "../src/modes/interactive/components/extension-editor.ts";
 import { ExtensionSelectorComponent } from "../src/modes/interactive/components/extension-selector.ts";
@@ -87,6 +88,40 @@ describe("bug report prompt", () => {
 });
 
 describe("bug report redaction", () => {
+	it("keeps local transport sampling out of the report without dropping other diagnostics", () => {
+		const session = SessionManager.inMemory();
+		const sample = { type: "openai_transport", timestamp: 1, details: { requestBytes: 123 } };
+		const message = {
+			role: "assistant" as const,
+			api: "openai-responses" as const,
+			provider: "openai",
+			model: "test",
+			timestamp: 1,
+			content: [],
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		};
+		session.appendMessage({
+			...message,
+			stopReason: "stop",
+			rawStopReason: "completed.private",
+			diagnostics: [sample],
+		});
+		const other = { type: "provider_transport_failure", timestamp: 2 };
+		session.appendMessage({ ...message, stopReason: "error", diagnostics: [sample, other] });
+		const report = collectBugReportDiagnostics(session);
+		expect(report.assistantMessageCount).toBe(2);
+		expect(report.assistant).toMatchObject([{ stopReason: "error", diagnostics: [other] }]);
+		expect(JSON.stringify(report)).not.toContain("private");
+		expect(JSON.stringify(session.getEntries())).toContain("openai_transport");
+	});
+
 	it("removes URL credentials and secret query parameters", () => {
 		expect(redactUrl("https://user:pass@proxy.example.com:8080/")).toBe("https://proxy.example.com:8080/");
 		expect(redactUrl("git:https://pat@github.com/org/repo")).toBe("git:https://github.com/org/repo");

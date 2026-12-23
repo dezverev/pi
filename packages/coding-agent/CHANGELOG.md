@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Local transport summary](docs/cli.md#openai-transport-summary):** Run `zzpi transport-summary` to compare OpenAI connection failure rates by runtime, request size and error code without sharing session files.
+
+### Added
+
+- Added opt-in [OpenAI Responses request diagnostics](docs/environment-variables.md#openai-responses-request-diagnostics) to compare runtime, request size and timing across successful and failed requests.
+
 ## [1.12.6] - 2026-12-22
 
 ### Fixed

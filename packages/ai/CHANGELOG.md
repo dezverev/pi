@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in OpenAI Responses request diagnostics (`PI_OPENAI_TRANSPORT_DIAGNOSTICS=1`) with runtime, request size, time to headers or failure, and HTTP status or known network error code.
+
 ## [1.12.6] - 2026-12-22
 
 ## [1.12.5] - 2026-12-21
