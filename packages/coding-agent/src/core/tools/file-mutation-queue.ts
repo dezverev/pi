@@ -6,6 +6,11 @@ import { getPathComparisonKey } from "../../utils/paths.ts";
 /** Keep each worker's live permission check with its asynchronous write, including queue waits. */
 export const mutationGuard = new AsyncLocalStorage<() => void>();
 
+/** Private evidence from local executors, independent of the permission guard. */
+export const mutationObserver = new AsyncLocalStorage<
+	(toolCallId: string, tool: "write" | "edit", absolutePath: string) => void
+>();
+
 const fileMutationQueues = new Map<string, Promise<void>>();
 let registrationQueue = Promise.resolve();
 

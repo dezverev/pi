@@ -16,6 +16,7 @@ import {
 	ImplementationAdmissionError,
 	type ManagedImplementationRequest,
 	type SubagentTaskManager,
+	statusSplitGuidance,
 	type TaskStatus,
 } from "./task-manager.ts";
 
@@ -165,6 +166,7 @@ function status(s: TaskStatus, projectVisible: boolean) {
 		childCount,
 		activeChildren,
 		reason,
+		splitGuidance: statusSplitGuidance(s),
 		possiblePartialEdits,
 		accountingIncomplete,
 	};

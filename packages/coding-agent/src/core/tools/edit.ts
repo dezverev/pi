@@ -11,7 +11,7 @@ import {
 	generateEditDiff,
 	normalizeToLF,
 } from "./edit-diff.ts";
-import { mutationGuard, withFileMutationQueues } from "./file-mutation-queue.ts";
+import { mutationGuard, mutationObserver, withFileMutationQueues } from "./file-mutation-queue.ts";
 import { findFile, readCandidates } from "./path-utils.ts";
 import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -157,7 +157,7 @@ export function createEditToolDefinition(
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		renderShell: "self",
 		prepareArguments: prepareEditArguments,
-		async execute(_toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, ctx?: ExtensionContext) {
+		async execute(toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, ctx?: ExtensionContext) {
 			if (signal?.aborted) throw new Error("Operation aborted");
 			const { path, edits } = validateEditInput(input);
 			const candidates = readCandidates(path, ctx?.cwd || cwd);
@@ -212,6 +212,7 @@ export function createEditToolDefinition(
 						bom +
 						(content === normalizedContent ? newContent : applyReplacementsToOriginal(content, replacements));
 					mutationGuard.getStore()?.();
+					if (ops === defaultEditOperations) mutationObserver.getStore()?.(toolCallId, "edit", absolutePath);
 					await ops.writeFile(absolutePath, finalContent);
 					throwIfAborted();
 

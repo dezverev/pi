@@ -2,7 +2,7 @@ import { mkdir as fsMkdir, writeFile as fsWriteFile } from "fs/promises";
 import { dirname } from "path";
 import { type Static, Type } from "typebox";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
-import { mutationGuard, withFileMutationQueue } from "./file-mutation-queue.ts";
+import { mutationGuard, mutationObserver, withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { writeRenderers } from "./renderers/write.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -55,7 +55,7 @@ export function createWriteToolDefinition(
 		parameters: writeSchema,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
 		async execute(
-			_toolCallId,
+			toolCallId,
 			{ path, content }: { path: string; content: string },
 			signal?: AbortSignal,
 			_onUpdate?,
@@ -80,6 +80,7 @@ export function createWriteToolDefinition(
 
 				// Write the file contents.
 				mutationGuard.getStore()?.();
+				if (ops === defaultWriteOperations) mutationObserver.getStore()?.(toolCallId, "write", absolutePath);
 				await ops.writeFile(absolutePath, content);
 				throwIfAborted();
 

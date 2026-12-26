@@ -22,7 +22,7 @@ import { type ManualIssueFactory, type ManualJob, prepareManualJob } from "./man
 import { SUBAGENT_NAMES, type SubagentName } from "./names.ts";
 import type { IssuedContext } from "./selected-context.ts";
 import { createSidetaskTool, validateSidetask } from "./sidetask.ts";
-import type { ManagedImplementationRequest, SubagentTaskManager } from "./task-manager.ts";
+import type { ManagedImplementationRequest, SplitReason, SubagentTaskManager } from "./task-manager.ts";
 
 export { SubagentTaskManager } from "./task-manager.ts";
 export { TaskTools } from "./task-tools.ts";
@@ -689,15 +689,15 @@ export class ForegroundDispatch {
 							: undefined,
 				},
 				execute: async (taskContext, token, ctx, onUpdate) => {
-					let cleanDecomposition = false;
+					let splitReason: SplitReason | undefined;
 					const invocation: ChildEnvironment = {
 						...env,
 						customHost,
 						requireIsolation: group && role === "visual-critic",
-						onCleanDecomposition:
+						onDecomposition:
 							role === "implementationsubagent" && !detached
-								? () => {
-										cleanDecomposition = true;
+								? (reason) => {
+										splitReason = reason;
 									}
 								: undefined,
 						taskContext,
@@ -746,7 +746,7 @@ export class ForegroundDispatch {
 					if (role === "implementationsubagent" && value.details?.handoffAccepted !== true)
 						return {
 							state: "blocked",
-							reason: cleanDecomposition ? "clean_decomposition" : "handoff_rejected",
+							reason: splitReason ?? "handoff_rejected",
 							value,
 						};
 					return { state: "completed", value };

@@ -25,7 +25,15 @@ import type { ModelRuntime } from "../model-runtime.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
 import { SettingsManager } from "../settings-manager.ts";
-import { type ChildActivity, createChildActivity, ledgerOnlyTrace, recordChildUsage, scoutTrace } from "./activity.ts";
+import { mutationObserver } from "../tools/file-mutation-queue.ts";
+import {
+	type ChildActivity,
+	createChildActivity,
+	type LedgerTraceFailure,
+	ledgerOnlyTrace,
+	recordChildUsage,
+	scoutTrace,
+} from "./activity.ts";
 import { customNativeTools } from "./custom-actions.ts";
 import type { CustomAgentRunner } from "./custom-agent.ts";
 import type { CustomAgentEntry } from "./custom-catalog.ts";
@@ -47,12 +55,12 @@ import { readProjectSubagentModel } from "./project-model.ts";
 import type { RustSymbols } from "./rust-symbols.ts";
 import { type IssuedContext, selectedContext } from "./selected-context.ts";
 import type { SidetaskRunner } from "./sidetask.ts";
-import type { TaskContext } from "./task-manager.ts";
+import type { SplitReason, TaskContext } from "./task-manager.ts";
 
 export interface ChildEnvironment {
 	requireIsolation?: boolean;
 	customHost?: CustomSpecialistHost;
-	onCleanDecomposition?: () => void;
+	onDecomposition?: (reason: SplitReason) => void;
 	taskContext?: TaskContext;
 	checkProfile?: (model: string, thinking: string) => void;
 	takeQueuedRuntime?: () => ModelRuntime | undefined;
@@ -77,6 +85,7 @@ export type ChildModelResolutionFailure =
 
 export type ChildResult = ChildActivity & {
 	ledgerOnly?: true;
+	ledgerOnlyFailure?: LedgerTraceFailure;
 	sessionFile?: string;
 	isolated: boolean;
 	durationMs: number;
@@ -830,7 +839,7 @@ async function executeChild(
 		let interrupted: { status: "failed" | "loop_detected"; text: string } | undefined;
 		const repeated = createLoopCheck();
 		const native = (name: string) => session.captureCustomAgentPermissions().nativeCallable.includes(name);
-		const trace = isImplementation && task.ledger ? ledgerOnlyTrace(cwd, task.ledger, native) : undefined;
+		const trace = isImplementation && task.ledger ? ledgerOnlyTrace(cwd, task.ledger, native, "observed") : undefined;
 		if (trace && environment.taskContext) implementationTraces.set(environment.taskContext, trace);
 		const scout = cleanup?.parentTrace
 			? scoutTrace(native, () => {
@@ -892,11 +901,18 @@ async function executeChild(
 			)
 				throw new Error("Blind visual review requires an isolated critic profile.");
 			if (cleanup) checkSession();
-			await session.prompt(task.prompt, {
-				expandPromptTemplates: false,
-				images: task.images,
-				preflightSignal: signal,
-			});
+			const prompt = () =>
+				session.prompt(task.prompt, {
+					expandPromptTemplates: false,
+					images: task.images,
+					preflightSignal: signal,
+				});
+			let ledgerOnlyFailure: LedgerTraceFailure | undefined;
+			if (trace) {
+				if (!traceCoversExecution()) ledgerOnlyFailure = "external_startup";
+				await mutationObserver.run(trace.observeMutation, prompt);
+				ledgerOnlyFailure ??= trace.failure() ?? (traceCoversExecution() ? undefined : "external_startup");
+			} else await prompt();
 			if (cleanup && scout && traceCoversExecution())
 				cleanup.verifiedScout = () => !signal.aborted && scout.verified();
 			const details = {
@@ -905,7 +921,7 @@ async function executeChild(
 				isolated,
 				durationMs: performance.now() - startedAt,
 				stopReason: final?.stopReason,
-				...(trace?.verified() && traceCoversExecution() && { ledgerOnly: true as const }),
+				...(trace && (ledgerOnlyFailure ? { ledgerOnlyFailure } : { ledgerOnly: true as const })),
 			};
 			if (signal.aborted) return { ...details, ...abortResult(timeout) };
 			if (interrupted) return { ...details, ...interrupted };

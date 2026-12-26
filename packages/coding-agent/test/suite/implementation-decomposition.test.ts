@@ -35,6 +35,7 @@ async function recoverySession(
 	harness: Awaited<ReturnType<typeof createHarness>>,
 	taskControls = false,
 	redact?: "task_start" | "task_status" | "context" | typeof role,
+	goal = false,
 ) {
 	const cwd = harness.tempDir;
 	const agentDir = join(cwd, "agent");
@@ -50,6 +51,11 @@ async function recoverySession(
 		join(profile, "settings.json"),
 		JSON.stringify({ defaultProvider: model.provider, defaultModel: model.id }),
 	);
+	if (goal) {
+		const analyzer = join(agentDir, "subagents", "goalanalyzer");
+		mkdirSync(analyzer);
+		writeFileSync(join(analyzer, "settings.json"), readFileSync(join(profile, "settings.json")));
+	}
 	const settingsManager = SettingsManager.inMemory({
 		subagentExecutionMode: "managed",
 		subagentTasks: { backgroundExecution: taskControls },
@@ -95,6 +101,7 @@ async function recoverySession(
 		tools: [
 			role,
 			"read",
+			...(goal ? ["goalanalyzer"] : []),
 			...(taskControls ? ["task_start", "task_status", "task_wait", "task_result", "task_cancel"] : []),
 		],
 	});
@@ -109,7 +116,113 @@ function confidenceLedger(ctx: Parameters<FauxResponseFactory>[0], final: number
 	return markers.map((marker) => marker.replace(/final:\d+%/, `final:${final}%`)).join("\n");
 }
 
+// #15: the parent inspects a scope stop, then explicitly assigns K1 without replaying K.
+test.each(["exact", "fallback"])("/goal continues a managed split after an %s ledger edit", async (spelling) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness, false, undefined, true);
+		const implementationDoc = `${IMPLEMENTATION_DOC_ROOT}/export plan.md`;
+		const path = `${IMPLEMENTATION_DOC_ROOT}/ledgers/export plan.ledger.md`;
+		const editPath = spelling === "exact" ? path : path.replace(" ", "\u00a0");
+		writeFileSync(join(harness.tempDir, implementationDoc), "Approved export plan");
+		const assign = (task: string) => call(role, { ...request, implementationDoc, task });
+		const completed = fauxAssistantMessage("## Status\ncompleted\n## Confidence\n85%");
+		let history = "";
+		const append = (ctx: Parameters<FauxResponseFactory>[0]) => {
+			history += `${history ? "\n" : ""}${confidenceLedger(ctx, 85)}`;
+			return call("write", { path, content: history });
+		};
+		let inspected = "";
+		let workerPrompt = "";
+		harness.setResponses([
+			assign("I: Define the export header"),
+			append,
+			completed,
+			assign("J: Check header requirements"),
+			append,
+			completed,
+			assign(`K: ${request.task}`),
+			call("read", { path: implementationDoc }),
+			call("read", { path }),
+			(ctx) => {
+				const prior = history;
+				history += `\n${confidenceLedger(ctx, 79).replace(":initial:85%", ":initial:79%")}`;
+				return call("edit", { path: editPath, edits: [{ oldText: prior, newText: history }] });
+			},
+			fauxAssistantMessage(report),
+			call("read", { path }),
+			(ctx) => {
+				const last = ctx.messages.at(-1);
+				if (last?.role === "toolResult" && last.toolName === "read") inspected = contentText(last.content);
+				return assign("K1: Write only the empty export fixture");
+			},
+			(ctx) => {
+				const user = ctx.messages.findLast((m) => m.role === "user");
+				workerPrompt = user ? contentText(user.content) : "";
+				return call("write", { path: "export.csv", content: "header\n" });
+			},
+			call("read", { path: "export.csv" }),
+			append,
+			completed,
+			fauxAssistantMessage("Fixture ready."),
+			fauxAssistantMessage(JSON.stringify({ verdict: "DONE", evidence: "Fixture header verified." })),
+		]);
+		await session.prompt("/goal Prepare the header and implement the export fixture.");
+		const results = session.messages.filter((m) => m.role === "toolResult").filter((m) => m.toolName === role);
+		const accepted = { isError: false, details: { handoffAccepted: true, status: "completed" } };
+		expect(results).toMatchObject([
+			accepted,
+			accepted,
+			{
+				isError: false,
+				details: {
+					handoffAccepted: false,
+					pieceStatus: "needs-decomposition",
+					confidenceEvidenceValid: true,
+					confidenceCheckpointCount: 2,
+					minimumObservedConfidence: 79,
+					splitReason: "clean_decomposition",
+					splitGuidance: expect.stringContaining("submit a smaller piece separately"),
+				},
+			},
+			accepted,
+		]);
+		expect(contentText(results[2].content)).toContain("do not replay");
+		expect(inspected).toContain(":initial:79%");
+		expect(inspected).toContain(":final:79%");
+		expect(workerPrompt).toContain("K1: Write only the empty export fixture");
+		expect(workerPrompt).not.toContain(`K: ${request.task}`);
+		expect(readFileSync(join(harness.tempDir, path), "utf8")).toBe(history);
+		expect(readFileSync(join(harness.tempDir, "export.csv"), "utf8")).toBe("header\n");
+		const jobs = session.subagentTaskManager!.list();
+		const { runId, goalId } = jobs[0];
+		expect(runId).toBeTruthy();
+		expect(goalId).toBeTruthy();
+		const worker = { role, runId, goalId, detached: false, state: "completed" };
+		expect(jobs).toMatchObject([
+			worker,
+			worker,
+			{ ...worker, state: "blocked", reason: "clean_decomposition" },
+			worker,
+			{ role: "goalanalyzer", goalId, state: "completed" },
+		]);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #15: surface unsafe splits on the original handoff, not just on the next admission.
+const unsafeSplits = new Map([
+	["mixed", "split_non_ledger_mutation"],
+	["shell", "split_shell"],
+	["startup scout", "split_missing_scout_verification"],
+	["changed design", "split_design_changed"],
+	["approval", "split_approval_required"],
+	["mismatch", "split_invalid_evidence"],
+]);
 const scenarios = [
+	"changed design",
+	"approval",
 	"clean",
 	"direct scout",
 	"batch scout",
@@ -159,7 +272,8 @@ test.each(scenarios)("managed decomposition: %s", async (scenario) => {
 				writeFileSync(join(scoutProfile, "mcp.json"), JSON.stringify({ mcpServers: { local } }));
 			}
 		}
-		const inspect = scenario === "batch scout";
+		const reason = unsafeSplits.get(scenario);
+		const inspect = scenario === "batch scout" || !!reason;
 		const settingsManager = SettingsManager.inMemory({
 			subagentExecutionMode: "managed",
 			useReadSubagent: true,
@@ -214,9 +328,15 @@ test.each(scenarios)("managed decomposition: %s", async (scenario) => {
 					: scenario === "shell"
 						? call("bash", { command: "echo test" })
 						: call("read", { path: scenario === "failed read" ? "missing.txt" : request.implementationDoc }),
-				fauxAssistantMessage(scenario === "malformed" ? "needs-decomposition" : reply),
+				() => {
+					if (scenario === "changed design") writeFileSync(join(cwd, request.implementationDoc), "Changed");
+					if (scenario === "approval")
+						return fauxAssistantMessage(`${reply}\n## User approval required\nApprove an external destination.`);
+					return fauxAssistantMessage(scenario === "malformed" ? "needs-decomposition" : reply);
+				},
 				call("read", { path: ledger }),
-				...(inspect
+				...(reason ? [() => call("task_status", { id: session.subagentTaskManager!.list()[0].id })] : []),
+				...(scenario === "batch scout"
 					? [call("task_status", {}), () => call("task_result", { id: session.subagentTaskManager!.list()[0].id })]
 					: []),
 				call(role, { ...request, task: "Write only the empty export fixture" }),
@@ -235,7 +355,21 @@ test.each(scenarios)("managed decomposition: %s", async (scenario) => {
 			});
 			const jobs = session.subagentTaskManager!.list();
 			expect(existsSync(join(cwd, "startup-marker"))).toBe(scenario === "startup scout");
-			if (inspect) {
+			if (reason) {
+				const status = session.messages
+					.filter((m) => m.role === "toolResult")
+					.find((m) => m.toolName === "task_status");
+				const guidance = expect.stringContaining("fresh user prompt");
+				expect(results[0].details).toMatchObject({ splitReason: reason, splitGuidance: guidance });
+				expect(results[0].details).not.toHaveProperty("rejectedTaskId");
+				expect(jobs[0].reason).toBe(reason);
+				const snapshot = JSON.parse(contentText(status!.content));
+				expect(snapshot).toMatchObject({ id: jobs[0].id, reason, splitGuidance: guidance });
+				for (const result of results)
+					expect(contentText(result.content)).toContain(`[${reason}] ${snapshot.splitGuidance}`);
+				expect(results[1].isError).toBe(true);
+			}
+			if (scenario === "batch scout") {
 				const diagnostic = session.messages.find((m) => m.role === "toolResult" && m.toolName === "task_result");
 				expect(JSON.stringify(diagnostic)).toContain("original implementationsubagent tool response");
 			}

@@ -23,6 +23,7 @@ import {
 	requiresImplementationUserApproval,
 } from "./implementation-piece.ts";
 import { getImplementationGuidelines } from "./implementation-prompt.ts";
+import { type SplitReason, splitGuidance } from "./implementation-split.ts";
 import { limitReport } from "./report.ts";
 import type { ImplementationLease, ManagedImplementationRequest, TaskContext } from "./task-manager.ts";
 
@@ -113,6 +114,8 @@ const handoffSchema = Type.Object({
 	ledgerUpdated: Type.Boolean(),
 	ledgerError: Type.Optional(Type.String()),
 	handoffAccepted: Type.Boolean(),
+	splitReason: Type.Optional(Type.String()),
+	splitGuidance: Type.Optional(Type.String()),
 	userApprovalRequired: Type.Optional(Type.Boolean()),
 	rejectedTaskId: Type.Optional(Type.String()),
 	parseError: Type.Optional(Type.String()),
@@ -263,6 +266,9 @@ export function createImplementationTool(
 					`Read the complete implementation document (read-only): ${document.absolute}`,
 					`Progress ledger: ${ledger.absolute}\n${ledgerBefore === undefined ? "Create it before editing implementation files." : "Read it completely and append this run's progress without discarding prior history."}`,
 					"If a read is truncated, continue reading until the full file has been read. Use the on-disk files, not an embedded copy.",
+					env.onDecomposition
+						? `Check scope before running shell commands. For a scope-only split, use native reads and edit/write only the progress ledger. Use this start time for the ledger instead of calling the shell: ${new Date().toISOString()}.`
+						: "",
 					getImplementationConfidenceMarkerPrompt(),
 					`Assigned piece:\n${piece.task}`,
 					params.context ? `Parent context:\n${params.context}` : "",
@@ -275,8 +281,8 @@ export function createImplementationTool(
 				]
 					.filter(Boolean)
 					.join("\n\n");
-				const { text, ledgerOnly, ...details } = await runChildAgent(
-					{ name: NAME, prompt, ledger: env.onCleanDecomposition ? ledger : undefined },
+				const { text, ledgerOnly, ledgerOnlyFailure, ...details } = await runChildAgent(
+					{ name: NAME, prompt, ledger: env.onDecomposition ? ledger : undefined },
 					env,
 					signal,
 					(activity) =>
@@ -312,14 +318,19 @@ export function createImplementationTool(
 				if (userApprovalRequired) env.taskContext?.recordImplementationStop?.({ approval: true });
 				const visibleReport = limitReport(text, 40_000);
 				const handoffAccepted = !userApprovalRequired && isImplementationHandoffAccepted(state);
-				const cleanDecomposition =
-					ledgerOnly &&
-					!userApprovalRequired &&
-					report?.status === "needs-decomposition" &&
-					confidence.confidenceEvidenceValid &&
-					documentUnchanged &&
-					ledgerUpdated;
-				if (cleanDecomposition) env.onCleanDecomposition?.();
+				let splitReason: SplitReason | undefined;
+				if (env.onDecomposition && report?.status === "needs-decomposition") {
+					if (userApprovalRequired) splitReason = "split_approval_required";
+					else if (!documentUnchanged) splitReason = "split_design_changed";
+					else if (ledgerError !== undefined) splitReason = "split_ledger_invalid";
+					else if (ledgerOnlyFailure) splitReason = `split_${ledgerOnlyFailure}`;
+					else if (!ledgerUpdated) splitReason = "split_ledger_invalid";
+					else if (!confidence.confidenceEvidenceValid) splitReason = "split_invalid_evidence";
+					else if (!ledgerOnly) splitReason = "split_missing_coverage";
+					else splitReason = env.taskContext?.splitFailure?.() ?? "clean_decomposition";
+					env.onDecomposition(splitReason);
+				}
+				const cleanDecomposition = splitReason === "clean_decomposition";
 				// A clean split on a revised assignment must not clear review of earlier partial edits.
 				const reviewable = decision?.ok
 					? decision.report.status !== "needs-decomposition" || (retry && cleanDecomposition)
@@ -327,7 +338,7 @@ export function createImplementationTool(
 				// Review may correct missing bookkeeping, never substitute for acceptance or lost history.
 				const rejectedTaskId =
 					managed &&
-					env.onCleanDecomposition &&
+					env.onDecomposition &&
 					visibleReport === text &&
 					text.trim().length > 0 &&
 					!handoffAccepted &&
@@ -344,6 +355,7 @@ export function createImplementationTool(
 				const handoff = {
 					...state,
 					handoffAccepted,
+					...(splitReason && { splitReason, splitGuidance: splitGuidance(splitReason, !!retry) }),
 					confidenceRunId,
 					confidenceThreshold: IMPLEMENTATION_CONFIDENCE_THRESHOLD,
 					documentPath: document.path,
@@ -362,6 +374,7 @@ export function createImplementationTool(
 				const verification = [
 					"## Handoff verification",
 					`- handoffAccepted=${handoffAccepted}; executionStatus=${state.executionStatus}; pieceStatus=${report?.status ?? "missing or invalid"}`,
+					...(splitReason ? [`- [${splitReason}] ${handoff.splitGuidance}`] : []),
 					...formatImplementationConfidenceVerification(
 						state,
 						report?.confidence,

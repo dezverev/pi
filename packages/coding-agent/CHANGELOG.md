@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed managed implementation workers blocking a smaller assignment when a native edit used a different spelling of the same ledger path. The handoff and `task_status` now explain why a split can or cannot continue, including in `/goal` ([#15](https://github.com/dezverev/pi/issues/15)).
+
 ## [1.12.7] - 2026-12-23
 
 ### New Features

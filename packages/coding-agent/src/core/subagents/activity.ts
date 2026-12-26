@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, join, parse, resolve } from "node:path";
 import { contentText } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "../agent-session.ts";
 import { estimateTokens } from "../compaction/index.ts";
@@ -76,9 +77,43 @@ interface TracedCall {
 	parent?: string;
 	reads: number;
 	childId?: string;
+	observed?: true;
 }
 
-type TracePolicy = { ledgerTarget: (path: string) => boolean } | { defaultBatching: () => boolean };
+export type LedgerTraceFailure =
+	| "unverified_tool"
+	| "shell"
+	| "non_ledger_mutation"
+	| "missing_proof"
+	| "failed_call"
+	| "missing_scout_verification"
+	| "incomplete_events"
+	| "missing_ledger_mutation"
+	| "external_startup";
+
+type TracePolicy = { ledgerTarget: (path: string) => boolean; observed: boolean } | { defaultBatching: () => boolean };
+
+function sameLedgerFile(path: string, pinned: string): boolean {
+	try {
+		// Do not equate Windows alternate streams with the file that owns them.
+		if (process.platform === "win32" && path.slice(parse(path).root.length).includes(":")) return false;
+		const target = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+		// Native write creates the parent before observing the first ledger creation.
+		if (!target) return join(realpathSync.native(dirname(path)), basename(path)) === pinned;
+		if (!target.isFile() || target.nlink !== 1n) return false;
+		if (path === pinned) return true;
+		const ledger = lstatSync(pinned, { bigint: true });
+		return (
+			ledger.isFile() &&
+			ledger.nlink === 1n &&
+			target.ino !== 0n &&
+			target.ino === ledger.ino &&
+			target.dev === ledger.dev
+		);
+	} catch {
+		return false;
+	}
+}
 
 /** The caller checks the default scout profile and exact model-disabled builtin executor identity. */
 export function scoutTrace(native: (name: string) => boolean, defaultBatching: () => boolean) {
@@ -90,25 +125,53 @@ export function ledgerOnlyTrace(
 	cwd: string,
 	ledger: { path: string; absolute: string },
 	native: (name: string) => boolean,
+	mode: "events" | "observed" = "events",
 ) {
-	// The artifact reader rechecks both spellings; the worker cwd itself may be an alias.
+	// Only event fixtures lack a live executor. Never trust the original cwd alias as mutation proof.
 	const targets = new Set([ledger.absolute, resolve(cwd, ledger.path)]);
-	return executionTrace(native, { ledgerTarget: (path) => targets.has(resolveToCwd(path, cwd)) });
+	return executionTrace(native, {
+		observed: mode === "observed",
+		ledgerTarget: (path) =>
+			mode === "observed" ? sameLedgerFile(path, ledger.absolute) : targets.has(resolveToCwd(path, cwd)),
+	});
 }
 
 /** Private execution evidence, never reconstructed from mutable or bounded display history. */
 function executionTrace(native: (name: string) => boolean, policy: TracePolicy) {
 	const calls = new Map<string, TracedCall>();
 	const children = new Set<string>();
-	let valid = true;
+	let firstFailure: LedgerTraceFailure | undefined;
 	let wrote = false;
+	function fail(reason: LedgerTraceFailure) {
+		firstFailure ??= reason;
+	}
+	function failure(): LedgerTraceFailure | undefined {
+		if (firstFailure) return firstFailure;
+		if ([...calls.values()].some((call) => call.phase !== "done")) return "incomplete_events";
+		if ("ledgerTarget" in policy) return wrote ? undefined : "missing_ledger_mutation";
+		return calls.size ? undefined : "incomplete_events";
+	}
 	return {
+		failure,
+		observeMutation(id: string, name: "write" | "edit", absolutePath: string) {
+			if (firstFailure) return;
+			const call = calls.get(id);
+			if (
+				!("observed" in policy && policy.observed) ||
+				call?.phase !== "running" ||
+				call.name !== name ||
+				call.observed
+			)
+				return fail("missing_proof");
+			if (!policy.ledgerTarget(absolutePath)) return fail("non_ledger_mutation");
+			call.observed = true;
+		},
 		record(event: AgentSessionEvent) {
-			if (!valid) return;
+			if (firstFailure) return;
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				for (const block of event.message.content) {
 					if (block.type !== "toolCall") continue;
-					if (!block.id?.trim() || calls.has(block.id)) valid = false;
+					if (!block.id?.trim() || calls.has(block.id)) return fail("incomplete_events");
 					calls.set(block.id, { name: block.name, phase: "issued", reads: 0 });
 				}
 				return;
@@ -122,16 +185,13 @@ function executionTrace(native: (name: string) => boolean, policy: TracePolicy) 
 			const { toolCallId: id, toolName: name, parentToolCallId: parent } = event;
 			const read = ["read", "grep", "find", "ls"].includes(name);
 			const trusted = name === "codemode" ? "defaultBatching" in policy && policy.defaultBatching() : native(name);
-			if (!trusted || !id?.trim()) {
-				valid = false;
-				return;
-			}
+			if (!trusted) return fail("unverified_tool");
+			if (!id?.trim()) return fail("incomplete_events");
 			// Nested calls have no assistant issuance. Only a live top-level batch can issue them.
 			if (parent !== undefined) {
 				const batch = calls.get(parent);
 				if (!read || batch?.name !== "codemode" || batch.phase !== "running" || batch.parent !== undefined) {
-					valid = false;
-					return;
+					return fail("incomplete_events");
 				}
 				if (event.type === "tool_execution_start" && !calls.has(id)) {
 					calls.set(id, { name, phase: "issued", parent, reads: 0 });
@@ -139,33 +199,29 @@ function executionTrace(native: (name: string) => boolean, policy: TracePolicy) 
 				}
 			}
 			const call = calls.get(id);
-			if (!call || call.name !== name || call.parent !== parent) {
-				valid = false;
-				return;
-			}
-			if (event.type === "tool_execution_update") {
-				valid = call.phase === "running";
-				return;
-			}
-			if (event.type === "tool_execution_end") {
-				valid =
-					call.phase === "running" &&
-					event.isError === false &&
-					event.durationMs !== undefined &&
-					Number.isFinite(event.durationMs) &&
-					event.durationMs >= 0 &&
-					(name !== "codemode" || call.reads > 0) &&
-					(name !== "readsubagent" || call.childId !== undefined);
+			if (!call || call.name !== name || call.parent !== parent) return fail("incomplete_events");
+			if (event.type !== "tool_execution_start") {
+				if (call.phase !== "running") return fail("incomplete_events");
+				if (event.type === "tool_execution_update") return;
+				if (event.isError !== false) return fail("failed_call");
+				if (
+					event.durationMs === undefined ||
+					!Number.isFinite(event.durationMs) ||
+					event.durationMs < 0 ||
+					(name === "codemode" && !call.reads)
+				)
+					return fail("incomplete_events");
+				if (name === "readsubagent" && !call.childId) return fail("missing_scout_verification");
+				if ((name === "write" || name === "edit") && "observed" in policy && policy.observed && !call.observed)
+					return fail("missing_proof");
 				call.phase = "done";
 				return;
 			}
-			valid = call.phase === "issued";
+			if (call.phase !== "issued") return fail("incomplete_events");
 			call.phase = "running";
 			if (read || name === "codemode") return;
-			if (!("ledgerTarget" in policy)) {
-				valid = false;
-				return;
-			}
+			if (name === "bash" || name === "powershell") return fail("shell");
+			if (!("ledgerTarget" in policy)) return fail("unverified_tool");
 			if (name === "write" || name === "edit") {
 				const args: unknown = event.args;
 				if (
@@ -173,24 +229,24 @@ function executionTrace(native: (name: string) => boolean, policy: TracePolicy) 
 					typeof args !== "object" ||
 					!("path" in args) ||
 					typeof args.path !== "string" ||
-					!policy.ledgerTarget(args.path)
+					(!policy.observed && !policy.ledgerTarget(args.path))
 				)
-					valid = false;
+					return fail("non_ledger_mutation");
 				wrote = true;
-			} else if (name !== "readsubagent") valid = false;
+			} else if (name !== "readsubagent") fail("unverified_tool");
 		},
 		/** Called only by the trusted host after successful child verification and cleanup. */
 		attestScout(toolCallId: string, childId: string): boolean {
 			const call = calls.get(toolCallId);
 			if (
-				!valid ||
+				firstFailure ||
 				call?.name !== "readsubagent" ||
 				call.phase !== "running" ||
 				call.childId !== undefined ||
 				!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(childId) ||
 				children.has(childId)
 			) {
-				valid = false;
+				fail("missing_scout_verification");
 				return false;
 			}
 			children.add(childId);
@@ -198,8 +254,7 @@ function executionTrace(native: (name: string) => boolean, policy: TracePolicy) 
 			return true;
 		},
 		verified() {
-			const evidence = "ledgerTarget" in policy ? wrote : calls.size > 0;
-			return valid && evidence && [...calls.values()].every((call) => call.phase === "done");
+			return !failure();
 		},
 	};
 }

@@ -3,8 +3,11 @@ import type { DeliveryWatch } from "../request-provenance.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { UsageTotals } from "../usage-totals.ts";
 import type { ChildToolCall, ChildUsage } from "./activity.ts";
+import { isSplitFailure, type SplitFailure, type SplitReason, splitGuidance } from "./implementation-split.ts";
 import type { SubagentName } from "./names.ts";
 import { claims, conflicts, type TaskResources } from "./task-resources.ts";
+
+export type { SplitReason } from "./implementation-split.ts";
 
 type Role = SubagentName | "sidetask" | "custom_agent";
 type Terminal = "completed" | "blocked" | "failed" | "cancelled";
@@ -108,6 +111,7 @@ export interface TaskStatus extends Omit<TaskIdentity, "cwd"> {
 	startedAt?: number;
 	endedAt?: number;
 	reason?: string;
+	reviewedSplit?: true;
 	possiblePartialEdits?: boolean;
 	accountingIncomplete?: boolean;
 	progress?: TaskProgress;
@@ -115,6 +119,17 @@ export interface TaskStatus extends Omit<TaskIdentity, "cwd"> {
 	activeChildren: number;
 	children: Child[];
 	omitted?: boolean;
+}
+
+function foregroundSplit(status: TaskStatus): SplitReason | undefined {
+	if (status.role !== implementation || status.detached || status.state !== "blocked") return;
+	const { reason } = status;
+	if (reason === "clean_decomposition" || isSplitFailure(reason)) return reason;
+}
+
+export function statusSplitGuidance(status: TaskStatus): string | undefined {
+	const reason = foregroundSplit(status);
+	if (reason) return splitGuidance(reason, status.reviewedSplit);
 }
 
 type Preview = { childId: string; index: number; call: ChildToolCall };
@@ -243,6 +258,7 @@ export interface TaskContext {
 	/** Private evidence binding for direct, managed implementations only. */
 	readonly reviewedHandoff?: { callId: string; digest: string };
 	recordImplementationStop?(stop: { approval: true } | { digest: string }): void;
+	splitFailure?(): SplitFailure | undefined;
 	/** Revalidate an enclosing worker's authority on descendant requests. */
 	checkAncestor?: () => void;
 	selectProfile?(model: string, thinking: string): void;
@@ -334,6 +350,15 @@ interface Live {
 	stop?: "timeout" | "cancelled";
 }
 
+/** Use the same host evidence in the handoff and after the last child drains. */
+function splitFailure(job: Live): SplitFailure | undefined {
+	const { status, implementationWorker: worker } = job;
+	if (job.approvalRequired) return "split_approval_required";
+	if (status.activeChildren || worker?.parentId !== status.id || worker.failed || worker.status !== "completed")
+		return "split_worker_incomplete";
+	if (status.childCount !== 1 + job.verifiedScouts) return "split_missing_scout_verification";
+}
+
 interface Retained {
 	status: TaskStatus;
 	json: string;
@@ -341,6 +366,7 @@ interface Retained {
 
 interface RejectedImplementation {
 	readonly taskId: string;
+	readonly splitFailure?: SplitFailure;
 	readonly review?: { design: string; assignment: string; callId: string; digest: string; visible: boolean };
 	readonly userApprovalRequired: boolean;
 }
@@ -687,8 +713,10 @@ export class SubagentTaskManager {
 			!job.approvalRequired &&
 			job.rejectionDigest;
 		if (job.approvalRequired) this.approvalTask = status.id;
+		const split = foregroundSplit(status);
 		this.rejectedTasks.set(status.runId, {
 			taskId: status.id,
+			splitFailure: split === "clean_decomposition" ? undefined : split,
 			review:
 				eligible && request
 					? {
@@ -779,8 +807,10 @@ export class SubagentTaskManager {
 		if (rejected && rejected.taskId !== reviewedRetryFor) {
 			const rejectedState = this.lookup(rejected.taskId)?.state;
 			const prefix = `Task ${rejected.taskId}${rejectedState ? ` is ${rejectedState} and` : ""} rejected this run;`;
-			if (rejected.userApprovalRequired)
+			if (rejected.userApprovalRequired && rejected.splitFailure !== "split_approval_required")
 				actions.push(`${prefix} it explicitly requires a user decision. Ask the user and start a fresh prompt.`);
+			else if (rejected.splitFailure)
+				actions.push(`${prefix} [${rejected.splitFailure}] ${splitGuidance(rejected.splitFailure)}`);
 			else if (rejected.review?.visible)
 				actions.push(
 					`${prefix} review its report, possible partial work, diff, ledger and validation. If resolved under existing authority, continue this turn with a revised same-design request using retry taskId ${rejected.taskId}, substantive review and existingAuthority true.`,
@@ -1106,6 +1136,7 @@ export class SubagentTaskManager {
 			deadline: job.expires,
 			checkAncestor,
 			reviewedHandoff: child ? undefined : job.reviewedHandoff,
+			splitFailure: child ? undefined : () => splitFailure(job),
 			recordImplementationStop(stop) {
 				if (!open || !job.lease) return;
 				// Nested workers may require approval but cannot grant a reviewable retry.
@@ -1320,21 +1351,15 @@ export class SubagentTaskManager {
 			}
 			if (status.role === implementation && status.state !== "completed") {
 				status.possiblePartialEdits = status.detached ? possibleEffects : status.startedAt !== undefined;
-				// An initial clean split can proceed directly. A split after review still needs a revised request.
-				const worker = job.implementationWorker;
-				if (
-					status.detached ||
-					status.state !== "blocked" ||
-					status.reason !== "clean_decomposition" ||
-					job.implementation?.retry ||
-					result.reportLost ||
-					status.activeChildren !== 0 ||
-					status.childCount !== 1 + job.verifiedScouts ||
-					!worker ||
-					worker.parentId !== status.id ||
-					worker.failed ||
-					worker.status !== "completed"
-				)
+				// Only an initial, verified split can proceed without review of an earlier rejection.
+				if (foregroundSplit(status) === "clean_decomposition") {
+					const failure = splitFailure(job) ?? (result.reportLost ? "split_report_lost" : undefined);
+					if (failure) {
+						status.reason = failure;
+						result = { ...result, reason: failure };
+					} else if (job.implementation?.retry) status.reviewedSplit = true;
+				}
+				if (foregroundSplit(status) !== "clean_decomposition" || status.reviewedSplit)
 					this.rejectImplementation(status, job, result);
 			}
 			this.publish(status);
