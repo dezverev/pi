@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { contentText, type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { expect, onTestFinished, test } from "vitest";
@@ -755,6 +756,147 @@ test("recovers from two foreground rejections in the same prompt without redoing
 });
 
 const verifiedHeader = "## Status\ncompleted\n## Confidence\n85%\n## Summary\nVerified the export header.";
+
+// #16: reproduce the original crossing with a small native edit and multibyte CRLF history.
+function boundaryLedger(cwd: string) {
+	const path = join(cwd, ledger);
+	mkdirSync(join(cwd, IMPLEMENTATION_DOC_ROOT, "ledgers"));
+	const anchor = "## Previous stage";
+	const history = `${"Résumé\r\n".repeat(31000).padEnd(249625 - anchor.length - 2, "x")}\r\n${anchor}`;
+	const phases = ["initial", "milestone-1", "milestone-2", "milestone-3", "milestone-4", "final"];
+	const markers = phases.map(
+		(phase, i) => `<!-- implementationsubagent-confidence:current:${phase}:${i === 2 ? 91 : 94}% -->`,
+	);
+	const tail = `\r\n${markers.join("\r\n")}\r\n## Header verified`;
+	const delta = "\r\nVérifié".padEnd(2542 - tail.length, ".") + tail;
+	expect(history).toHaveLength(249625);
+	expect(delta).toHaveLength(2542);
+	writeFileSync(path, history);
+	const append = call("edit", {
+		path: ledger,
+		edits: [{ oldText: anchor, newText: anchor + delta.replaceAll("\r\n", "\n") }],
+	});
+	return { path, expected: history + delta, append };
+}
+
+test.each(["intact", "replaced", "unreadable"])("checks %s history across 250k without retry", async (mode) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness);
+		const { path, expected, append } = boundaryLedger(harness.tempDir);
+		const completed = fauxAssistantMessage(verifiedHeader.replace("85%", "91%"));
+		harness.setResponses([
+			call(role, request),
+			append,
+			() => {
+				if (mode === "replaced") writeFileSync(path, readFileSync(path, "utf8").replace("Résumé", "résumé"));
+				if (mode === "unreadable") {
+					unlinkSync(path);
+					mkdirSync(path);
+				}
+				return completed;
+			},
+			...(mode === "intact" ? [call(role, { ...request, task: "Check the header separately" }), completed] : []),
+			fauxAssistantMessage("done"),
+		]);
+		await session.prompt("Delegate the fixture and then a separate check.");
+		const [first, next] = session.messages.filter((m) => m.role === "toolResult");
+		expect(first.details).not.toHaveProperty("rejectedTaskId");
+		if (mode !== "intact") {
+			expect(first.details).toMatchObject({
+				handoffAccepted: false,
+				confidenceErrorCode: `confidence-history-${mode}`,
+				ledgerError: expect.any(String),
+			});
+			return;
+		}
+		expect(first.details).toMatchObject({
+			handoffAccepted: true,
+			confidenceCheckpointCount: 6,
+			minimumObservedConfidence: 91,
+		});
+		expect(next.details).toMatchObject({
+			handoffAccepted: false,
+			confidenceCheckpointCount: 0,
+			confidenceErrorCode: "confidence-checkpoint-missing",
+		});
+		expect(readFileSync(path, "utf8")).toBe(expected);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #16: the report claims 85% against a genuine 91% minimum. Review must bind to those rejected bytes.
+test.each(["intact", "rotated", "extra continuation", "altered archive"])(
+	"reviews oversized ledger evidence in the same turn: %s",
+	async (mode) => {
+		const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+		try {
+			const session = await recoverySession(harness);
+			const { path, expected, append } = boundaryLedger(harness.tempDir);
+			const name = `ledger-${createHash("sha256").update(expected).digest("hex")}.archive.md`;
+			const archive = join(harness.tempDir, IMPLEMENTATION_DOC_ROOT, "ledgers", name);
+			const link = `[Previous ledger](${name})\n`;
+			const allowed = mode === "intact" || mode === "rotated";
+			let target = "";
+			let prompt = "";
+			let fresh = "";
+			const correct = (ctx: Parameters<FauxResponseFactory>[0]) => {
+				const user = ctx.messages.findLast((m) => m.role === "user");
+				prompt = user ? contentText(user.content) : "";
+				fresh = confidenceLedger(ctx, 85);
+				const anchor = mode === "intact" ? "## Header verified" : link.trimEnd();
+				return call("edit", { path: ledger, edits: [{ oldText: anchor, newText: `${anchor}\n${fresh}` }] });
+			};
+			harness.setResponses([
+				call(role, request),
+				call("write", { path: "export.csv", content: "header\n" }),
+				append,
+				fauxAssistantMessage(verifiedHeader),
+				(ctx) => {
+					const result = ctx.messages.at(-1);
+					const text = result?.role === "toolResult" ? contentText(result.content) : "";
+					target = /Reviewed retry target: native task ([\w-]+)/.exec(text)?.[1] ?? "";
+					if (mode !== "intact") {
+						renameSync(path, archive);
+						writeFileSync(path, mode === "extra continuation" ? `${link}Replacement\n` : link);
+						if (mode === "altered archive") writeFileSync(archive, expected.replace("Résumé", "résumé"));
+					}
+					return requestCorrection(target);
+				},
+				...(allowed ? [call("read", { path: "export.csv" }), correct, fauxAssistantMessage(verifiedHeader)] : []),
+				fauxAssistantMessage("done"),
+			]);
+			await session.prompt("Delegate the fixture and review any evidence correction.");
+			const [first, retry] = session.messages.filter((m) => m.role === "toolResult");
+			expect(first.details).toMatchObject({
+				handoffAccepted: false,
+				pieceStatus: "completed",
+				minimumObservedConfidence: 91,
+				rejectedTaskId: target,
+			});
+			const jobs = session.subagentTaskManager!.list();
+			expect(jobs).toMatchObject([
+				{ id: target, state: "blocked", reason: "handoff_rejected" },
+				{ runId: jobs[0].runId, childCount: allowed ? 1 : 0 },
+			]);
+			expect(readFileSync(join(harness.tempDir, "export.csv"), "utf8")).toBe("header\n");
+			if (!allowed) {
+				expect(retry.isError).toBe(true);
+				return;
+			}
+			expect(retry.details).toMatchObject({ handoffAccepted: true, confidenceCheckpointCount: 2 });
+			expect(prompt).toContain(`Reviewed retry of native rejected task ${target}`);
+			if (mode === "rotated") {
+				expect(prompt).toContain("Verified ledger rotation: this retry is evidence-only");
+				expect(readFileSync(archive, "utf8")).toBe(expected);
+				expect(readFileSync(path, "utf8")).toBe(`${link}${fresh}\n`);
+			} else expect(readFileSync(path, "utf8")).toBe(`${expected}\r\n${fresh.replaceAll("\n", "\r\n")}`);
+		} finally {
+			harness.cleanup();
+		}
+	},
+);
 
 function requestCorrection(taskId: string) {
 	return call(role, {

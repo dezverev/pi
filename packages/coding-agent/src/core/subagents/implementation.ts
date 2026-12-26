@@ -11,13 +11,14 @@ import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
 import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
 import { IMPLEMENTATION_DOC_ROOT, resolveImplementationArtifacts } from "./implementation-docs.ts";
+import { implementationLedgerEvidence } from "./implementation-ledger.ts";
 import {
 	canReviewImplementationReportFormat,
-	diagnoseImplementationConfidenceDelta,
 	diagnoseImplementationPieceReport,
 	evaluateImplementationConfidence,
 	IMPLEMENTATION_CONFIDENCE_THRESHOLD,
 	type ImplementationConfidenceEvaluation,
+	type ImplementationConfidenceParseResult,
 	isImplementationHandoffAccepted,
 	normalizeImplementationPiece,
 	requiresImplementationUserApproval,
@@ -214,30 +215,31 @@ export function createImplementationTool(
 				throwIfImplementationPreflightAborted(signal);
 				let artifacts: Awaited<ReturnType<typeof resolveImplementationArtifacts>>;
 				try {
-					artifacts = await resolveImplementationArtifacts(env.cwd, params.implementationDoc);
+					artifacts = await resolveImplementationArtifacts(env.cwd, params.implementationDoc, signal);
 				} catch (error) {
 					throw sanitizeArtifactResolveError(error, params.implementationDoc);
 				}
 				throwIfImplementationPreflightAborted(signal);
 				const { document, ledger } = artifacts;
 				const documentBefore = await readInitialArtifact(document.read, "implementation document", document.path);
-				const ledgerBefore = await readInitialArtifact(ledger.read, "implementation ledger", ledger.path);
+				const ledgerBefore = await readInitialArtifact(ledger.read, "implementation ledger", ledger.path, signal);
 				throwIfImplementationPreflightAborted(signal);
 				const retry = managed ? (params as ManagedImplementationRequest).retry : undefined;
 				// Bind review to the exact design and ledger bytes and visible foreground report.
-				// An absent ledger (null) differs from an empty file (""). Never expose the digest to tools.
-				const reviewDigest = (history: Buffer | undefined, response: string) =>
+				// An absent ledger (null) differs from an empty file's digest. Never expose the digest to tools.
+				const reviewDigest = (historyDigest: string | undefined, response: string) =>
 					createHash("sha256")
 						.update(
 							JSON.stringify([
 								document.absolute,
-								documentBefore?.toString("base64"),
+								documentBefore.toString("base64"),
 								ledger.absolute,
-								history?.toString("base64") ?? null,
+								historyDigest ?? null,
 								response,
 							]),
 						)
 						.digest("hex");
+				let rotatedRetry = false;
 				if (retry) {
 					const prior = env.taskContext?.reviewedHandoff;
 					const result = ctx.sessionManager
@@ -248,24 +250,33 @@ export function createImplementationTool(
 								message.toolName === NAME &&
 								message.toolCallId === prior?.callId,
 						);
+					const changed = new ImplementationPreflightError(
+						"invalid",
+						"Reviewed design, ledger or foreground report changed or unavailable. Inspect artifacts and ask the user how to proceed.",
+					);
 					if (
 						!prior ||
 						result?.role !== "toolResult" ||
 						result.isError ||
 						result.content.length !== 1 ||
-						result.content[0].type !== "text" ||
-						reviewDigest(ledgerBefore, result.content[0].text) !== prior.digest
+						result.content[0].type !== "text"
 					)
-						throw new ImplementationPreflightError(
-							"invalid",
-							"Reviewed design, ledger or foreground report changed or unavailable. Inspect artifacts and ask the user how to proceed.",
-						);
+						throw changed;
+					const response = result.content[0].text;
+					if (reviewDigest(ledgerBefore?.digest, response) !== prior.digest) {
+						const previous = ledgerBefore?.rotationDigest;
+						if (previous === undefined || reviewDigest(previous, response) !== prior.digest) throw changed;
+						rotatedRetry = true;
+					}
 				}
 				const confidenceRunId = randomUUID();
 				const prompt = [
 					`Read the complete implementation document (read-only): ${document.absolute}`,
-					`Progress ledger: ${ledger.absolute}\n${ledgerBefore === undefined ? "Create it before editing implementation files." : "Read it completely and append this run's progress without discarding prior history."}`,
-					"If a read is truncated, continue reading until the full file has been read. Use the on-disk files, not an embedded copy.",
+					"Continue truncated design reads until complete. Use the on-disk files, not an embedded copy.",
+					`Progress ledger: ${ledger.absolute}`,
+					ledgerBefore === undefined
+						? "Create it before editing implementation files."
+						: `Read a small ledger in full. For a long ledger, inspect the latest section using native read starting at line offset ${Math.max(1, ledgerBefore.lineCount - 100)} and consult earlier entries as needed. Append this run's progress without discarding prior history or rotating the ledger.`,
 					env.onDecomposition
 						? `Check scope before running shell commands. For a scope-only split, use native reads and edit/write only the progress ledger. Use this start time for the ledger instead of calling the shell: ${new Date().toISOString()}.`
 						: "",
@@ -274,6 +285,9 @@ export function createImplementationTool(
 					params.context ? `Parent context:\n${params.context}` : "",
 					retry
 						? `Reviewed retry of native rejected task ${retry.taskId}:\n${retry.review}\nThe parent attests that the revised request retains existing authority; preserve the original work and rejection evidence. For an evidence-only correction, inspect the completed edits and focused checks, then append fresh evidence without redoing the implementation.`
+						: "",
+					rotatedRetry
+						? "Verified ledger rotation: this retry is evidence-only. The earlier handoff remains rejected. Preserve all implementation edits and archives, rerun the focused checks and append fresh checkpoints to the active ledger. Do not redo or modify the implementation."
 						: "",
 					params.relevantPaths?.length ? `Relevant paths:\n- ${params.relevantPaths.join("\n- ")}` : "",
 					`Acceptance criteria:\n- ${piece.acceptanceCriteria.join("\n- ")}`,
@@ -294,18 +308,19 @@ export function createImplementationTool(
 				const decision = details.status === "completed" ? diagnoseImplementationPieceReport(text) : undefined;
 				const report = decision?.ok ? decision.report : undefined;
 				const [documentAfter, ledgerAfter] = await Promise.all([
-					readSnapshot(document.read),
-					readSnapshot(ledger.read),
+					readSnapshot(document.read, "Implementation document could not be read."),
+					readSnapshot(() => ledger.read({ before: ledgerBefore }), "Ledger history could not be verified."),
 				]);
-				const documentUnchanged =
-					documentBefore !== undefined && (documentAfter.content?.equals(documentBefore) ?? false);
-				const evidence = diagnoseImplementationConfidenceDelta(ledgerBefore, ledgerAfter.content);
-				const historyLost = !evidence.ok && evidence.code === "confidence-history-replaced";
+				const documentUnchanged = documentAfter.content?.equals(documentBefore) ?? false;
+				const evidence: ImplementationConfidenceParseResult = ledgerAfter.error
+					? { ok: false, code: "confidence-history-unreadable", message: ledgerAfter.error }
+					: implementationLedgerEvidence(ledgerBefore, ledgerAfter.content);
+				const ledgerError =
+					!evidence.ok && evidence.code === "confidence-history-replaced" ? evidence.message : ledgerAfter.error;
 				const ledgerUpdated =
-					!historyLost &&
+					ledgerError === undefined &&
 					ledgerAfter.content !== undefined &&
-					(!ledgerBefore || !ledgerAfter.content.equals(ledgerBefore));
-				const ledgerError = ledgerAfter.error ?? (historyLost ? evidence.message : undefined);
+					ledgerAfter.content.digest !== ledgerBefore?.digest;
 				const confidence = evaluateImplementationConfidence(report?.confidence, evidence, report?.status);
 				const state = {
 					...confidence,
@@ -401,7 +416,9 @@ export function createImplementationTool(
 				].join("\n");
 				const response = `${visibleReport}\n\n${verification}`;
 				if (rejectedTaskId)
-					env.taskContext?.recordImplementationStop?.({ digest: reviewDigest(ledgerAfter.content, response) });
+					env.taskContext?.recordImplementationStop?.({
+						digest: reviewDigest(ledgerAfter.content?.digest, response),
+					});
 				return {
 					content: [{ type: "text", text: response }],
 					isError: details.status !== "completed" || (!report && !rejectedTaskId),
@@ -449,14 +466,16 @@ function sanitizeArtifactResolveError(error: unknown, input: string): Implementa
 	);
 }
 
-async function readInitialArtifact(
-	read: () => Promise<Buffer | undefined>,
+async function readInitialArtifact<T>(
+	read: () => Promise<T>,
 	label: "implementation document" | "implementation ledger",
 	path: string,
-): Promise<Buffer | undefined> {
+	signal?: AbortSignal,
+): Promise<T> {
 	try {
 		return await read();
 	} catch (error) {
+		throwIfImplementationPreflightAborted(signal);
 		if (error instanceof ImplementationPreflightError) throw error;
 		const code =
 			typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
@@ -466,7 +485,9 @@ async function readInitialArtifact(
 		const isKnownValidationError =
 			message.startsWith(`${label} must `) ||
 			message.startsWith(`${label} exceeds `) ||
-			message === `${label} path changed during the run`;
+			message === `${label} path changed during the run` ||
+			message === "implementation ledger archive digest mismatch" ||
+			message === "implementation ledger changed during read";
 		if (!code && isKnownValidationError) throw asImplementationPreflightError("invalid", error);
 		throw new ImplementationPreflightError(
 			"invalid",
@@ -475,10 +496,10 @@ async function readInitialArtifact(
 	}
 }
 
-async function readSnapshot(read: () => Promise<Buffer | undefined>): Promise<{ content?: Buffer; error?: string }> {
+async function readSnapshot<T>(read: () => Promise<T>, error: string): Promise<{ content?: T; error?: string }> {
 	try {
 		return { content: await read() };
-	} catch (error) {
-		return { error: error instanceof Error ? error.message : String(error) };
+	} catch {
+		return { error };
 	}
 }

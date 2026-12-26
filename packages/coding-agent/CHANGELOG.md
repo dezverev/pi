@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed implementation handoffs reporting lost history when a ledger grew past 250,000 characters. Pi now verifies the original bytes and supports [reviewed retries after verified ledger rotation](docs/subagents.md#delegate-an-implementation-piece) ([#16](https://github.com/dezverev/pi/issues/16)).
+
 ## [1.12.8] - 2026-12-26
 
 ### Fixed

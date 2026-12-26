@@ -1,5 +1,6 @@
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { type LedgerSnapshot, readImplementationLedger } from "./implementation-ledger.ts";
 
 export const IMPLEMENTATION_DOC_ROOT = "docs/artifacts/implementationdocs";
 const LEDGER_DIR = "ledgers";
@@ -27,38 +28,31 @@ async function canonical(path: string): Promise<string> {
 	}
 }
 
-async function readArtifact(path: string, ledger: boolean): Promise<Buffer | undefined> {
-	const label = ledger ? "implementation ledger" : "implementation document";
-	const maxChars = ledger ? 250_000 : 500_000;
-	try {
-		const file = await stat(path);
-		if (!file.isFile()) throw new Error(`${label} must be a regular file`);
-		if (ledger && file.nlink !== 1) throw new Error("implementation ledger must not have hard links");
-		if (file.size > maxChars * 4) throw new Error(`${label} exceeds ${maxChars} characters`);
-		const content = await readFile(path);
-		const text = content.toString("utf8");
-		if (!ledger && !text.trim()) throw new Error(`${label} must not be empty`);
-		if (text.length > maxChars) throw new Error(`${label} exceeds ${maxChars} characters`);
-		return content;
-	} catch (error) {
-		if (ledger && (error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
-	}
+async function readDocument(path: string): Promise<Buffer> {
+	const maxChars = 500_000;
+	const file = await stat(path);
+	if (!file.isFile()) throw new Error("implementation document must be a regular file");
+	if (file.size > maxChars * 4) throw new Error(`implementation document exceeds ${maxChars} characters`);
+	const content = await readFile(path);
+	const text = content.toString("utf8");
+	if (!text.trim()) throw new Error("implementation document must not be empty");
+	if (text.length > maxChars) throw new Error(`implementation document exceeds ${maxChars} characters`);
+	return content;
 }
 
 interface Artifact {
 	path: string;
 	absolute: string;
-	read: () => Promise<Buffer | undefined>;
 }
 
 /** Derive the ledger from the canonical document path and recheck containment on every read. */
 export async function resolveImplementationArtifacts(
 	cwd: string,
 	input: string,
+	signal?: AbortSignal,
 ): Promise<{
-	document: Artifact;
-	ledger: Artifact;
+	document: Artifact & { read(): Promise<Buffer> };
+	ledger: Artifact & { read(options?: { before: LedgerSnapshot | undefined }): Promise<LedgerSnapshot | undefined> };
 }> {
 	const workspace = await realpath(cwd);
 	const root = join(workspace, IMPLEMENTATION_DOC_ROOT);
@@ -92,6 +86,8 @@ export async function resolveImplementationArtifacts(
 	if (!isInside(ledgerRoot, absoluteLedger) || !relative(ledgerRoot, absoluteLedger)) {
 		throw new Error("implementation ledger resolves outside the ledger directory");
 	}
+	// A redirected active ledger could otherwise alias another design's immutable archive.
+	if (relative(ledgerPath, absoluteLedger)) throw new Error("implementation ledger must not redirect to another path");
 
 	return {
 		document: {
@@ -104,20 +100,20 @@ export async function resolveImplementationArtifacts(
 				) {
 					throw new Error("implementation document path changed during the run");
 				}
-				return readArtifact(absoluteDocument, false);
+				return readDocument(absoluteDocument);
 			},
 		},
 		ledger: {
 			path: relative(workspace, ledgerPath).split(sep).join("/"),
 			absolute: absoluteLedger,
-			async read() {
+			async read(options) {
 				if (
 					(await canonical(ledgerPath)) !== absoluteLedger ||
 					(await canonical(absoluteLedger)) !== absoluteLedger
 				) {
 					throw new Error("implementation ledger path changed during the run");
 				}
-				return readArtifact(absoluteLedger, true);
+				return readImplementationLedger(absoluteLedger, options, signal);
 			},
 		},
 	};

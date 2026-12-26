@@ -1,3 +1,5 @@
+import { StringDecoder } from "node:string_decoder";
+
 export type ImplementationPieceStatus = "completed" | "needs-decomposition" | "blocked";
 
 export const IMPLEMENTATION_CONFIDENCE_THRESHOLD = 80;
@@ -57,6 +59,7 @@ export type ImplementationConfidenceErrorCode =
 	| "confidence-checkpoint-missing"
 	| "confidence-marker-malformed"
 	| "confidence-history-replaced"
+	| "confidence-history-unreadable"
 	| "confidence-owner-replayed"
 	| "confidence-owner-conflict"
 	| "confidence-checkpoint-duplicate"
@@ -507,74 +510,172 @@ export function diagnoseImplementationConfidenceCheckpoints(
 	return diagnoseConfidenceCheckpointSequence(checkpoints);
 }
 
-/** Recognize a damaged reserved comment even if the marker name wraps over several lines. */
-function startsConfidenceComment(lines: readonly string[], index: number): boolean {
-	const name = "implementationsubagent-confidence";
-	let prefix = "";
-	for (let i = index; i < lines.length; i++) {
-		let part = lines[i]!.replace(/\s/g, "").toLowerCase();
-		if (i === index) part = part.replace(/^<!-+/, "");
-		prefix += part;
-		if (prefix.startsWith(name)) return true;
-		if (!name.startsWith(prefix)) return false;
+const reservedName = "implementationsubagent-confidence";
+const ownerSeparatorOffset = "<!--".length + reservedName.length;
+// Enough for every owner and practical milestone number. Never accept a truncated marker.
+const markerLimit = 512;
+
+/** Keep a bounded exact prefix plus just the characters needed to recognize damaged comments. */
+function scanConfidenceLines(history: boolean, visit: (marker: string, candidate: string, line: number) => void) {
+	const decoder = new StringDecoder("utf8");
+	let line = 1;
+	let length = 0;
+	let trimmedLength = 0;
+	let raw = "";
+	let candidate = "";
+
+	function endLine() {
+		if (trimmedLength) visit(trimmedLength > markerLimit ? `${raw}…` : raw.trimEnd(), candidate, line);
+		line++;
+		length = trimmedLength = 0;
+		raw = candidate = "";
 	}
-	return false;
+
+	function scan(text: string) {
+		for (const ch of text) {
+			if (ch === "\n") {
+				endLine();
+				continue;
+			}
+			const space = /\s/.test(ch);
+			if (!length && space) continue;
+			if (++length <= markerLimit) raw += ch;
+			if (!space) trimmedLength = length;
+			if (history) {
+				// Collapse only the two unbounded runs in confidenceOwnerCandidate: whitespace
+				// after the opener and non-ID separators between the name and owner.
+				if (candidate.length >= markerLimit || (candidate === "<!--" && space)) continue;
+				// Collapse separators to one ASCII character, including two-unit Unicode code points.
+				if (
+					candidate.length >= ownerSeparatorOffset &&
+					candidate.length <= ownerSeparatorOffset + 1 &&
+					!/[\w.-]/.test(ch)
+				) {
+					if (candidate.length === ownerSeparatorOffset) candidate += ":";
+					continue;
+				}
+				candidate += ch;
+			} else if (!space && candidate.length < 3 + reservedName.length) {
+				// A wrapped reserved name ignores whitespace and extra opening hyphens.
+				if (ch === "-" && (candidate === "<!-" || candidate === "-")) continue;
+				candidate += ch;
+			}
+		}
+	}
+
+	return {
+		write(bytes: Buffer) {
+			for (let i = 0; i < bytes.length; i += 65536) scan(decoder.write(bytes.subarray(i, i + 65536)));
+		},
+		finish() {
+			scan(decoder.end());
+			const tail = { lineCount: line, tailHasContent: trimmedLength > 0 };
+			endLine();
+			return tail;
+		},
+	};
 }
 
-/** The exclusive worker's append, not a model-supplied ID, owns the evidence. */
+export interface ConfidenceHistory {
+	readonly lineCount: number;
+	readonly tailHasContent: boolean;
+	readonly owners: ReadonlySet<string>;
+}
+
+/** Keep only possible owner comments across chunks, not arbitrary long prose lines. */
+export function createConfidenceHistoryScanner() {
+	const owners = new Set<string>();
+	const scanner = scanConfidenceLines(true, (marker, candidate) => {
+		const match = confidenceMarker.exec(marker);
+		const prior = match ? match[1] : confidenceOwnerCandidate.exec(candidate)?.[1];
+		if (prior && prior.length <= 128) owners.add(Buffer.from(prior).toString().toLowerCase());
+	});
+
+	return {
+		write: scanner.write,
+		finish(): ConfidenceHistory {
+			return { ...scanner.finish(), owners };
+		},
+	};
+}
+
 export function diagnoseImplementationConfidenceDelta(
 	before: Buffer | undefined,
 	after: Buffer | undefined,
 ): ImplementationConfidenceParseResult {
-	if (before && !after?.subarray(0, before.length).equals(before)) {
-		return confidenceFailure(
-			"confidence-history-replaced",
-			"Ledger history changed or disappeared. Preserve the original bytes and append new checkpoints only.",
-		);
-	}
-	const history = before?.toString("utf8") ?? "";
-	const previousLines = reportLines(history);
-	const lines = reportLines(after?.subarray(before?.length ?? 0).toString("utf8") ?? "");
-	// A whitespace-only tail (including a BOM) can indent a wholly new standalone marker.
-	// Never count a continuation of old prose or a partially written checkpoint.
-	const start = previousLines.at(-1)?.trim() ? 1 : 0;
+	const scanner = createConfidenceHistoryScanner();
+	if (before) scanner.write(before);
+	if (before && !after?.subarray(0, before.length).equals(before)) return confidenceHistoryReplaced();
+	const append = createConfidenceAppendScanner(scanner.finish());
+	if (after) append.write(after.subarray(before?.length ?? 0));
+	return append.finish();
+}
+
+export function confidenceHistoryReplaced() {
+	return confidenceFailure(
+		"confidence-history-replaced",
+		"Ledger history changed or disappeared. Preserve the original bytes and append new checkpoints only.",
+	);
+}
+
+/** Only the leased worker's append owns the evidence, decoded independently of the old EOF. */
+export function createConfidenceAppendScanner(before: ConfidenceHistory | undefined) {
 	const checkpoints: ImplementationConfidenceCheckpoint[] = [];
 	let owner: string | undefined;
-	for (let index = start; index < lines.length; index++) {
-		const marker = lines[index]!.trim();
-		if (!marker.startsWith("<!-")) continue;
-		const line = previousLines.length + index;
-		const match = confidenceMarker.exec(marker);
-		if (!match) {
-			if (startsConfidenceComment(lines, index)) return malformedConfidenceMarker(line);
-			continue;
+	let failure: ImplementationConfidenceFailure | undefined;
+	let wrapped = "";
+	let start = 0;
+	const scanner = scanConfidenceLines(false, (marker, candidate, index) => {
+		if (failure || (index === 1 && before?.tailHasContent)) return;
+		const line = (before?.lineCount ?? 1) + index - 1;
+		if (candidate.startsWith("<!-")) {
+			// The opener itself must be contiguous, even on an oversized line.
+			if (!marker.startsWith("<!-")) {
+				start = 0;
+				return;
+			}
+			start = line;
+			wrapped = candidate.slice(3).toLowerCase();
+		} else if (start) {
+			// Opening hyphens may continue on the next line before the reserved name starts.
+			wrapped += (!wrapped && candidate.startsWith("-") ? candidate.slice(1) : candidate).toLowerCase();
+		} else return;
+		if (!wrapped.startsWith(reservedName)) {
+			if (!reservedName.startsWith(wrapped)) start = 0;
+			return;
 		}
+		const match = start === line && confidenceMarker.exec(marker);
+		if (!match) {
+			failure = malformedConfidenceMarker(start);
+			return;
+		}
+		start = 0;
 		const label = match[1] ?? "";
 		if (owner !== undefined && owner !== label) {
-			return confidenceFailure(
+			failure = confidenceFailure(
 				"confidence-owner-conflict",
 				`Conflicting confidence marker owners on ledger line ${line}. Use current consistently for all new checkpoints.`,
 			);
+			return;
 		}
 		owner = label;
 		checkpoints.push({ phase: match[2]!, score: Number(match[3]) });
-	}
-	if (owner && owner !== "current") {
-		const id = owner.toLowerCase();
-		for (const rawLine of previousLines) {
-			const marker = rawLine.trim();
-			const match = confidenceMarker.exec(marker);
-			const prior = match ? match[1] : confidenceOwnerCandidate.exec(marker)?.[1];
-			if (prior?.toLowerCase() === id) {
+	});
+	return {
+		write: scanner.write,
+		finish(): ImplementationConfidenceParseResult {
+			scanner.finish();
+			if (failure) return failure;
+			if (owner && owner !== "current" && before?.owners.has(owner.toLowerCase())) {
 				return confidenceFailure(
 					"confidence-owner-replayed",
 					"New confidence markers reuse an earlier explicit ID. Append checkpoints with current instead.",
 				);
 			}
-		}
-	}
-	const evidence = diagnoseConfidenceCheckpointSequence(checkpoints);
-	return evidence.ok && owner !== "current" ? { ...evidence, ownerCorrected: true } : evidence;
+			const evidence = diagnoseConfidenceCheckpointSequence(checkpoints);
+			return evidence.ok && owner !== "current" ? { ...evidence, ownerCorrected: true } : evidence;
+		},
+	};
 }
 
 export function evaluateImplementationConfidence(
