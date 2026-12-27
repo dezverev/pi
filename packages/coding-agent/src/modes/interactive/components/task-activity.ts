@@ -1,5 +1,6 @@
 import type { Component } from "@earendil-works/pi-tui";
 import type { AgentSession, AgentSessionEvent } from "../../../core/agent-session.ts";
+import { describeResponseStop } from "../../../core/response-watchdog.ts";
 import { taskText } from "./task-browser.ts";
 
 /** A sibling of the replaceable spinner/idle rows. Never writes session messages. */
@@ -36,6 +37,16 @@ export class TaskActivity implements Component {
 	}
 
 	handle(event: AgentSessionEvent): void {
+		if (event.type === "task_state" && event.responseStop && !event.detached) {
+			const session = this.session();
+			if (session.subagentHost === "interactive" && session.subagentTaskManager?.owner.namespace === event.owner)
+				this.warn(
+					taskText(
+						`${event.responseStop.role}: ${describeResponseStop(event.responseStop)} Review earlier work before retrying in a new prompt.`,
+					),
+				);
+			return;
+		}
 		const manager = this.current();
 		if (!manager) return;
 		const owner = manager.owner.namespace;
@@ -43,6 +54,13 @@ export class TaskActivity implements Component {
 		if (this.owner !== owner) {
 			this.reset();
 			this.owner = owner;
+		}
+		if (event.type === "task_state" && event.responseStop) {
+			this.warn(
+				taskText(
+					`${event.responseStop.role} in task ${event.id}: ${describeResponseStop(event.responseStop)} Open /tasks to inspect or cancel. Review earlier work before retrying in a new prompt.`,
+				),
+			);
 		}
 		if (event.type === "task_run_outcome" && event.implementationBlock)
 			this.warn(taskText(`Implementation blocked at launch: ${event.implementationBlock} · /tasks`));

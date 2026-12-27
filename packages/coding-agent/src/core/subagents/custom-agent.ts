@@ -4,6 +4,7 @@ import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
 import { formatChildProgress } from "../../modes/interactive/components/subagent-tool-renderer.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { describeResponseStop } from "../response-watchdog.ts";
 import type { ChildActivity } from "./activity.ts";
 import type { ChildResult } from "./child.ts";
 import type { CustomAgentCatalog } from "./custom-catalog.ts";
@@ -177,6 +178,10 @@ export function createCustomAgentTool(
 			}
 			signal?.throwIfAborted();
 			const { status, text, ...activity } = result;
+			if (activity.responseStop)
+				throw new Error(
+					`${describeResponseStop(activity.responseStop)} Review earlier work before retrying in a new prompt.${retry}`,
+				);
 			if (status !== "completed" || (activity.stopReason && activity.stopReason !== "stop")) {
 				throw new Error(`Custom agent ${status === "completed" ? "incomplete" : status}${retry}`);
 			}

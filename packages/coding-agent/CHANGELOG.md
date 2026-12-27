@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Pi now stops [repetitive tool arguments and stalled model responses](docs/subagents.md#model-calls-and-required-results) before dispatch. Background workers alert the user and parent without polling. Earlier edits are preserved ([#18](https://github.com/dezverev/pi/issues/18)).
+
 ## [1.12.10] - 2026-12-27
 
 ### Fixed

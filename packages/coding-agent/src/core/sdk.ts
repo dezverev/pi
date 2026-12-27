@@ -22,6 +22,7 @@ import { findInitialModel } from "./model-resolver.ts";
 import { ModelRuntime } from "./model-runtime.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
+import { watchModelResponse } from "./response-watchdog.ts";
 import { getDefaultSessionDir, SessionManager } from "./session-manager.ts";
 import {
 	applyToolModifiers,
@@ -461,6 +462,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	);
 	if (bridge) customIssuer.session.rotate(true, () => bridge.generation);
 	const pendingWarmStarts = new WeakMap<AbortSignal, ReturnType<CacheWarmer["captureStart"]>>();
+	const responseStopped = options.workerTaskContext?.responseStopped;
 	const agent = new Agent({
 		initialState: {
 			systemPrompt: "",
@@ -476,14 +478,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				session._assertOpen();
 				signal?.throwIfAborted();
 			}
+			// Keep the original turn signal for warm starts and provenance. Only transport gets the
+			// per-response abort signal; a stalled generation must not cancel another tool or task.
+			const watch = (start: (requestSignal: AbortSignal) => ReturnType<StreamFn>) =>
+				watchModelResponse(model, signal, start, (stop) => {
+					if (options?.sessionId === sessionManager.getSessionId()) cacheWarmer.cancel();
+					responseStopped?.(stop);
+				});
 			if (explicit) {
 				if (options?.sessionId !== sessionManager.getSessionId()) throw new Error("Worker summaries are disabled");
-				return explicit.stream(model, context, options);
+				return watch((signal) => explicit.stream(model, context, { ...options, signal }));
 			}
 			if (inheritedStream) {
 				if (options?.sessionId !== sessionManager.getSessionId())
 					throw new Error("Inherited summaries are disabled");
-				return inheritedStream(model, context, options);
+				return watch((signal) => inheritedStream(model, context, { ...options, signal }));
 			}
 			const issue =
 				options?.sessionId === sessionManager.getSessionId()
@@ -546,50 +555,40 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return transformProviderPayload(payload);
 			};
 			if (learning) dispatchOptions.onPayload = trackPayload;
-			if (!pending) {
-				const response = modelRuntime.streamSimple(
+			const response = watch((signal) =>
+				modelRuntime.streamSimple(
 					model,
 					context,
-					dispatchOptions,
-					undefined,
+					{ ...dispatchOptions, signal },
+					pending
+						? (messages, prepared, dispatch) => {
+								if (
+									!modelRuntime.isTrustedTextDispatch(dispatch) ||
+									!auditable() ||
+									prepared.onPayload !== (learning ? trackPayload : transformProviderPayload)
+								)
+									return;
+								// Preserve late payload handlers but revoke issuance before any such transformation.
+								prepared.onPayload = trackPayload;
+								const snapshot = pending.send(messages);
+								return transformedHeaders ? undefined : snapshot;
+							}
+						: undefined,
 					issue?.prepared,
 					learning,
-				);
-				if (issue)
-					void response
-						.result()
-						.then(issue.bind)
-						.catch(() => {});
-				return response;
-			}
-			const response = modelRuntime.streamSimple(
-				model,
-				context,
-				dispatchOptions,
-				(messages, prepared, dispatch) => {
-					if (
-						!modelRuntime.isTrustedTextDispatch(dispatch) ||
-						!auditable() ||
-						prepared.onPayload !== (learning ? trackPayload : transformProviderPayload)
-					)
-						return;
-					// Preserve late payload handlers but revoke issuance before any such transformation.
-					prepared.onPayload = trackPayload;
-					const snapshot = pending.send(messages);
-					return transformedHeaders ? undefined : snapshot;
-				},
-				issue?.prepared,
-				learning,
+				),
 			);
 			if (issue)
 				void response
 					.result()
 					.then(issue.bind)
 					.catch(() => {});
-			void response.result().then((message) => {
-				if (signal?.aborted || extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();
-				else pending.bind(message);
-			}, pending.failed);
+			if (pending)
+				void response.result().then((message) => {
+					if (signal?.aborted || extensionRunnerRef.current?.hasHandlers("before_provider_request"))
+						pending.failed();
+					else pending.bind(message);
+				}, pending.failed);
 			return response;
 		},
 		onPayload: transformProviderPayload,

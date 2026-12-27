@@ -22,6 +22,7 @@ import {
 	READ_MCP_RESOURCE_TOOL,
 } from "../mcp-servers.ts";
 import type { ModelRuntime } from "../model-runtime.ts";
+import { type ResponseStop, responseStopFor } from "../response-watchdog.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
 import { SettingsManager } from "../settings-manager.ts";
@@ -61,6 +62,7 @@ export interface ChildEnvironment {
 	requireIsolation?: boolean;
 	customHost?: CustomSpecialistHost;
 	onDecomposition?: (reason: SplitReason) => void;
+	onLegacyStop?: (role: string, stop: ResponseStop) => void;
 	taskContext?: TaskContext;
 	checkProfile?: (model: string, thinking: string) => void;
 	takeQueuedRuntime?: () => ModelRuntime | undefined;
@@ -90,6 +92,7 @@ export type ChildResult = ChildActivity & {
 	isolated: boolean;
 	durationMs: number;
 	stopReason?: AssistantMessage["stopReason"];
+	responseStop?: ResponseStop;
 	modelResolutionFailure?: ChildModelResolutionFailure;
 } & (
 		| { status: "completed"; text: string }
@@ -836,6 +839,7 @@ async function executeChild(
 		signal.addEventListener("abort", stop, { once: true });
 		if (cleanup) cleanup.unlink = () => signal.removeEventListener("abort", stop);
 		let final: AssistantMessage | undefined;
+		let responseStop: ResponseStop | undefined;
 		let interrupted: { status: "failed" | "loop_detected"; text: string } | undefined;
 		const repeated = createLoopCheck();
 		const native = (name: string) => session.captureCustomAgentPermissions().nativeCallable.includes(name);
@@ -856,6 +860,8 @@ async function executeChild(
 			}
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				final = event.message;
+				responseStop = responseStopFor(final);
+				if (responseStop && !environment.taskContext) environment.onLegacyStop?.(task.name, responseStop);
 				if (repeated(final)) {
 					interrupted = {
 						status: "loop_detected",
@@ -921,6 +927,7 @@ async function executeChild(
 				isolated,
 				durationMs: performance.now() - startedAt,
 				stopReason: final?.stopReason,
+				...(responseStop && { responseStop }),
 				...(trace && (ledgerOnlyFailure ? { ledgerOnlyFailure } : { ledgerOnly: true as const })),
 			};
 			if (signal.aborted) return { ...details, ...abortResult(timeout) };

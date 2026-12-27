@@ -145,6 +145,7 @@ import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import { NativeResultOrigins, RequestProvenance } from "./request-provenance.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
+import { describeResponseStop, responseStopFor } from "./response-watchdog.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
@@ -315,6 +316,7 @@ type TaskStateEvent = Readonly<
 		type: "task_state";
 		owner: string;
 		state: TaskStatus["state"] | "launch_failed";
+		responseStop?: Readonly<TaskStatus["responseStop"]>;
 	}
 >;
 
@@ -1315,6 +1317,7 @@ export class AgentSession {
 		this._unsubscribeTaskEvents = manager.subscribe((status) => {
 			if (manager !== this._taskManager || this._disposed || this._shutdownDrain) return;
 			const { id, role, sequence, required, detached } = status;
+			const stop = status.responseStop?.sequence === sequence && status.responseStop;
 			const event: TaskStateEvent = Object.freeze({
 				type: "task_state",
 				owner: manager.owner.namespace,
@@ -1325,8 +1328,9 @@ export class AgentSession {
 				required,
 				detached,
 				state: status.launchFailed ? "launch_failed" : status.state,
+				...(stop && { responseStop: Object.freeze(stop) }),
 			});
-			if (detached && status.endedAt !== undefined) {
+			if (detached && (stop || status.endedAt !== undefined)) {
 				// Up to 32 retained roots plus 32 provisional launches in a run.
 				if (inbox.size >= 64) {
 					const stale = [...inbox.values()].find(
@@ -1337,7 +1341,8 @@ export class AgentSession {
 					);
 					if (stale) inbox.delete(stale.id);
 				}
-				inbox.set(id, event);
+				const pendingStop = inbox.get(id)?.responseStop;
+				inbox.set(id, !stop && pendingStop ? { ...event, responseStop: pendingStop } : event);
 			}
 			this._emit(event, true);
 		});
@@ -1375,6 +1380,15 @@ export class AgentSession {
 		this._taskInbox = undefined;
 	}
 
+	private _hasRequiredStop(): boolean {
+		if (!this._taskInbox) return false;
+		for (const { required, responseStop, id } of this._taskInbox.values()) {
+			if (required && responseStop && this._taskManager?.status(id)?.runId === this._foreground?.currentRunId)
+				return true;
+		}
+		return false;
+	}
+
 	private _flushTaskInbox(): void {
 		const inbox = this._taskInbox;
 		const manager = this._taskManager;
@@ -1393,16 +1407,26 @@ export class AgentSession {
 		)
 			return;
 		const notices = [];
-		for (const { id, role, agent, required, state } of inbox.values()) {
+		for (const { id, role, agent, required, state, responseStop: stop } of inbox.values()) {
 			// An evicted report may already have been acknowledged and is no longer retrievable.
-			if (state !== "launch_failed" && manager.status(id)?.acknowledged !== false) continue;
+			const task = manager.status(id);
+			if (state !== "launch_failed" && task?.acknowledged !== false) continue;
 			notices.push({
 				id,
 				role,
 				agent: agent?.startsWith("project:") && !this.#customAgents?.lookup(agent) ? undefined : agent,
 				required,
 				status: state,
-				retrieval: state === "launch_failed" ? "unavailable" : "task_result",
+				retrieval:
+					state === "launch_failed"
+						? "unavailable"
+						: task?.endedAt === undefined
+							? "after_completion"
+							: "task_result",
+				...(stop && {
+					responseStop: stop,
+					guidance: `${describeResponseStop(stop)} Cancel remaining work with task_cancel if needed. Retrieve task_result when terminal. Review earlier work and any ledger before retrying in a new user prompt.`,
+				}),
 			});
 		}
 		// A later lookup can revoke the grant after earlier notices were collected.
@@ -2160,7 +2184,7 @@ export class AgentSession {
 	/** Subscribe before draining so completion or input during cache accounting cannot be lost. */
 	private async _parkTaskPoll(tools: TaskTools, signal?: AbortSignal): Promise<void> {
 		const live = tools.liveRequired;
-		if (!live.length || this.agent.hasQueuedMessages()) return;
+		if (!live.length || this.agent.hasQueuedMessages() || this._hasRequiredStop()) return;
 		const wake = Promise.withResolvers<void>();
 		const cancel = AbortSignal.any([
 			this.agent.queuedInputSignal,
@@ -2168,7 +2192,11 @@ export class AgentSession {
 			...(this._goalController ? [this._goalController.signal] : []),
 		]);
 		const unsubscribe = this._taskManager!.subscribe((status) => {
-			if (status.endedAt !== undefined && live.some((task) => task.id === status.id)) wake.resolve();
+			if (
+				(status.endedAt !== undefined || status.responseStop?.sequence === status.sequence) &&
+				live.some((task) => task.id === status.id)
+			)
+				wake.resolve();
 		});
 		const resume = () => wake.resolve();
 		cancel.addEventListener("abort", resume, { once: true });
@@ -2190,6 +2218,7 @@ export class AgentSession {
 				!park.signal.aborted &&
 				!goal?.signal.aborted &&
 				!this.agent.hasQueuedMessages() &&
+				!this._hasRequiredStop() &&
 				tasks.liveRequired.length
 			) {
 				await this._parkTaskPoll(tasks, park.signal);
@@ -3606,6 +3635,13 @@ export class AgentSession {
 						tasks.notVerifiedReason = "goal_off";
 						break;
 					}
+					// A required worker can signal a stop before cleanup or sibling tasks finish.
+					// Deliver it once without spending the terminal report retrieval reminder.
+					if (tasks.liveRequired.length && this._hasRequiredStop()) {
+						this._flushTaskInbox();
+						await this.agent.continue();
+						continue;
+					}
 					const ids = tasks.takeReminder();
 					if (ids.length) {
 						this._appendCustomMessage(
@@ -3659,7 +3695,12 @@ export class AgentSession {
 			if (this._taskTools?.guarded && (this._agentRunAbortRequested || this._taskTools.notVerifiedReason)) {
 				this._taskTools.notVerifiedReason ??= "aborted";
 				const aborted = this._agentRunAbortRequested || this._taskTools.notVerifiedReason === "aborted";
-				if (aborted || (!drainedForGuard && this._taskTools.notVerifiedReason !== "goal_off"))
+				if (
+					aborted ||
+					(!drainedForGuard &&
+						this._taskTools.notVerifiedReason !== "goal_off" &&
+						this._taskTools.notVerifiedReason !== "response_stopped")
+				)
 					await this._taskManager!.cancelAndDrainRun(this._foreground!.currentRunId, aborted);
 				// Abort can arrive while an exceptional stop drains required tasks only.
 				if (!aborted && this._agentRunAbortRequested)
@@ -3766,7 +3807,8 @@ export class AgentSession {
 		}
 		if (!message) return this.agent.hasQueuedMessages();
 
-		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
+		const stopped = responseStopFor(message);
+		if (!stopped && this._isRetryableError(message) && (await this._prepareRetry(message))) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = message;
 			return !this._agentRunAbortRequested;
@@ -3786,6 +3828,11 @@ export class AgentSession {
 			this._retryAttempt = 0;
 		}
 
+		if (stopped) {
+			// Stopping one response does not authorize cancelling other committed tasks.
+			if (this._taskTools?.guarded) this._taskTools.notVerifiedReason ??= "response_stopped";
+			return false;
+		}
 		if (this._taskTools?.guarded && message.stopReason === "error") this._taskTools.notVerifiedReason ??= "error";
 		if (this._taskTools?.notVerifiedReason) return this.agent.hasQueuedMessages();
 		if (await this._checkCompaction(message)) {
@@ -7385,6 +7432,11 @@ export class AgentSession {
 				excludedTools: this._excludedToolNames,
 				rustSymbols: this.rustSymbols,
 				taskContext: this.workerTaskContext,
+				onLegacyStop: (role, stop) =>
+					this._extensionUIContext?.notify(
+						`${role}: ${describeResponseStop(stop)} Review earlier work before retrying in a new prompt.`,
+						"warning",
+					),
 				cwd: this._cwd,
 				model: this.model,
 				persist: this.sessionFile !== undefined,

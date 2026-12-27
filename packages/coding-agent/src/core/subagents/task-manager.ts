@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DeliveryWatch } from "../request-provenance.ts";
+import type { ResponseStop } from "../response-watchdog.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { UsageTotals } from "../usage-totals.ts";
 import type { ChildToolCall, ChildUsage } from "./activity.ts";
@@ -111,6 +112,7 @@ export interface TaskStatus extends Omit<TaskIdentity, "cwd"> {
 	startedAt?: number;
 	endedAt?: number;
 	reason?: string;
+	responseStop?: ResponseStop & { workerId: string; role: Role; sequence: number };
 	reviewedSplit?: true;
 	possiblePartialEdits?: boolean;
 	accountingIncomplete?: boolean;
@@ -182,6 +184,7 @@ function summary(s: TaskStatus) {
 		startedAt,
 		endedAt,
 		reason,
+		...(s.responseStop && { responseStop: s.responseStop }),
 		possiblePartialEdits,
 		accountingIncomplete,
 		progress,
@@ -262,6 +265,7 @@ export interface TaskContext {
 	/** Revalidate an enclosing worker's authority on descendant requests. */
 	checkAncestor?: () => void;
 	selectProfile?(model: string, thinking: string): void;
+	responseStopped?(stop: ResponseStop): void;
 	/** Nested implementation shares this task's slot, not an unmanaged process reservation. */
 	reserveImplementation?(): { token: symbol; finish(accepted: boolean): void };
 	update(progress: TaskProgress, calls?: readonly ChildToolCall[]): void;
@@ -1176,6 +1180,17 @@ export class SubagentTaskManager {
 				if (totals) child.progress = progress({ ...child.progress, ...totals });
 				if (failed || incomplete) child.failed = true;
 				if (incomplete) status.accountingIncomplete = true;
+			},
+			responseStopped: (stop) => {
+				if (!open || signal.aborted) return;
+				// Publish each interruption once, even for parallel reviewers or a nested scout.
+				status.responseStop = {
+					...stop,
+					workerId: id,
+					role: child?.role ?? status.role,
+					sequence: this.sequence + 1,
+				};
+				this.publish(status);
 			},
 			selectProfile: (model, thinking) => {
 				if (!open || signal.aborted || child) return;

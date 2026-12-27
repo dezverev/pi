@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	contentText,
+	createAssistantMessageEventStream,
 	fauxAssistantMessage,
 	fauxToolCall,
 	getCurrentSystemPrompt,
@@ -39,6 +40,7 @@ import { SubagentTaskManager } from "../../src/core/subagents/task-manager.ts";
 import type { TaskTools } from "../../src/core/subagents/task-tools.ts";
 import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import { FooterComponent } from "../../src/modes/interactive/components/footer.ts";
+import { TaskActivity } from "../../src/modes/interactive/components/task-activity.ts";
 import { ToolExecutionComponent } from "../../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../../src/utils/ansi.ts";
@@ -3999,6 +4001,161 @@ describe("built-in subagents", () => {
 			expect(outcomes[1].implementationBlock).toContain("wait for the active writer reservation");
 		} finally {
 			lease?.release();
+		}
+	});
+
+	// #18: foreground workers also warn without requiring background task controls.
+	bothModes("%s warns on a runaway foreground response", async (mode) => {
+		const { session } = await start({ mode, subagentHost: "interactive" });
+		const notify = vi.fn();
+		await session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+		const activity = new TaskActivity(() => session, vi.fn(), notify);
+		const unsubscribe = session.subscribe((event) => activity.handle(event));
+		const tool = session.agent.state.tools.find((t) => t.name === "readsubagent")!;
+		const source = createAssistantMessageEventStream();
+		const partial = fauxAssistantMessage(fauxToolCall("read", { path: "private" }));
+		source.push({ type: "start", partial });
+		source.push({ type: "toolcall_delta", contentIndex: 0, delta: " ?".repeat(3000), partial });
+		const spy = vi.spyOn(ModelRuntime.prototype, "streamSimple").mockReturnValueOnce(source);
+		try {
+			await tool.execute("foreground", { question: "Locate the docs" });
+			const warnings = notify.mock.calls.filter(([message]) => message.includes("repetitive tool arguments"));
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0][0]).not.toMatch(/private|\/tasks/);
+		} finally {
+			spy.mockRestore();
+			source.end(partial);
+			unsubscribe();
+			activity.reset();
+		}
+	});
+
+	// #18: stopping the parent's generation must not cancel a committed required task.
+	test("a runaway parent response leaves the independent worker running and retrievable", async () => {
+		const run = await taskSession();
+		const { session } = run;
+		const manager = session.subagentTaskManager!;
+		const release = Promise.withResolvers<void>();
+		const source = createAssistantMessageEventStream();
+		const stream = session.modelRuntime.streamSimple.bind(session.modelRuntime);
+		const spy = vi
+			.spyOn(session.modelRuntime, "streamSimple")
+			.mockImplementationOnce(stream)
+			.mockReturnValueOnce(source);
+		const partial = fauxAssistantMessage(fauxToolCall("bash", { command: "partial" }));
+		source.push({ type: "start", partial });
+		source.push({ type: "toolcall_delta", contentIndex: 0, delta: " ?".repeat(3000), partial });
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("task_start", launch)], { stopReason: "toolUse" }),
+			async () => {
+				await release.promise;
+				return fauxAssistantMessage("Independent result");
+			},
+		]);
+		try {
+			await session.prompt("Start a required scout.");
+			expect(manager.list()).toMatchObject([{ required: true, state: "running" }]);
+			expect(session.messages.at(-1)).toMatchObject({ stopReason: "error", content: [] });
+		} finally {
+			spy.mockRestore();
+			source.end(partial);
+			release.resolve();
+			await manager.drain();
+		}
+		const [task] = manager.list();
+		expect(task.state).toBe("completed");
+		expect(JSON.stringify(manager.result(task.id))).toContain("Independent result");
+	});
+
+	// #18: the child never sends a terminal event and the parent never polls it.
+	test("interrupts repetitive arguments and pushes a warning before detached worker cleanup", async () => {
+		const role = "implementationsubagent";
+		const run = await taskSession([], [...taskNames, role]);
+		const { session } = run;
+		const manager = session.subagentTaskManager!;
+		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+		writeFileSync(join(root, implementationArgs.implementationDoc), "Approved design");
+		const warn = vi.fn();
+		const activity = new TaskActivity(() => session, vi.fn(), warn);
+		const parked = Promise.withResolvers<void>();
+		const warmer = (session as unknown as { _cacheWarmer: { drain(): Promise<void> } })._cacheWarmer;
+		vi.spyOn(warmer, "drain").mockImplementationOnce(async () => parked.resolve());
+		const cleanup = Promise.withResolvers<void>();
+		const drain = vi.spyOn(AgentSession.prototype, "drainWorkerUsage").mockImplementationOnce(() => cleanup.promise);
+		let id = "";
+		const states: string[] = [];
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type !== "task_state") return;
+			activity.handle(event);
+			if (event.responseStop) {
+				states.push(event.state);
+				id = event.id;
+			}
+		});
+		const source = createAssistantMessageEventStream();
+		const partial = fauxAssistantMessage([fauxToolCall("bash", { command: "echo private-argument" })], {
+			stopReason: "toolUse",
+		});
+		let requests = 0;
+		let transport: AbortSignal | undefined;
+		const stream = ModelRuntime.prototype.streamSimple;
+		const spy = vi.spyOn(ModelRuntime.prototype, "streamSimple").mockImplementation(function (
+			this: ModelRuntime,
+			...args
+		) {
+			if (this === session.modelRuntime) return stream.apply(this, args);
+			requests++;
+			transport = args[2]?.signal;
+			void parked.promise.then(() => {
+				source.push({ type: "start", partial });
+				source.push({ type: "toolcall_start", contentIndex: 0, partial });
+				const data = `{"command":"echo private-argument${" ?".repeat(3000)}`;
+				for (let i = 0; i < data.length; i += 37)
+					source.push({ type: "toolcall_delta", contentIndex: 0, delta: data.slice(i, i + 37), partial });
+			});
+			return source;
+		});
+		try {
+			let delivered = "";
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_start", { role, request: implementationArgs })], {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("Waiting for the worker report."),
+				(ctx) => {
+					delivered = JSON.stringify(ctx.messages);
+					cleanup.resolve();
+					return fauxAssistantMessage("Will collect the report after cleanup.");
+				},
+				() => fauxAssistantMessage([fauxToolCall("task_result", { id })], { stopReason: "toolUse" }),
+				fauxAssistantMessage("Stopped; review prior work before retrying."),
+			]);
+			await session.prompt("Delegate the fixture in the background.");
+			expect(requests).toBe(1);
+			expect(transport?.aborted).toBe(true);
+			expect(states).toEqual(["running"]);
+			expect(warn).toHaveBeenCalledExactlyOnceWith(
+				expect.stringMatching(/after \d+ms: repetitive tool arguments.*\/tasks.*cancel.*retry/),
+			);
+			expect(delivered).toContain("repetitive_tool_arguments");
+			expect(delivered).toContain("elapsedMs");
+			expect(delivered).toContain("after_completion");
+			expect(delivered).toContain("task_result");
+			expect(delivered).not.toContain("private-argument");
+			expect(manager.inspect(id)).toMatchObject({
+				state: "failed",
+				acknowledged: true,
+				children: [{ toolCalls: [] }],
+			});
+			expect(JSON.stringify(manager.result(id))).toContain("repetitive tool arguments");
+			expect(JSON.stringify(manager.result(id))).not.toContain("private-argument");
+		} finally {
+			cleanup.resolve();
+			drain.mockRestore();
+			spy.mockRestore();
+			unsubscribe();
+			activity.reset();
+			source.end(partial);
 		}
 	});
 
