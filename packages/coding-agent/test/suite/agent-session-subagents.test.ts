@@ -792,10 +792,12 @@ describe("built-in subagents", () => {
 			// #13: only managed parents can review the latest rejection and continue in the same turn.
 			expect(prompt.includes("only the latest native task ID")).toBe(mode === "managed");
 			expect(prompt.includes("bounded evidence-only follow-up")).toBe(mode === "managed");
+			// #17: both modes distinguish assignment scope from user restrictions.
+			expect(prompt).toContain("Distinguish user restrictions from limits you set for the worker");
 			expect(createHash("sha256").update(surface).digest("hex")).toBe(
 				mode === "managed"
-					? "d31609d4cbec6de2df40e381cb959cad8879a09e3832c372bb5b1e5663b77ee0"
-					: "5af820a2424bde81c1ea300173f48c4f1199b42601becaca50054f7fe0954f64",
+					? "79f1f4c9a51a6f7034e24432d3b02171c0b180b8802dd4bde1a3925af8043d70"
+					: "44ef9e8097136bb3b387f052f1dca3aee60ab9fa79a244c31a2d5c1a8b3eccad",
 			);
 		}
 	});
