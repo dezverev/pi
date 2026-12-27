@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { contentText, type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+	contentText,
+	type FauxResponseFactory,
+	fauxAssistantMessage,
+	fauxToolCall,
+	getSystemMessageText,
+} from "@earendil-works/pi-ai";
 import { expect, onTestFinished, test } from "vitest";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
@@ -205,6 +211,128 @@ test.each(["exact", "fallback"])("/goal continues a managed split after an %s le
 			worker,
 			{ ...worker, state: "blocked", reason: "clean_decomposition" },
 			worker,
+			{ role: "goalanalyzer", goalId, state: "completed" },
+		]);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #17: check the delivered instructions separately from the scripted worker's handoff and retry.
+test.each(["suggestion", "user prohibition"])("/goal reviews a pinned dependency: %s", async (scenario) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness, false, undefined, true);
+		const prohibited = scenario === "user prohibition";
+		const scope = prohibited
+			? "The user forbids manifest changes."
+			: "Edit the game and workspace manifests as needed. Add serde_json if needed.";
+		const piece = {
+			implementationDoc: request.implementationDoc,
+			task: "Implement the production draw with the pinned renderer.",
+			context: `${scope} The renderer trait requires types from its pinned profiling dependency, which it does not re-export.`,
+			acceptanceCriteria: ["The draw implements the renderer trait"],
+			focusedValidation: ["Build and render offscreen"],
+		};
+		const reason = "The trait requires a direct profiling dependency and the lockfile edit is not in scope.";
+		const question = prohibited
+			? "Ask the user to lift the manifest restriction.\n## User approval required\nAllow the game manifest change?"
+			: "Confirm the direct profiling dependency and corresponding Cargo.lock edit.";
+		const blocked = `## Status\nblocked\n## Confidence\n79%\n## Low-confidence reason\n${reason}\n## Clarifications needed\n${question}`;
+		const revisedScope = "Add the already pinned profiling crate directly and update the Cargo.lock edge.";
+		const assignments: string[] = [];
+		let instructions = "";
+		let history = reason;
+		const checkpoint =
+			(score: number): FauxResponseFactory =>
+			(ctx) => {
+				instructions ||= ctx.messages
+					.filter((m) => m.role === "system")
+					.map(getSystemMessageText)
+					.join("\n");
+				const user = ctx.messages.findLast((m) => m.role === "user");
+				assignments.push(user ? contentText(user.content) : "");
+				history += `\n${confidenceLedger(ctx, score)}`;
+				return call("write", { path: ledger, content: history });
+			};
+		harness.setResponses([
+			call(role, piece),
+			checkpoint(79),
+			fauxAssistantMessage(blocked),
+			call("read", { path: ledger }),
+			// A parent's assertion of existing authority must fail for the explicit prohibition.
+			() =>
+				call(role, {
+					...piece,
+					context: revisedScope,
+					retry: {
+						taskId: session.subagentTaskManager!.list()[0].id,
+						review:
+							"Checked the report, ledger-only diff, trait and lockfile. The type requires the existing pinned version.",
+						existingAuthority: true,
+					},
+				}),
+			...(prohibited
+				? []
+				: [
+						checkpoint(85),
+						fauxAssistantMessage(
+							"## Status\ncompleted\n## Confidence\n85%\n## Summary\nBuild and offscreen draw passed.",
+						),
+					]),
+			fauxAssistantMessage(prohibited ? "May I edit the game manifest?" : "Draw verified."),
+			fauxAssistantMessage(
+				JSON.stringify(
+					prohibited
+						? { verdict: "BLOCKED", evidence: "Manifest edits forbidden." }
+						: { verdict: "DONE", evidence: "Offscreen draw passed." },
+				),
+			),
+		]);
+		await session.prompt(`/goal Implement the production draw autonomously. ${scope}`);
+		expect(session.systemPrompt).toContain("Distinguish user restrictions from limits you set for the worker");
+		expect(assignments[0]).toContain(piece.context);
+		expect(instructions).toContain("Examples and recommendations are not exclusive lists");
+		expect(instructions).toContain(
+			"already pinned transitive dependency, you may declare it directly at the same version",
+		);
+		expect(instructions).toContain("update the corresponding lockfile entry when those edits are in scope");
+		expect(instructions).toContain("Other dependency changes require explicit approval in the piece");
+		expect(instructions).not.toContain("A manifest or lockfile change counts as a dependency change");
+		expect(instructions).toContain("ask the parent under ## Clarifications needed without the approval heading");
+		expect(instructions).toContain("Reserve this heading for decisions the parent cannot make");
+		expect(instructions).toContain("explicit user prohibition on manifest changes");
+		expect(instructions).toContain("unauthorized external destination");
+		const [first, retry] = session.messages.filter((m) => m.role === "toolResult").filter((m) => m.toolName === role);
+		expect(first.details).toMatchObject({
+			handoffAccepted: false,
+			pieceStatus: "blocked",
+			confidenceEvidenceValid: true,
+			minimumObservedConfidence: 79,
+		});
+		const jobs = session.subagentTaskManager!.list();
+		if (prohibited) {
+			expect(first.details).toMatchObject({ userApprovalRequired: true });
+			expect(first.details).not.toHaveProperty("rejectedTaskId");
+			expect(retry.isError).toBe(true);
+			expect(contentText(retry.content)).toContain("explicitly requires a user decision");
+			expect(jobs.filter((job) => job.role === role)).toHaveLength(1);
+			return;
+		}
+		expect(first.details).not.toHaveProperty("userApprovalRequired");
+		expect(first.details).toMatchObject({ rejectedTaskId: jobs[0].id });
+		expect(assignments[1]).toContain(revisedScope);
+		expect(assignments[1]).toContain(`Reviewed retry of native rejected task ${jobs[0].id}`);
+		expect(retry.details).toMatchObject({
+			handoffAccepted: true,
+			confidenceCheckpointCount: 2,
+			minimumObservedConfidence: 85,
+		});
+		const { runId, goalId } = jobs[0];
+		expect(goalId).toBeTruthy();
+		expect(jobs).toMatchObject([
+			{ role, state: "blocked", reason: "handoff_rejected" },
+			{ role, runId, goalId, state: "completed" },
 			{ role: "goalanalyzer", goalId, state: "completed" },
 		]);
 	} finally {

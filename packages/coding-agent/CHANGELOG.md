@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Clarified implementation worker instructions so a suggested dependency does not become an exclusive list. Workers now direct routine scope questions to the parent for review instead of requiring a fresh user prompt in `/goal` ([#17](https://github.com/dezverev/pi/issues/17)).
+
 ## [1.12.9] - 2026-12-26
 
 ### Fixed
