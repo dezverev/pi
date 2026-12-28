@@ -30,10 +30,12 @@ export function isSplitFailure(reason?: string): reason is SplitFailure {
 export function splitGuidance(reason: SplitReason, reviewed = false): string {
 	if (reason === "clean_decomposition") {
 		const action = reviewed
-			? "A smaller piece still requires reviewed retry targeting this task; if unavailable, start a fresh user prompt."
+			? "A smaller piece still requires reviewed retry targeting this task with the intact report in context."
 			: "Under existing authority, submit a smaller piece separately in this run without retry metadata.";
 		return `Clean scope split, not accepted work. Narrowing this assignment is not advancing past it. Inspect the report, diff and ledger; do not replay the assignment. ${action}`;
 	}
-	const action = reason === "split_approval_required" ? "Ask the user for approval" : "Resolve the failed check";
-	return `${splitFailures[reason]} No reviewed retry or evidence-only follow-up is available for this split. Inspect and preserve the diff and ledger. ${action} in a fresh user prompt.`;
+	const guidance = `${splitFailures[reason]} No reviewed retry or evidence-only follow-up is available for this split. Inspect and preserve the diff and ledger.`;
+	if (reason === "split_approval_required") return `${guidance} Ask the user for approval in a fresh user prompt.`;
+	if (reason === "split_report_lost") return `${guidance} Inspect workspace artifacts before a fresh user prompt.`;
+	return `${guidance} Do not replay the assignment. Resolve the failed check under existing authority, then submit a corrected piece in this run and omit retry metadata.`;
 }

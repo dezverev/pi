@@ -14,11 +14,12 @@ test("distinguishes an initial clean split from a split during reviewed retry", 
 	const revised = splitGuidance("clean_decomposition", true);
 	expect(revised).toContain("requires reviewed retry targeting this task");
 	expect(revised).not.toContain("without retry metadata");
+	expect(revised).not.toContain("fresh user prompt");
 });
 
 // #15: final host evidence must override an earlier clean result in both status and admission.
 test.each(["split_approval_required", "split_report_lost", "split_missing_scout_verification"] as const)(
-	"does not recommend same-run continuation after %s",
+	"distinguishes inspection from approval or report loss after %s",
 	async (reason) => {
 		const manager = new SubagentTaskManager("session", 0, 1, () => ({ transfer: () => Symbol(), release() {} }));
 		const request: TaskRequest<null> = {
@@ -49,11 +50,18 @@ test.each(["split_approval_required", "split_report_lost", "split_missing_scout_
 		const job = manager.foreground(request);
 		expect((await job.completion).reason).toBe(reason);
 		expect(statusSplitGuidance(manager.status(job.id)!)).toBe(splitGuidance(reason));
-		expect(() => manager.foreground({ ...request, callId: "next" })).toThrow(`[${reason}] ${splitGuidance(reason)}`);
+		const next = () => manager.foreground({ ...request, callId: "next", title: "Narrower piece" });
+		if (reason === "split_missing_scout_verification") {
+			expect(splitGuidance(reason)).toContain("omit retry");
+			await next().completion;
+		} else {
+			expect(splitGuidance(reason)).toContain("fresh user prompt");
+			expect(next).toThrow(`[${reason}] ${splitGuidance(reason)}`);
+		}
 	},
 );
 
-// #15: only native reasons reach task_status and the next refusal, not public result fields.
+// #15, #19: only native reasons reach task_status, not public result fields.
 test.each([
 	["split_non_ledger_mutation", "other than the ledger"],
 	["split_external_startup", "External startup"],
@@ -104,8 +112,16 @@ test.each([
 	const result = await status.execute(toolCall.id, args, undefined, undefined, ctx);
 	const guidance = splitGuidance(reason);
 	expect(guidance).toContain(cause);
-	expect(guidance).toContain("fresh user prompt");
 	expect(guidance).toContain("No reviewed retry or evidence-only follow-up");
 	expect(result.structuredContent).toMatchObject({ reason, splitGuidance: guidance });
-	expect(() => manager.foreground({ ...request, callId: "next" })).toThrow(`[${reason}] ${guidance}`);
+	const next = () => manager.foreground({ ...request, callId: "next", title: "Corrected piece" });
+	if (reason === "split_approval_required") {
+		expect(guidance).toContain("fresh user prompt");
+		expect(next).toThrow(`[${reason}] ${guidance}`);
+	} else {
+		expect(guidance).not.toContain("fresh user prompt");
+		expect(guidance).toMatch(/Inspect.*diff.*ledger.*existing authority.*omit retry/);
+		await next().completion;
+		expect(manager.status(job.id)).toMatchObject({ state: "blocked", reason });
+	}
 });

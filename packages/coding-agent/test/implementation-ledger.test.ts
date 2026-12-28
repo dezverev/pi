@@ -138,6 +138,74 @@ describe("streaming implementation ledger", () => {
 		}
 	});
 
+	// #19: a rejected worker dropped the prior final checkpoint. Only the original preflight can bind a repair.
+	test("reports the first changed byte, then treats the entire restored ledger as history", async () => {
+		const doc = `${IMPLEMENTATION_DOC_ROOT}/work.md`;
+		mkdirSync(join(dir, IMPLEMENTATION_DOC_ROOT, "ledgers"), { recursive: true });
+		writeFileSync(join(dir, doc), "Design");
+		const { ledger } = await resolveImplementationArtifacts(dir, doc);
+		const start = "界 private history\r\n";
+		const original = `${start}${markers}\r\n`;
+		const withoutFinal = original.slice(0, original.lastIndexOf("<!--"));
+		const suffix = `rejected work\n${markers}\n`;
+		writeFileSync(ledger.absolute, original);
+		const prefix = await ledger.read();
+		expect(Object.values(prefix ?? {}).some(Buffer.isBuffer)).toBe(false);
+		writeFileSync(ledger.absolute, withoutFinal + suffix);
+		const rejected = await ledger.read({ before: prefix });
+		expect(rejected?.evidence).toMatchObject({ code: "confidence-history-replaced" });
+		const offset = Buffer.byteLength(withoutFinal);
+		await expect(ledger.read({ prefix })).rejects.toMatchObject({
+			message: `implementation ledger prefix mismatch at byte ${offset} (zero-based)`,
+			mismatch: { start: offset, end: offset },
+		});
+		writeFileSync(ledger.absolute, original.replace("\r\n", "\n") + suffix);
+		await expect(ledger.read({ prefix })).rejects.toThrow(`byte ${Buffer.byteLength(start) - 2} (`);
+		writeFileSync(ledger.absolute, withoutFinal);
+		await expect(ledger.read({ prefix })).rejects.toThrow(`byte ${Buffer.byteLength(withoutFinal)} (`);
+		unlinkSync(ledger.absolute);
+		await expect(ledger.read({ prefix })).rejects.toThrow("missing; prefix mismatch at byte 0");
+
+		writeFileSync(ledger.absolute, original + suffix);
+		const before = await ledger.read({ prefix });
+		expect(before).toEqual(await ledger.read());
+		expect(before).not.toHaveProperty("evidence");
+		expect((await ledger.read({ before }))?.evidence).toMatchObject({ code: "confidence-checkpoint-missing" });
+		appendFileSync(ledger.absolute, markers);
+		expect((await ledger.read({ before }))?.evidence?.ok).toBe(true);
+		unlinkSync(ledger.absolute);
+		symlinkSync(join(dir, doc), ledger.absolute);
+		await expect(ledger.read({ prefix })).rejects.toThrow("path changed");
+	});
+
+	// #19: a partial last block must bind exactly the old EOF, not any bytes of the new suffix.
+	test("locates the first damaged streamed block and allows changing suffix lengths", async () => {
+		const end = 32 * chunk;
+		const history = `${"x".repeat(end)}界\r\n`;
+		writeFileSync(file, history);
+		const prefix = await readImplementationLedger(file);
+		const offset = 12 * chunk;
+		writeFileSync(file, `${history.slice(0, offset)}y${history.slice(offset + 1, -2)}\n`);
+		const range = `bytes ${offset}-${offset + chunk - 1}`;
+		await expect(readImplementationLedger(file, { prefix })).rejects.toThrow(range);
+		writeFileSync(file, history.slice(0, offset + 3));
+		await expect(readImplementationLedger(file, { prefix })).rejects.toThrow(`bytes ${offset}-${offset + 3}`);
+		writeFileSync(file, history.slice(0, offset));
+		await expect(readImplementationLedger(file, { prefix })).rejects.toThrow(`byte ${offset} (`);
+		writeFileSync(file, `${history.slice(0, -1)}!${markers}`);
+		await expect(readImplementationLedger(file, { prefix })).rejects.toThrow(`bytes ${end}-${end + 4}`);
+		for (const suffix of ["", "a", `${"界".repeat(chunk)}\n${markers}`]) {
+			writeFileSync(file, history + suffix);
+			const baseline = await readImplementationLedger(file, { prefix });
+			expect(baseline?.digest).toBe(
+				createHash("sha256")
+					.update(history + suffix)
+					.digest("hex"),
+			);
+			expect(baseline).not.toHaveProperty("evidence");
+		}
+	});
+
 	test("distinguishes missing, newly created and empty files", async () => {
 		const before = await readImplementationLedger(file);
 		expect(before).toBeUndefined();
@@ -147,6 +215,9 @@ describe("streaming implementation ledger", () => {
 		writeFileSync(file, "");
 		const empty = await readImplementationLedger(file);
 		expect(implementationLedgerEvidence(empty, undefined)).toMatchObject({ code: "confidence-history-replaced" });
+		unlinkSync(file);
+		await expect(readImplementationLedger(file, { prefix: empty })).rejects.toThrow("missing");
+		expect(await readImplementationLedger(file, { prefix: before })).toBeUndefined();
 		expect((await validate("", markers)).ok).toBe(true);
 	});
 
@@ -166,6 +237,11 @@ describe("streaming implementation ledger", () => {
 		writeFileSync(file, link);
 		const before = await readImplementationLedger(file);
 		expect(before?.rotationDigest).toBe(prior.digest);
+		expect(await readImplementationLedger(file, { prefix: before })).toEqual(before);
+		writeFileSync(file, link.replace(newline, newline === "\n" ? "\r\n" : "\n"));
+		const mismatch = `byte ${link.trimEnd().length} (`;
+		await expect(readImplementationLedger(file, { prefix: before })).rejects.toThrow(mismatch);
+		writeFileSync(file, link);
 		expect((await readImplementationLedger(file, { before }))?.evidence).toMatchObject({
 			code: "confidence-checkpoint-missing",
 		});
@@ -178,11 +254,13 @@ describe("streaming implementation ledger", () => {
 		writeFileSync(file, link + markers);
 		expect((await readImplementationLedger(file, { before }))?.evidence?.ok).toBe(true);
 		const continued = await readImplementationLedger(file);
+		expect(await readImplementationLedger(file, { prefix: before })).toEqual(continued);
 		expect(continued?.rotationDigest).toBeUndefined();
 		appendFileSync(file, `\n${markers}`);
 		expect((await readImplementationLedger(file, { before: continued }))?.evidence?.ok).toBe(true);
 		writeFileSync(oldest.path, "changed");
 		await expect(readImplementationLedger(file, { before })).rejects.toThrow("digest mismatch");
+		await expect(readImplementationLedger(file, { prefix: before })).rejects.toThrow("digest mismatch");
 		await expect(readImplementationLedger(file)).rejects.toThrow("digest mismatch");
 		unlinkSync(oldest.path);
 		await expect(readImplementationLedger(file, { before })).rejects.toMatchObject({ code: "ENOENT" });
@@ -218,6 +296,8 @@ describe("streaming implementation ledger", () => {
 			expect((await readImplementationLedger(file, { before }))?.evidence).toMatchObject({
 				code: "confidence-history-replaced",
 			});
+			const reason = history === other.link ? "prefix mismatch" : "archive link changed";
+			await expect(readImplementationLedger(file, { prefix: before })).rejects.toThrow(reason);
 		}
 	});
 

@@ -5,7 +5,7 @@ import type { AgentSessionEvent } from "../agent-session.ts";
 import { estimateTokens } from "../compaction/index.ts";
 import type { AppendUsageHandler, UsageRecord } from "../extensions/index.ts";
 import type { SessionEntry } from "../session-manager.ts";
-import { resolveToCwd } from "../tools/path-utils.ts";
+import { readCandidates, resolveToCwd } from "../tools/path-utils.ts";
 import { addUsageToTotals, combineUsage, createUsageTotals, getEntryUsage, type UsageTotals } from "../usage-totals.ts";
 import type { SubagentProfileName } from "./names.ts";
 
@@ -93,8 +93,9 @@ export type LedgerTraceFailure =
 
 type TracePolicy = { ledgerTarget: (path: string) => boolean; observed: boolean } | { defaultBatching: () => boolean };
 
-function sameLedgerFile(path: string, pinned: string): boolean {
+function sameLedgerFile(path: string, pinned: string, verifyParent = false): boolean {
 	try {
+		if (verifyParent && realpathSync.native(dirname(pinned)) !== dirname(pinned)) return false;
 		// Do not equate Windows alternate streams with the file that owns them.
 		if (process.platform === "win32" && path.slice(parse(path).root.length).includes(":")) return false;
 		const target = lstatSync(path, { bigint: true, throwIfNoEntry: false });
@@ -113,6 +114,44 @@ function sameLedgerFile(path: string, pinned: string): boolean {
 	} catch {
 		return false;
 	}
+}
+
+/** Unlike split evidence, this boundary must stay active after shell calls and routine tool errors. */
+export function evidenceOnlyGuard(cwd: string, ledger: string, commands: readonly string[]) {
+	let violation: string | undefined;
+	function deny(reason: string): never {
+		const message = `Evidence-only correction denied: ${reason}`;
+		violation ??= message;
+		throw new Error(message);
+	}
+	const ledgerOnly = "edit and write may target only the active ledger.";
+	const tools = ["read", "grep", "find", "ls", "edit", "write", "bash", "powershell"];
+	return {
+		tools,
+		failure: () => violation,
+		beforeTool(name: string, args: unknown, native: (name: string) => boolean) {
+			if (!tools.includes(name) || !native(name)) deny("only the assigned native tools are allowed.");
+			if (name === "bash" || name === "powershell") {
+				if (!commands.includes((args as { command: string }).command))
+					deny("shell commands must match an assigned focused validation command verbatim.");
+			} else if (name === "write" || name === "edit") {
+				// Catch even failed edits and prevent write from creating unrelated directories.
+				const { path } = args as { path: string };
+				const candidates =
+					name === "edit" ? readCandidates(path, cwd) : [{ absolutePath: resolveToCwd(path, cwd) }];
+				for (const { absolutePath } of candidates) {
+					if (absolutePath === ledger || sameLedgerFile(absolutePath, ledger)) return;
+					// An existing sibling takes precedence over a fallback spelling of the ledger.
+					if (lstatSync(absolutePath, { throwIfNoEntry: false })) break;
+				}
+				deny(ledgerOnly);
+			}
+		},
+		// Check the executor's actual destination again, after lookup and queueing, before the write.
+		observeMutation(_id: string, _name: "write" | "edit", absolutePath: string) {
+			if (!sameLedgerFile(absolutePath, ledger, true)) deny(ledgerOnly);
+		},
+	};
 }
 
 /** The caller checks the default scout profile and exact model-disabled builtin executor identity. */

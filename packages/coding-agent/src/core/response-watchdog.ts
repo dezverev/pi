@@ -26,6 +26,15 @@ export function describeResponseStop(stop: ResponseStop): string {
 	return `Model response stopped after ${stop.elapsedMs}ms: ${reason}. No tools from this response ran.`;
 }
 
+export function managedStopGuidance(
+	role: string,
+	fallback = "Review earlier work before retrying in a new prompt.",
+): string {
+	return role === "implementationsubagent"
+		? "After cleanup and delivery, review the report, diff and ledger. Under existing authority, correct the assignment this turn without retry metadata."
+		: fallback;
+}
+
 /** Match short periods without retaining or rescanning the growing argument. */
 class Progress {
 	private readonly window = new Uint16Array(maxPeriod);

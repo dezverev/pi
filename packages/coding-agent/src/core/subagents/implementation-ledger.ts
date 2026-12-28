@@ -19,8 +19,44 @@ export interface LedgerSnapshot extends ConfidenceHistory {
 	readonly evidence?: ImplementationConfidenceParseResult;
 }
 
-interface LedgerReadOptions {
-	readonly before: LedgerSnapshot | undefined;
+/** `before` validates new evidence. `prefix` requires the original history and reads a new baseline, not evidence. */
+export type LedgerReadOptions =
+	| { readonly before: LedgerSnapshot | undefined }
+	| { readonly prefix: LedgerSnapshot | undefined };
+
+const blockSize = 64 * 1024;
+interface PrefixDiagnostics {
+	first: Buffer;
+	/** Cumulative digests at complete block boundaries after the first block. */
+	blocks: string[];
+}
+
+// Keep private bytes and diagnostic hashes off the snapshot, and only as long as it is held.
+const diagnostics = new WeakMap<LedgerSnapshot, PrefixDiagnostics>();
+
+export class LedgerPrefixError extends Error {
+	readonly mismatch: { start: number; end: number };
+
+	constructor(start: number, end: number, missing = false) {
+		const location = start === end ? `byte ${start}` : `bytes ${start}-${end}`;
+		super(`implementation ledger ${missing ? "missing; " : ""}prefix mismatch at ${location} (zero-based)`);
+		this.mismatch = { start, end };
+	}
+}
+
+function prefixMismatch(before: LedgerSnapshot, current: PrefixDiagnostics, byteLength: number): Error {
+	const original = diagnostics.get(before);
+	if (!original) return new Error("implementation ledger prefix mismatch; original snapshot unavailable");
+	let start = 0;
+	while (start < original.first.length && original.first[start] === current.first[start]) start++;
+	if (start === blockSize) {
+		for (let i = 0; i < original.blocks.length && original.blocks[i] === current.blocks[i]; i++) {
+			start += blockSize;
+		}
+	}
+	// A partial final block may differ before the first missing byte. Offsets are zero-based and inclusive.
+	const end = start < blockSize ? start : Math.min(start + blockSize - 1, before.byteLength - 1, byteLength);
+	return new LedgerPrefixError(start, end);
 }
 
 function checkLedgerFile(file: Stats, original: Stats) {
@@ -44,18 +80,33 @@ export async function readImplementationLedger(
 	signal?: AbortSignal,
 ): Promise<LedgerSnapshot | undefined> {
 	signal?.throwIfAborted();
+	const before = options && ("prefix" in options ? options.prefix : options.before);
+	const append = options !== undefined && "before" in options;
 	let original: Stats;
 	try {
 		original = await lstat(absolute);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-		throw error;
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		if (!append && before) throw new LedgerPrefixError(0, 0, true);
+		return undefined;
 	}
-	const { snapshot, link, preserved } = await readSingleLedger(absolute, original, signal, options);
-	if (!preserved || (options && link?.[1] !== options.before?.previousDigest)) {
-		return { ...snapshot, evidence: confidenceHistoryReplaced() };
+	const current: PrefixDiagnostics | undefined = append
+		? undefined
+		: { first: Buffer.alloc(Math.min(original.size, blockSize)), blocks: [] };
+	const { snapshot, link, preserved } = await readSingleLedger(absolute, original, signal, {
+		before,
+		append,
+		current,
+	});
+	if (!preserved || (options && link?.[1] !== before?.previousDigest)) {
+		if (append) return { ...snapshot, evidence: confidenceHistoryReplaced() };
+		if (!preserved && before && current) throw prefixMismatch(before, current, snapshot.byteLength);
+		throw new Error("implementation ledger archive link changed");
 	}
-	if (!link) return snapshot;
+	if (!link) {
+		if (current) diagnostics.set(snapshot, current);
+		return snapshot;
+	}
 
 	const previousDigest = link[1]!;
 	const owners = new Set(snapshot.owners);
@@ -80,32 +131,41 @@ export async function readImplementationLedger(
 	}
 	checkLedgerFile(await lstat(absolute), original);
 	const linked = { ...snapshot, owners, previousDigest };
-	return !options && snapshot.byteLength === link[0].length ? { ...linked, rotationDigest: previousDigest } : linked;
+	const result =
+		!append && snapshot.byteLength === link[0].length ? { ...linked, rotationDigest: previousDigest } : linked;
+	if (current) diagnostics.set(result, current);
+	return result;
 }
 
 const headerLength = "[Previous ledger](ledger-.archive.md)\r\n".length + 64;
 
-async function readSingleLedger(absolute: string, original: Stats, signal?: AbortSignal, options?: LedgerReadOptions) {
+async function readSingleLedger(
+	absolute: string,
+	original: Stats,
+	signal?: AbortSignal,
+	active?: { before: LedgerSnapshot | undefined; append: boolean; current: PrefixDiagnostics | undefined },
+) {
 	checkLedgerFile(original, original);
 	const handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 	try {
 		checkLedgerFile(await handle.stat(), original);
 		const hash = createHash("sha256");
 		const scanner = createConfidenceHistoryScanner();
-		const before = options?.before;
+		const before = active?.before;
+		const current = active?.current;
 		const prefixLength = before?.byteLength ?? 0;
-		const append = options ? createConfidenceAppendScanner(before) : undefined;
+		const append = active?.append ? createConfidenceAppendScanner(before) : undefined;
 		let byteLength = 0;
 		let preserved = !before || (prefixLength === 0 && hash.copy().digest("hex") === before.digest);
 		const header = Buffer.alloc(headerLength);
-		const buffer = Buffer.allocUnsafe(64 * 1024);
+		const buffer = Buffer.allocUnsafe(blockSize);
 		// Never chase a concurrently growing file to EOF. The closing stat rejects changes.
 		while (byteLength < original.size) {
 			signal?.throwIfAborted();
 			const { bytesRead } = await handle.read(
 				buffer,
 				0,
-				Math.min(buffer.length, original.size - byteLength),
+				Math.min(blockSize - (byteLength % blockSize), original.size - byteLength),
 				byteLength,
 			);
 			if (!bytesRead) break;
@@ -124,7 +184,11 @@ async function readSingleLedger(absolute: string, original: Stats, signal?: Abor
 			if (append && preserved && boundary < bytesRead) {
 				append.write(chunk.subarray(Math.max(0, boundary)));
 			}
+			if (current && byteLength < current.first.length) chunk.copy(current.first, byteLength);
 			byteLength += bytesRead;
+			if (current && byteLength > blockSize && byteLength % blockSize === 0) {
+				current.blocks.push(hash.copy().digest("hex"));
+			}
 		}
 		signal?.throwIfAborted();
 		checkLedgerFile(await handle.stat(), original);

@@ -7,11 +7,14 @@ import {
 	type SubagentDisplayDetails,
 } from "../../modes/interactive/components/subagent-tool-renderer.ts";
 import { defineTool } from "../extensions/types.ts";
+import { paired } from "../request-provenance.ts";
+import type { SessionProjection } from "../session-manager.ts";
 import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
+import { evidenceOnlyGuard } from "./activity.ts";
 import { type ChildEnvironment, type ChildResult, runChildAgent } from "./child.ts";
 import { IMPLEMENTATION_DOC_ROOT, resolveImplementationArtifacts } from "./implementation-docs.ts";
-import { implementationLedgerEvidence } from "./implementation-ledger.ts";
+import { implementationLedgerEvidence, LedgerPrefixError } from "./implementation-ledger.ts";
 import {
 	canReviewImplementationReportFormat,
 	diagnoseImplementationPieceReport,
@@ -26,7 +29,13 @@ import {
 import { getImplementationGuidelines } from "./implementation-prompt.ts";
 import { type SplitReason, splitGuidance } from "./implementation-split.ts";
 import { limitReport } from "./report.ts";
-import type { ImplementationLease, ManagedImplementationRequest, TaskContext } from "./task-manager.ts";
+import {
+	type ImplementationLease,
+	type LedgerPrefixMismatch,
+	type ManagedImplementationRequest,
+	projectedTaskResults,
+	type TaskContext,
+} from "./task-manager.ts";
 
 const NAME = "implementationsubagent";
 interface Reservation {
@@ -152,10 +161,12 @@ export function formatImplementationConfidenceVerification(
 
 export class ImplementationPreflightError extends Error {
 	readonly reason: "busy" | "invalid" | "cancelled";
+	readonly ledgerPrefixMismatch?: LedgerPrefixMismatch;
 
-	constructor(reason: "busy" | "invalid" | "cancelled", message: string) {
+	constructor(reason: "busy" | "invalid" | "cancelled", message: string, ledgerPrefixMismatch?: LedgerPrefixMismatch) {
 		super(message);
 		this.reason = reason;
+		this.ledgerPrefixMismatch = ledgerPrefixMismatch;
 	}
 }
 
@@ -183,6 +194,29 @@ const implementationParams = Type.Object(
 	},
 	{ additionalProperties: false },
 );
+
+function reviewedReport(
+	projection: SessionProjection,
+	prior: NonNullable<TaskContext["reviewedHandoff"]>,
+): string | undefined {
+	if (!prior.detached) {
+		const result = projection.messages.findLast(
+			(message) => message.role === "toolResult" && message.toolName === NAME && message.toolCallId === prior.callId,
+		);
+		if (result?.role !== "toolResult" || result.isError || result.content.length !== 1) return;
+		if (!paired(projection.messages).has(result)) return;
+		return result.content[0].type === "text" ? result.content[0].text : undefined;
+	}
+	// Re-read only the proven native task_result block, not a status, task_start receipt or copied ID.
+	const { delivery } = prior;
+	if (!delivery) return;
+	const text = projectedTaskResults(projection)(delivery);
+	if (!text) return;
+	const { id, role, value } = JSON.parse(text);
+	const report = value?.content?.[0];
+	if (id === delivery.id && role === NAME && report?.type === "text" && typeof report.text === "string")
+		return report.text;
+}
 
 export function createImplementationTool(
 	environment: () => ChildEnvironment,
@@ -222,10 +256,10 @@ export function createImplementationTool(
 				throwIfImplementationPreflightAborted(signal);
 				const { document, ledger } = artifacts;
 				const documentBefore = await readInitialArtifact(document.read, "implementation document", document.path);
-				const ledgerBefore = await readInitialArtifact(ledger.read, "implementation ledger", ledger.path, signal);
-				throwIfImplementationPreflightAborted(signal);
 				const retry = managed ? (params as ManagedImplementationRequest).retry : undefined;
-				// Bind review to the exact design and ledger bytes and visible foreground report.
+				const prior = retry ? env.taskContext?.reviewedHandoff : undefined;
+				const repair = prior?.repair;
+				// Bind review to the exact design and ledger bytes and visible native report.
 				// An absent ledger (null) differs from an empty file's digest. Never expose the digest to tools.
 				const reviewDigest = (historyDigest: string | undefined, response: string) =>
 					createHash("sha256")
@@ -239,36 +273,38 @@ export function createImplementationTool(
 							]),
 						)
 						.digest("hex");
-				let rotatedRetry = false;
-				if (retry) {
-					const prior = env.taskContext?.reviewedHandoff;
-					const result = ctx.sessionManager
-						.buildSessionProjection()
-						.messages.findLast(
-							(message) =>
-								message.role === "toolResult" &&
-								message.toolName === NAME &&
-								message.toolCallId === prior?.callId,
-						);
-					const changed = new ImplementationPreflightError(
+				let reviewedResponse = "";
+				const changed = () =>
+					new ImplementationPreflightError(
 						"invalid",
-						"Reviewed design, ledger or foreground report changed or unavailable. Inspect artifacts and ask the user how to proceed.",
+						`Reviewed design, ledger or ${prior?.detached ? "detached" : "foreground"} report changed or unavailable. Inspect the artifacts; retry only against the original design and intact report.`,
 					);
-					if (
-						!prior ||
-						result?.role !== "toolResult" ||
-						result.isError ||
-						result.content.length !== 1 ||
-						result.content[0].type !== "text"
-					)
-						throw changed;
-					const response = result.content[0].text;
-					if (reviewDigest(ledgerBefore?.digest, response) !== prior.digest) {
-						const previous = ledgerBefore?.rotationDigest;
-						if (previous === undefined || reviewDigest(previous, response) !== prior.digest) throw changed;
-						rotatedRetry = true;
-					}
+				if (retry) {
+					if (!prior) throw changed();
+					const response = reviewedReport(ctx.sessionManager.buildSessionProjection(), prior);
+					if (!response) throw changed();
+					reviewedResponse = response;
+					if (repair && reviewDigest(repair.prefix?.digest, reviewedResponse) !== prior.digest) throw changed();
 				}
+				// A restored prefix authenticates the history, not new evidence. Include every suffix byte in the baseline.
+				const ledgerBefore = await readInitialArtifact(
+					() => ledger.read(repair),
+					"implementation ledger",
+					ledger.path,
+					signal,
+					repair ? retry?.taskId : undefined,
+				);
+				throwIfImplementationPreflightAborted(signal);
+				let rotatedRetry = false;
+				if (prior && !repair && reviewDigest(ledgerBefore?.digest, reviewedResponse) !== prior.digest) {
+					const previous = ledgerBefore?.rotationDigest;
+					if (previous === undefined || reviewDigest(previous, reviewedResponse) !== prior.digest) throw changed();
+					rotatedRetry = true;
+				}
+				const evidenceMode = repair ? "repair" : rotatedRetry ? "rotation" : prior?.evidenceOnly;
+				const evidenceOnly = evidenceMode
+					? evidenceOnlyGuard(env.cwd, ledger.absolute, piece.focusedValidation)
+					: undefined;
 				const confidenceRunId = randomUUID();
 				const prompt = [
 					`Read the complete implementation document (read-only): ${document.absolute}`,
@@ -286,8 +322,8 @@ export function createImplementationTool(
 					retry
 						? `Reviewed retry of native rejected task ${retry.taskId}:\n${retry.review}\nThe parent attests that the revised request retains existing authority; preserve the original work and rejection evidence. For an evidence-only correction, inspect the completed edits and focused checks, then append fresh evidence without redoing the implementation.`
 						: "",
-					rotatedRetry
-						? "Verified ledger rotation: this retry is evidence-only. The earlier handoff remains rejected. Preserve all implementation edits and archives, rerun the focused checks and append fresh checkpoints to the active ledger. Do not redo or modify the implementation."
+					evidenceOnly
+						? `Verified ledger ${evidenceMode}: this retry is evidence-only. The earlier handoff remains rejected. Preserve all implementation edits, ledger history and archives. Do not redo or modify the implementation. Use native read-only tools to inspect the work and edit/write only to append fresh checkpoints to the active ledger. Run only commands listed verbatim under Focused validation. For descriptive checks, the parent can supply results instead; do not invent shell commands.`
 						: "",
 					params.relevantPaths?.length ? `Relevant paths:\n- ${params.relevantPaths.join("\n- ")}` : "",
 					`Acceptance criteria:\n- ${piece.acceptanceCriteria.join("\n- ")}`,
@@ -295,8 +331,23 @@ export function createImplementationTool(
 				]
 					.filter(Boolean)
 					.join("\n\n");
+				// The design or proven call/result pair may change during the asynchronous ledger scan.
+				if (prior) {
+					const current = await readInitialArtifact(
+						document.read,
+						"implementation document",
+						document.path,
+						signal,
+					);
+					throwIfImplementationPreflightAborted(signal);
+					if (
+						!current.equals(documentBefore) ||
+						reviewedReport(ctx.sessionManager.buildSessionProjection(), prior) !== reviewedResponse
+					)
+						throw changed();
+				}
 				const { text, ledgerOnly, ledgerOnlyFailure, ...details } = await runChildAgent(
-					{ name: NAME, prompt, ledger: env.onDecomposition ? ledger : undefined },
+					{ name: NAME, prompt, ledger: env.onDecomposition ? ledger : undefined, evidenceOnly },
 					env,
 					signal,
 					(activity) =>
@@ -332,7 +383,8 @@ export function createImplementationTool(
 				const userApprovalRequired = requiresImplementationUserApproval(text);
 				if (userApprovalRequired) env.taskContext?.recordImplementationStop?.({ approval: true });
 				const visibleReport = limitReport(text, 40_000);
-				const handoffAccepted = !userApprovalRequired && isImplementationHandoffAccepted(state);
+				const violation = evidenceOnly?.failure();
+				const handoffAccepted = !violation && !userApprovalRequired && isImplementationHandoffAccepted(state);
 				let splitReason: SplitReason | undefined;
 				if (env.onDecomposition && report?.status === "needs-decomposition") {
 					if (userApprovalRequired) splitReason = "split_approval_required";
@@ -353,14 +405,12 @@ export function createImplementationTool(
 				// Review may correct missing bookkeeping, never substitute for acceptance or lost history.
 				const rejectedTaskId =
 					managed &&
-					env.onDecomposition &&
 					visibleReport === text &&
 					text.trim().length > 0 &&
 					!handoffAccepted &&
 					details.status === "completed" &&
 					reviewable &&
 					documentUnchanged &&
-					ledgerError === undefined &&
 					!userApprovalRequired
 						? env.taskContext?.id
 						: undefined;
@@ -389,6 +439,7 @@ export function createImplementationTool(
 				const verification = [
 					"## Handoff verification",
 					`- handoffAccepted=${handoffAccepted}; executionStatus=${state.executionStatus}; pieceStatus=${report?.status ?? "missing or invalid"}`,
+					...(violation ? [`- ${violation}`] : []),
 					...(splitReason ? [`- [${splitReason}] ${handoff.splitGuidance}`] : []),
 					...formatImplementationConfidenceVerification(
 						state,
@@ -402,7 +453,17 @@ export function createImplementationTool(
 								`- Reviewed retry target: native task ${rejectedTaskId}. Review this report, diff, ledger and validation. If resolved under existing authority, continue this turn with a revised assignment for the same design and retry { taskId, review, existingAuthority: true }.`,
 							]
 						: []),
-					...(rejectedTaskId && (!report || report.status === "completed")
+					...(rejectedTaskId && ledgerError
+						? [
+								"- Restore the exact pre-worker ledger prefix, including line endings and archive links. Preserve the rejected work. The retry must be evidence-only; all restored bytes are prior history.",
+							]
+						: []),
+					...(rejectedTaskId && !ledgerError && evidenceMode
+						? [
+								"- Further retries remain evidence-only. Preserve the implementation and append fresh checkpoints.",
+							]
+						: []),
+					...(rejectedTaskId && !ledgerError && !evidenceMode && (!report || report.status === "completed")
 						? [
 								"- If only the ledger or report format needs correction, request a bounded evidence-only follow-up: verify the edits and checks, preserve the source and append fresh evidence.",
 							]
@@ -417,7 +478,10 @@ export function createImplementationTool(
 				const response = `${visibleReport}\n\n${verification}`;
 				if (rejectedTaskId)
 					env.taskContext?.recordImplementationStop?.({
-						digest: reviewDigest(ledgerAfter.content?.digest, response),
+						digest: reviewDigest(ledgerError ? ledgerBefore?.digest : ledgerAfter.content?.digest, response),
+						responseSha256: createHash("sha256").update(response).digest("hex"),
+						evidenceOnly: evidenceMode,
+						...(ledgerError && { repair: { prefix: ledgerBefore } }),
 					});
 				return {
 					content: [{ type: "text", text: response }],
@@ -471,6 +535,7 @@ async function readInitialArtifact<T>(
 	label: "implementation document" | "implementation ledger",
 	path: string,
 	signal?: AbortSignal,
+	repairTaskId?: string,
 ): Promise<T> {
 	try {
 		return await read();
@@ -482,12 +547,23 @@ async function readInitialArtifact<T>(
 				? error.code
 				: undefined;
 		const message = error instanceof Error ? error.message : String(error);
+		const mismatch = error instanceof LedgerPrefixError ? error.mismatch : undefined;
 		const isKnownValidationError =
 			message.startsWith(`${label} must `) ||
 			message.startsWith(`${label} exceeds `) ||
 			message === `${label} path changed during the run` ||
 			message === "implementation ledger archive digest mismatch" ||
-			message === "implementation ledger changed during read";
+			message === "implementation ledger archive link changed" ||
+			message === "implementation ledger changed during read" ||
+			!!mismatch;
+		if (repairTaskId) {
+			const detail = !code && isKnownValidationError ? message : "implementation ledger could not be verified";
+			throw new ImplementationPreflightError(
+				"invalid",
+				`${detail}. Restore the exact pre-worker ledger prefix and archives, then retry task ${repairTaskId} this turn.`,
+				mismatch,
+			);
+		}
 		if (!code && isKnownValidationError) throw asImplementationPreflightError("invalid", error);
 		throw new ImplementationPreflightError(
 			"invalid",

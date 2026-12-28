@@ -1,6 +1,6 @@
 import type { Component } from "@earendil-works/pi-tui";
 import type { AgentSession, AgentSessionEvent } from "../../../core/agent-session.ts";
-import { describeResponseStop } from "../../../core/response-watchdog.ts";
+import { describeResponseStop, managedStopGuidance } from "../../../core/response-watchdog.ts";
 import { taskText } from "./task-browser.ts";
 
 /** A sibling of the replaceable spinner/idle rows. Never writes session messages. */
@@ -42,7 +42,7 @@ export class TaskActivity implements Component {
 			if (session.subagentHost === "interactive" && session.subagentTaskManager?.owner.namespace === event.owner)
 				this.warn(
 					taskText(
-						`${event.responseStop.role}: ${describeResponseStop(event.responseStop)} Review earlier work before retrying in a new prompt.`,
+						`${event.responseStop.role}: ${describeResponseStop(event.responseStop)} ${managedStopGuidance(event.responseStop.role)}`,
 					),
 				);
 			return;
@@ -58,7 +58,7 @@ export class TaskActivity implements Component {
 		if (event.type === "task_state" && event.responseStop) {
 			this.warn(
 				taskText(
-					`${event.responseStop.role} in task ${event.id}: ${describeResponseStop(event.responseStop)} Open /tasks to inspect or cancel. Review earlier work before retrying in a new prompt.`,
+					`${event.responseStop.role} in task ${event.id}: ${describeResponseStop(event.responseStop)} Open /tasks to inspect or cancel. ${managedStopGuidance(event.responseStop.role)}`,
 				),
 			);
 		}

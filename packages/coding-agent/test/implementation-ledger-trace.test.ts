@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ledgerOnlyTrace } from "../src/core/subagents/activity.ts";
+import { evidenceOnlyGuard, ledgerOnlyTrace } from "../src/core/subagents/activity.ts";
 import { createEditTool } from "../src/core/tools/edit.ts";
 import { mutationGuard, mutationObserver } from "../src/core/tools/file-mutation-queue.ts";
 import { createWriteTool } from "../src/core/tools/write.ts";
@@ -42,6 +42,55 @@ function running(toolName: string, requested = path, native = true) {
 		},
 	};
 }
+
+// #19: an authorized shell call ends split eligibility, not the recovery worker's mutation guard.
+describe("evidence-only corrections", () => {
+	it("allows a fallback ledger edit but stops the same spelling from editing a real sibling", async () => {
+		const requested = "log\u00a0book.md";
+		const absolute = join(cwd, path);
+		await writeFile(absolute, "before");
+		const guard = evidenceOnlyGuard(cwd, absolute, ["echo check"]);
+		const args = { path: requested, edits: [{ oldText: "before", newText: "after" }] };
+		const edit = () =>
+			mutationObserver.run(guard.observeMutation, () => createEditTool(cwd).execute(toolCallId, args));
+		guard.beforeTool("powershell", { command: "echo check" }, () => true);
+		guard.beforeTool("edit", args, () => true);
+		await edit();
+		expect(await readFile(absolute, "utf8")).toBe("after");
+		expect(guard.failure()).toBeUndefined();
+		guard.beforeTool("edit", args, () => true);
+		await writeFile(join(cwd, requested), "before");
+		await expect(edit()).rejects.toThrow("only the active ledger");
+		expect(await readFile(join(cwd, requested), "utf8")).toBe("before");
+		expect(guard.failure()).toContain("only the active ledger");
+		expect(() => guard.beforeTool("edit", args, () => true)).toThrow("only the active ledger");
+	});
+
+	it("stops a write after the pinned directory redirects", async () => {
+		const directory = join(cwd, "ledgers");
+		await mkdir(directory);
+		const absolute = join(directory, path);
+		const guard = evidenceOnlyGuard(cwd, absolute, []);
+		const args = { path: absolute, content: "changed" };
+		guard.beforeTool("write", args, () => true);
+		await rm(directory, { recursive: true });
+		await symlink(cwd, directory, "junction");
+		await writeFile(join(cwd, path), "source");
+		await expect(
+			mutationObserver.run(guard.observeMutation, () => createWriteTool(cwd).execute(toolCallId, args)),
+		).rejects.toThrow("only the active ledger");
+		expect(await readFile(join(cwd, path), "utf8")).toBe("source");
+		expect(guard.failure()).toContain("only the active ledger");
+	});
+
+	it.each(["powershell", "readsubagent", "codemode", "read"])("denies an unassigned or overridden %s", (name) => {
+		const guard = evidenceOnlyGuard(cwd, join(cwd, path), ["echo check"]);
+		expect(() => guard.beforeTool(name, { command: "echo check " }, () => name !== "read")).toThrow(
+			"Evidence-only correction denied",
+		);
+		expect(guard.failure()).toContain("Evidence-only correction denied");
+	});
+});
 
 // #15: the local executor, not the requested spelling or returned details, identifies the destination.
 describe("observed ledger trace", () => {

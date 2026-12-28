@@ -22,7 +22,7 @@ import {
 	READ_MCP_RESOURCE_TOOL,
 } from "../mcp-servers.ts";
 import type { ModelRuntime } from "../model-runtime.ts";
-import { type ResponseStop, responseStopFor } from "../response-watchdog.ts";
+import { describeResponseStop, managedStopGuidance, type ResponseStop, responseStopFor } from "../response-watchdog.ts";
 import { createAgentSession } from "../sdk.ts";
 import { getDefaultSessionDir, SessionManager } from "../session-manager.ts";
 import { SettingsManager } from "../settings-manager.ts";
@@ -30,6 +30,7 @@ import { mutationObserver } from "../tools/file-mutation-queue.ts";
 import {
 	type ChildActivity,
 	createChildActivity,
+	type evidenceOnlyGuard,
 	type LedgerTraceFailure,
 	ledgerOnlyTrace,
 	recordChildUsage,
@@ -118,7 +119,11 @@ type ChildTask = {
 	cwd?: string;
 	images?: ImageContent[];
 } & (
-	| { name: "implementationsubagent"; ledger?: { path: string; absolute: string } }
+	| {
+			name: "implementationsubagent";
+			ledger?: { path: string; absolute: string };
+			evidenceOnly?: ReturnType<typeof evidenceOnlyGuard>;
+	  }
 	| { name: Exclude<SubagentName, "implementationsubagent">; instructions: string }
 );
 
@@ -566,12 +571,14 @@ async function loadSpecialist(
 	const profile = { name: task.name, cwd, parentAgentDir: environment.agentDir, signal };
 	const settingsManager = createSubagentSettings(profile);
 	const isImplementation = task.name === "implementationsubagent";
-	const allowDebugging = isImplementation && environment.allowImplementationDebugging === true;
+	const evidenceOnly = isImplementation ? task.evidenceOnly : undefined;
+	const allowDebugging = isImplementation && !evidenceOnly && environment.allowImplementationDebugging === true;
 	const rustTool = task.name === "readsubagent" ? environment.rustSymbols.toolFor(cwd) : undefined;
 	const defaults = [...ROLE_TOOLS[task.name]];
 	if (rustTool) defaults.push(rustTool.name);
 	if (allowDebugging) defaults.push("debuggersubagent");
-	const tools = settingsManager.getDefaultTools(defaults) ?? defaults;
+	const selected = settingsManager.getDefaultTools(defaults) ?? defaults;
+	const tools = evidenceOnly ? evidenceOnly.tools.filter(createToolNameMatcher(selected)) : selected;
 	// Modifiers resolve exact names first. A remaining wildcard must not undo an explicit removal.
 	const canDebug =
 		allowDebugging &&
@@ -843,6 +850,16 @@ async function executeChild(
 		let interrupted: { status: "failed" | "loop_detected"; text: string } | undefined;
 		const repeated = createLoopCheck();
 		const native = (name: string) => session.captureCustomAgentPermissions().nativeCallable.includes(name);
+		const evidenceOnly = isImplementation ? task.evidenceOnly : undefined;
+		if (evidenceOnly) {
+			const beforeToolCall = session.agent.beforeToolCall;
+			session.agent.beforeToolCall = async (context, signal) => {
+				const decision = await beforeToolCall?.(context, signal);
+				// Check validated arguments after any extension input changes.
+				evidenceOnly.beforeTool(context.toolCall.name, context.args, native);
+				return decision;
+			};
+		}
 		const trace = isImplementation && task.ledger ? ledgerOnlyTrace(cwd, task.ledger, native, "observed") : undefined;
 		if (trace && environment.taskContext) implementationTraces.set(environment.taskContext, trace);
 		const scout = cleanup?.parentTrace
@@ -914,10 +931,13 @@ async function executeChild(
 					preflightSignal: signal,
 				});
 			let ledgerOnlyFailure: LedgerTraceFailure | undefined;
-			if (trace) {
+			if (trace || evidenceOnly) {
 				if (!traceCoversExecution()) ledgerOnlyFailure = "external_startup";
-				await mutationObserver.run(trace.observeMutation, prompt);
-				ledgerOnlyFailure ??= trace.failure() ?? (traceCoversExecution() ? undefined : "external_startup");
+				await mutationObserver.run((id, name, path) => {
+					trace?.observeMutation(id, name, path);
+					evidenceOnly?.observeMutation(id, name, path);
+				}, prompt);
+				ledgerOnlyFailure ??= trace?.failure() ?? (traceCoversExecution() ? undefined : "external_startup");
 			} else await prompt();
 			if (cleanup && scout && traceCoversExecution())
 				cleanup.verifiedScout = () => !signal.aborted && scout.verified();
@@ -938,11 +958,15 @@ async function executeChild(
 				return { ...details, status: "completed", text: reply };
 			const text = reply.trim();
 			if (final?.stopReason === "stop" && text) return { ...details, status: "completed", text };
+			const errorMessage =
+				isImplementation && environment.taskContext && responseStop
+					? `${describeResponseStop(responseStop)} ${managedStopGuidance(task.name)}`
+					: final?.errorMessage;
 			return {
 				...details,
 				status: "failed",
 				text:
-					final?.errorMessage ??
+					errorMessage ??
 					`No complete report (stop: ${final?.stopReason ?? "none"}).${text ? `\n\nPartial output:\n${text}` : ""}`,
 			};
 		} finally {

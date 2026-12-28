@@ -1,6 +1,6 @@
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
-import { type LedgerSnapshot, readImplementationLedger } from "./implementation-ledger.ts";
+import { type LedgerReadOptions, type LedgerSnapshot, readImplementationLedger } from "./implementation-ledger.ts";
 
 export const IMPLEMENTATION_DOC_ROOT = "docs/artifacts/implementationdocs";
 const LEDGER_DIR = "ledgers";
@@ -52,7 +52,7 @@ export async function resolveImplementationArtifacts(
 	signal?: AbortSignal,
 ): Promise<{
 	document: Artifact & { read(): Promise<Buffer> };
-	ledger: Artifact & { read(options?: { before: LedgerSnapshot | undefined }): Promise<LedgerSnapshot | undefined> };
+	ledger: Artifact & { read(options?: LedgerReadOptions): Promise<LedgerSnapshot | undefined> };
 }> {
 	const workspace = await realpath(cwd);
 	const root = join(workspace, IMPLEMENTATION_DOC_ROOT);

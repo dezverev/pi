@@ -145,7 +145,7 @@ import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import { NativeResultOrigins, RequestProvenance } from "./request-provenance.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
-import { describeResponseStop, responseStopFor } from "./response-watchdog.ts";
+import { describeResponseStop, managedStopGuidance, responseStopFor } from "./response-watchdog.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
@@ -1425,7 +1425,7 @@ export class AgentSession {
 							: "task_result",
 				...(stop && {
 					responseStop: stop,
-					guidance: `${describeResponseStop(stop)} Cancel remaining work with task_cancel if needed. Retrieve task_result when terminal. Review earlier work and any ledger before retrying in a new user prompt.`,
+					guidance: `${describeResponseStop(stop)} Cancel remaining work with task_cancel if needed. Retrieve task_result when terminal. ${managedStopGuidance(stop.role, "Review earlier work and any ledger before retrying in a new user prompt.")}`,
 				}),
 			});
 		}

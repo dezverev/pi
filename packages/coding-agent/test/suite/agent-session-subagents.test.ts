@@ -794,11 +794,21 @@ describe("built-in subagents", () => {
 			// #13: only managed parents can review the latest rejection and continue in the same turn.
 			expect(prompt.includes("only the latest native task ID")).toBe(mode === "managed");
 			expect(prompt.includes("bounded evidence-only follow-up")).toBe(mode === "managed");
+			// #19: both origins support review, not automatic replay or credit for unrelated failures.
+			if (mode === "managed") {
+				expect(JSON.stringify(declarations)).toContain("foreground or detached handoff");
+				expect(prompt).toContain("intact foreground or detached report");
+				expect(prompt).toContain("exact pre-worker ledger prefix");
+				expect(prompt).toContain("commands verbatim in focusedValidation");
+				expect(prompt).toContain("corrected assignment without retry");
+				expect(prompt).toContain("only linked requirements");
+				expect(prompt).toContain("Never retry automatically");
+			}
 			// #17: both modes distinguish assignment scope from user restrictions.
 			expect(prompt).toContain("Distinguish user restrictions from limits you set for the worker");
 			expect(createHash("sha256").update(surface).digest("hex")).toBe(
 				mode === "managed"
-					? "79f1f4c9a51a6f7034e24432d3b02171c0b180b8802dd4bde1a3925af8043d70"
+					? "84b1529c2555af0a3dea332107e5bf3e9acac7744b8cd95cff5d312a0da6408f"
 					: "44ef9e8097136bb3b387f052f1dca3aee60ab9fa79a244c31a2d5c1a8b3eccad",
 			);
 		}
@@ -4004,24 +4014,43 @@ describe("built-in subagents", () => {
 		}
 	});
 
-	// #18: foreground workers also warn without requiring background task controls.
-	bothModes("%s warns on a runaway foreground response", async (mode) => {
+	// #18, #19: warn without background controls; only managed implementations get same-turn guidance.
+	test.each([
+		["legacy", "readsubagent"],
+		["managed", "readsubagent"],
+		["legacy", "implementationsubagent"],
+		["managed", "implementationsubagent"],
+	] as const)("%s warns on a runaway foreground response from %s", async (mode, role) => {
 		const { session } = await start({ mode, subagentHost: "interactive" });
 		const notify = vi.fn();
 		await session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
 		const activity = new TaskActivity(() => session, vi.fn(), notify);
 		const unsubscribe = session.subscribe((event) => activity.handle(event));
-		const tool = session.agent.state.tools.find((t) => t.name === "readsubagent")!;
+		const tool = session.agent.state.tools.find((t) => t.name === role)!;
+		if (role === "implementationsubagent") {
+			mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
+			writeFileSync(join(root, implementationArgs.implementationDoc), "Approved design");
+		}
 		const source = createAssistantMessageEventStream();
 		const partial = fauxAssistantMessage(fauxToolCall("read", { path: "private" }));
 		source.push({ type: "start", partial });
 		source.push({ type: "toolcall_delta", contentIndex: 0, delta: " ?".repeat(3000), partial });
 		const spy = vi.spyOn(ModelRuntime.prototype, "streamSimple").mockReturnValueOnce(source);
 		try {
-			await tool.execute("foreground", { question: "Locate the docs" });
+			const result = await tool.execute(
+				"foreground",
+				role === "implementationsubagent" ? implementationArgs : { question: "Locate the docs" },
+			);
 			const warnings = notify.mock.calls.filter(([message]) => message.includes("repetitive tool arguments"));
 			expect(warnings).toHaveLength(1);
 			expect(warnings[0][0]).not.toMatch(/private|\/tasks/);
+			if (role === "implementationsubagent" && mode === "managed") {
+				for (const text of [warnings[0][0], JSON.stringify(result.content)]) {
+					expect(text).toContain("repetitive tool arguments");
+					expect(text).toContain("this turn");
+					expect(text).not.toMatch(/new (user )?prompt/);
+				}
+			} else expect(warnings[0][0]).toContain("new prompt");
 		} finally {
 			spy.mockRestore();
 			source.end(partial);
@@ -4135,7 +4164,7 @@ describe("built-in subagents", () => {
 			expect(transport?.aborted).toBe(true);
 			expect(states).toEqual(["running"]);
 			expect(warn).toHaveBeenCalledExactlyOnceWith(
-				expect.stringMatching(/after \d+ms: repetitive tool arguments.*\/tasks.*cancel.*retry/),
+				expect.stringMatching(/after \d+ms: repetitive tool arguments.*\/tasks.*cancel/),
 			);
 			expect(delivered).toContain("repetitive_tool_arguments");
 			expect(delivered).toContain("elapsedMs");
@@ -4147,8 +4176,12 @@ describe("built-in subagents", () => {
 				acknowledged: true,
 				children: [{ toolCalls: [] }],
 			});
-			expect(JSON.stringify(manager.result(id))).toContain("repetitive tool arguments");
-			expect(JSON.stringify(manager.result(id))).not.toContain("private-argument");
+			// #19: the warning, parent notice and retained failure must agree on recovery.
+			for (const text of [warn.mock.calls[0][0], delivered, JSON.stringify(manager.result(id))]) {
+				expect(text).toContain("repetitive tool arguments");
+				expect(text).toContain("this turn");
+				expect(text).not.toMatch(/private-argument|new (user )?prompt/);
+			}
 		} finally {
 			cleanup.resolve();
 			drain.mockRestore();
@@ -4160,7 +4193,8 @@ describe("built-in subagents", () => {
 	});
 
 	// #9: cancelling during artifact reads must not require lost-report recovery.
-	test("cancels a managed implementation in read-only setup, delivers it, and starts fresh after the failed run", async () => {
+	// #19: a delivered cancellation before worker dispatch is not a run-wide restart barrier.
+	test("delivers a read-only setup cancellation and starts corrected work in the same turn", async () => {
 		const role = "implementationsubagent";
 		const run = await taskSession([], [...taskNames, role]);
 		const { session } = run;
@@ -4216,18 +4250,24 @@ describe("built-in subagents", () => {
 						stopReason: "toolUse",
 					}),
 				fauxAssistantMessage(
-					[fauxToolCall("task_start", { role, request: implementationArgs }, { id: "rejected-retry" })],
+					[
+						fauxToolCall(
+							"task_start",
+							{ role, request: { ...implementationArgs, task: "Write only the empty export fixture" } },
+							{ id: "fresh-start" },
+						),
+					],
 					{ stopReason: "toolUse" },
 				),
-				fauxAssistantMessage("cancelled setup still belongs to its failed run"),
+				fauxAssistantMessage("corrected assignment started"),
 			]);
 			const firstTurn = session.prompt("cancel setup before dispatch");
 			await firstSetup.entered.promise;
 			firstId = manager.list()[0]!.id;
 			await vi.waitFor(() => expect(manager.status(firstId)).toMatchObject({ state: "draining" }));
 			firstSetup.release.resolve();
-			await manager.drain();
-			await firstTurn;
+			await freshSetup.entered.promise;
+			expect(manager.list()).toHaveLength(2);
 			const failedRun = manager.status(firstId);
 			expect(failedRun).toMatchObject({
 				state: "cancelled",
@@ -4241,22 +4281,7 @@ describe("built-in subagents", () => {
 			expect(manager.result(firstId)).toMatchObject({ state: "cancelled", reason: "cancelled", value: null });
 			const ledger = join(root, IMPLEMENTATION_DOC_ROOT, "ledgers", "nested", "export.ledger.md");
 			expect(existsSync(ledger)).toBe(false);
-			const rejected = session.messages.find(
-				(message) => message.role === "toolResult" && message.toolCallId === "rejected-retry",
-			);
-			if (!rejected || rejected.role !== "toolResult") throw new Error("Missing rejected retry result");
-			expect(rejected).toMatchObject({ isError: true });
-			expect(contentText(rejected.content)).toContain("Implementation busy or fenced");
 
-			run.setResponses([
-				fauxAssistantMessage(
-					[fauxToolCall("task_start", { role, request: implementationArgs }, { id: "fresh-start" })],
-					{ stopReason: "toolUse" },
-				),
-				fauxAssistantMessage("fresh retry started without inspection"),
-			]);
-			const freshTurn = session.prompt("start a fresh implementation");
-			await freshSetup.entered.promise;
 			const fresh = manager.list().find((task) => task.id !== firstId);
 			expect(fresh).toMatchObject({
 				state: "running",
@@ -4265,7 +4290,7 @@ describe("built-in subagents", () => {
 				acknowledged: false,
 				required: true,
 			});
-			expect(fresh?.runId).not.toBe(failedRun?.runId);
+			expect(fresh?.runId).toBe(failedRun?.runId);
 			const freshStart = session.messages.find(
 				(message) => message.role === "toolResult" && message.toolCallId === "fresh-start",
 			);
@@ -4274,7 +4299,8 @@ describe("built-in subagents", () => {
 			manager.cancel(fresh!.id);
 			freshSetup.release.resolve();
 			await manager.drain();
-			await freshTurn;
+			await firstTurn;
+			expect(manager.status(firstId)).toEqual(failedRun);
 			expect(manager.status(fresh!.id)).toMatchObject({
 				state: "cancelled",
 				childCount: 0,
@@ -5004,8 +5030,8 @@ describe("built-in subagents", () => {
 		});
 	});
 
-	// #13: only a direct foreground rejection can offer reviewed format correction.
-	test("keeps a malformed detached implementation report as a failed task", async () => {
+	// #19: a direct detached format rejection can offer correction, never automatic acceptance.
+	test("keeps a reviewable malformed detached implementation report blocked", async () => {
 		const run = await start({ mode: "managed" });
 		const { manager, reserve } = detached(run.session);
 		mkdirSync(join(root, IMPLEMENTATION_DOC_ROOT, "nested"), { recursive: true });
@@ -5016,10 +5042,14 @@ describe("built-in subagents", () => {
 		await manager.drain();
 		const result = manager.result(ticket.id);
 		expect(result).toMatchObject({
-			state: "failed",
-			value: { isError: true, structuredContent: { handoffAccepted: false, parseErrorKind: "format" } },
+			state: "blocked",
+			reason: "handoff_rejected",
+			value: {
+				isError: false,
+				structuredContent: { handoffAccepted: false, parseErrorKind: "format", rejectedTaskId: ticket.id },
+			},
 		});
-		expect(result.value).not.toHaveProperty("structuredContent.rejectedTaskId");
+		expect(manager.status(ticket.id)?.acknowledged).toBeFalsy();
 	});
 
 	test("transfers a required implementation lease only on commit and preserves a rejected gate after filtering", async () => {

@@ -579,7 +579,7 @@ export class ForegroundDispatch {
 					{
 						additionalProperties: false,
 						description:
-							"Revised same-design request after reviewing the latest rejected foreground handoff. Only under existing user authority, never for a new approval.",
+							"For a revised same-design assignment after cleanup and intact delivery of a rejected foreground or detached handoff. Use only the latest native retry target under existing user authority. Omit for corrected work with no eligible target. Never bypass approval.",
 					},
 				),
 			);

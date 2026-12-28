@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { DeliveryWatch } from "../request-provenance.ts";
+import { type DeliveryWatch, type OuterProof, paired } from "../request-provenance.ts";
 import type { ResponseStop } from "../response-watchdog.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { UsageTotals } from "../usage-totals.ts";
 import type { ChildToolCall, ChildUsage } from "./activity.ts";
+import type { LedgerSnapshot } from "./implementation-ledger.ts";
 import { isSplitFailure, type SplitFailure, type SplitReason, splitGuidance } from "./implementation-split.ts";
 import type { SubagentName } from "./names.ts";
 import { claims, conflicts, type TaskResources } from "./task-resources.ts";
@@ -254,13 +255,55 @@ function inspectChild(child: Child, history: Preview[]) {
 
 export type TaskInspection = Omit<TaskSummary, "children"> & { children: ReturnType<typeof inspectChild>[] };
 
+interface ImplementationReview {
+	readonly digest: string;
+	readonly responseSha256: string;
+	/** A rejected evidence-only worker cannot grant broader authority to its replacement. */
+	readonly evidenceOnly?: "repair" | "rotation";
+	/** Present only for damaged history. Preserve the snapshot identity, even for an absent original ledger. */
+	readonly repair?: { readonly prefix: LedgerSnapshot | undefined };
+}
+
+export interface TaskDelivery extends OuterProof {
+	readonly id: string;
+	readonly runId: string;
+	readonly callId: string;
+	readonly assistantEntryId: string;
+	readonly toolName: string;
+}
+
+/** A proven result survives only with its original assistant, call pairing and exact block. */
+export function projectedTaskResults(projection: SessionProjection) {
+	const entries = new Map(projection.entries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
+	const calls = paired(projection.messages);
+	return (delivery: TaskDelivery): string | undefined => {
+		const result = entries.get(delivery.entryId);
+		const assistant = entries.get(delivery.assistantEntryId);
+		if (
+			!assistant ||
+			result?.role !== "toolResult" ||
+			result.isError ||
+			result.toolName !== delivery.toolName ||
+			result.toolCallId !== delivery.toolCallId ||
+			calls.get(result) !== assistant
+		)
+			return;
+		const block = result.content[delivery.block];
+		if (block?.type === "text" && createHash("sha256").update(block.text).digest("hex") === delivery.sha256)
+			return block.text;
+	};
+}
+
+type ReviewedHandoff = ImplementationReview &
+	({ detached: false; callId: string } | { detached: true; delivery?: TaskDelivery });
+
 export interface TaskContext {
 	readonly id: string;
 	readonly signal: AbortSignal;
 	readonly deadline: number;
 	/** Private evidence binding for direct, managed implementations only. */
-	readonly reviewedHandoff?: { callId: string; digest: string };
-	recordImplementationStop?(stop: { approval: true } | { digest: string }): void;
+	readonly reviewedHandoff?: ReviewedHandoff;
+	recordImplementationStop?(stop: { approval: true } | ImplementationReview): void;
 	splitFailure?(): SplitFailure | undefined;
 	/** Revalidate an enclosing worker's authority on descendant requests. */
 	checkAncestor?: () => void;
@@ -279,10 +322,17 @@ export interface TaskContext {
 	child<T>(role: Role, work: (context: TaskContext) => Promise<T>, label?: Lens): Promise<T>;
 }
 
+export interface LedgerPrefixMismatch {
+	readonly start: number;
+	readonly end: number;
+}
+
 /** Adapter supplies the final native verdict after hooks, validation and cleanup. */
 export interface TaskResult<T> {
 	/** Linked target was refused before native execution. Never expose this internal flag. */
 	beforeEffects?: true;
+	/** Native repair preflight only. Publish offsets only after binding the original review. */
+	ledgerPrefixMismatch?: LedgerPrefixMismatch;
 	state: "completed" | "blocked" | "failed";
 	/** Foreground adapters may keep a native failure as evidence when stop wins. */
 	retainFailureOnStop?: boolean;
@@ -336,8 +386,8 @@ interface Live {
 	binding?: Promise<void>;
 	lease?: ImplementationLease;
 	implementation?: ManagedImplementationRequest;
-	reviewedHandoff?: TaskContext["reviewedHandoff"];
-	rejectionDigest?: string;
+	rejection?: ImplementationReview;
+	reviewedRequirements?: readonly string[];
 	approvalRequired?: boolean;
 	rejectedHandoff?: boolean;
 	// Private worker association survives eviction from the bounded display history.
@@ -370,8 +420,14 @@ interface Retained {
 
 interface RejectedImplementation {
 	readonly taskId: string;
-	readonly splitFailure?: SplitFailure;
-	readonly review?: { design: string; assignment: string; callId: string; digest: string; visible: boolean };
+	readonly splitFailure?: "split_approval_required" | "split_report_lost";
+	readonly reportLost?: true;
+	readonly review?: ReviewedHandoff & {
+		design: string;
+		assignment: string;
+		visible: boolean;
+		detachedRequirements: readonly string[];
+	};
 	readonly userApprovalRequired: boolean;
 }
 
@@ -428,6 +484,7 @@ export class SubagentTaskManager {
 	private readonly issued = new Set<string>();
 	// A single writer can leave at most one unresolved fence per run, even after status eviction.
 	private readonly rejectedTasks = new Map<string, RejectedImplementation>();
+	private settlement?: { runId: string; resolved: Set<string>; active: boolean };
 	private readonly nestedImplementations = new WeakSet<TaskStatus>();
 	private recoveryRun?: string;
 	private approvalTask?: string;
@@ -570,10 +627,29 @@ export class SubagentTaskManager {
 		status.artifactsInspected = true;
 	}
 
+	/** Final settlement follows recovery teardown. Rotate only when the next parent run starts. */
+	beginImplementationSettlement(runId: string): ReadonlySet<string> {
+		if (this.settlement?.active) this.endImplementationRepairs();
+		this.settlement = { runId, resolved: new Set(), active: true };
+		return this.settlement.resolved;
+	}
+
 	/** Only a fresh, user-originated parent prompt may use an inspection exception. */
 	setRecoveryRun(runId: string | undefined): void {
 		this.recoveryRun = runId;
 		if (runId) this.approvalTask = undefined;
+		else this.endImplementationRepairs();
+	}
+
+	private endImplementationRepairs(): void {
+		if (this.settlement) this.settlement.active = false;
+		// Goal teardown can race cleanup between recording the stop and retaining the rejection.
+		for (const job of this.live.values()) {
+			if (job.rejection?.repair) job.rejection = undefined;
+		}
+		for (const [id, rejection] of this.rejectedTasks) {
+			if (rejection.review?.repair) this.rejectedTasks.set(id, { ...rejection, review: undefined });
+		}
 	}
 
 	/** Trusted delivery layer only; retrieval by itself never releases a fence. */
@@ -586,7 +662,6 @@ export class SubagentTaskManager {
 	foreground<T>(request: TaskRequest<T>): { id: string; completion: Promise<TaskCompletion<T>> } {
 		const job = this.admit(request, false, true);
 		const handle = this.handle<T>(job);
-		this.commitImplementationRetry(job);
 		this.enqueue(job);
 		return handle;
 	}
@@ -662,7 +737,6 @@ export class SubagentTaskManager {
 				}
 				job.unlink?.();
 				job.unlink = undefined;
-				this.commitImplementationRetry(job);
 				this.enqueue(job);
 			},
 			rollback: () => {
@@ -700,10 +774,11 @@ export class SubagentTaskManager {
 
 	private rejectImplementation(status: TaskStatus, job: Live, result: TaskResult<unknown>): void {
 		const request = job.implementation;
+		// A refused preflight never started a worker. Leave the original review and prefix intact.
+		if (request?.retry && !status.childCount && !job.approvalRequired) return;
 		const worker = job.implementationWorker;
 		const eligible =
 			request &&
-			!status.detached &&
 			status.state === "blocked" &&
 			(status.reason === "handoff_rejected" ||
 				(status.reason === "clean_decomposition" &&
@@ -714,25 +789,43 @@ export class SubagentTaskManager {
 			worker.status === "completed" &&
 			!worker.failed &&
 			!result.reportLost &&
+			!status.reportLost &&
 			!job.approvalRequired &&
-			job.rejectionDigest;
-		if (job.approvalRequired) this.approvalTask = status.id;
+			job.rejection;
 		const split = foregroundSplit(status);
+		const splitFailure = split === "split_approval_required" || split === "split_report_lost" ? split : undefined;
+		if (job.approvalRequired) this.approvalTask = status.id;
+		// Routine failures stay failed in history. Delivery and writer cleanup are enforced separately.
+		if (!eligible && !job.approvalRequired && !status.reportLost && !splitFailure) return;
 		this.rejectedTasks.set(status.runId, {
 			taskId: status.id,
-			splitFailure: split === "clean_decomposition" ? undefined : split,
+			splitFailure,
+			reportLost: status.reportLost,
 			review:
 				eligible && request
 					? {
 							design: request.implementationDoc,
 							assignment: this.implementationAssignment(request),
-							digest: eligible,
-							callId: status.callId,
+							detachedRequirements: status.detached
+								? [...(job.reviewedRequirements ?? []), status.id]
+								: (job.reviewedRequirements ?? []),
+							...eligible,
+							...(status.detached
+								? { detached: true as const }
+								: { detached: false as const, callId: status.callId }),
 							visible: false,
 						}
 					: undefined,
 			userApprovalRequired: !!job.approvalRequired,
 		});
+	}
+
+	/** Trusted TaskTools proof only. Acknowledgment on an earlier request is not enough. */
+	observeImplementationDelivery(delivery: TaskDelivery): void {
+		const rejection = this.rejectedTasks.get(delivery.runId);
+		if (rejection?.taskId !== delivery.id || !rejection.review?.detached) return;
+		rejection.review.delivery = delivery;
+		rejection.review.visible = true;
 	}
 
 	/** A persisted report alone cannot establish that the parent saw it after context hooks. */
@@ -744,6 +837,8 @@ export class SubagentTaskManager {
 		const review = this.rejectedTasks.get(runId)?.review;
 		if (!review) return delivery;
 		review.visible = false;
+		// Only task_result delivery can re-establish visibility for a detached worker.
+		if (review.detached) return delivery;
 		const entry = projection.entries.findLast(
 			({ messages: [message] }) =>
 				message?.role === "toolResult" &&
@@ -760,7 +855,8 @@ export class SubagentTaskManager {
 		)
 			return delivery;
 		const entryId = entry.sourceEntry.id;
-		const hash = createHash("sha256").update(message.content[0].text).digest("hex");
+		// A replacement projected before this request must not authorize a later restoration.
+		const { responseSha256 } = review;
 		return {
 			targets: [...(delivery?.targets ?? []), { entryId, toolCallId: review.callId, block: 0 }],
 			observe(proofs, successful) {
@@ -772,7 +868,7 @@ export class SubagentTaskManager {
 							proof.entryId === entryId &&
 							proof.toolCallId === review.callId &&
 							proof.block === 0 &&
-							proof.sha256 === hash,
+							proof.sha256 === responseSha256,
 					);
 			},
 		};
@@ -815,13 +911,15 @@ export class SubagentTaskManager {
 				actions.push(`${prefix} it explicitly requires a user decision. Ask the user and start a fresh prompt.`);
 			else if (rejected.splitFailure)
 				actions.push(`${prefix} [${rejected.splitFailure}] ${splitGuidance(rejected.splitFailure)}`);
+			else if (rejected.reportLost)
+				actions.push(`${prefix} review possible partial work after report loss and start a fresh user prompt.`);
 			else if (rejected.review?.visible)
 				actions.push(
 					`${prefix} review its report, possible partial work, diff, ledger and validation. If resolved under existing authority, continue this turn with a revised same-design request using retry taskId ${rejected.taskId}, substantive review and existingAuthority true.`,
 				);
 			else
 				actions.push(
-					`${prefix} review possible partial work; this rejection is not eligible for reviewed retry; preserve the work and start a fresh user prompt.`,
+					`${prefix} reviewed retry requires the intact native report in context. Restore its visibility before retrying.`,
 				);
 		}
 		if (this.approvalTask && rejected?.taskId !== this.approvalTask)
@@ -839,12 +937,7 @@ export class SubagentTaskManager {
 		const admission = request.implementation;
 		if (!admission?.retry) return;
 		const rejection = this.rejectedTasks.get(request.runId);
-		if (!rejection)
-			throw new ImplementationAdmissionError(
-				"Implementation busy or fenced: no outstanding rejected task in this run. Omit stale retry metadata.",
-			);
-		// Non-reviewable cases fall through to the normal fence and its recovery instructions.
-		if (!rejection.review?.visible) return;
+		if (!rejection?.review?.visible) return;
 		const { taskId, review } = rejection;
 		let problem: string | undefined;
 		if (admission.retry.taskId !== taskId || review.design !== admission.implementationDoc)
@@ -862,18 +955,15 @@ export class SubagentTaskManager {
 		if (!required) throw new Error("Implementation must be required");
 		const reviewedRetryFor = this.reviewedRetry(request);
 		const actions = this.implementationActions(request.runId, reviewedRetryFor);
+		if (request.implementation?.retry && !this.rejectedTasks.has(request.runId))
+			actions.push(
+				"There is no outstanding rejected task eligible for review in this run. Inspect the report, diff and ledger, preserve partial work and omit retry metadata for a corrected assignment under existing authority.",
+			);
 		if (actions.length)
 			throw new ImplementationAdmissionError(
 				`Implementation busy or fenced: ${actions.join(" ")}`,
 				this.rejectedTasks.get(request.runId)?.taskId,
 			);
-	}
-
-	private commitImplementationRetry(job: Live): void {
-		// Admission holds the sole writer lease. A rollback must leave the fence in place.
-		if (!job.implementation?.retry) return;
-		job.reviewedHandoff = this.rejectedTasks.get(job.status.runId)?.review;
-		this.rejectedTasks.delete(job.status.runId);
 	}
 
 	private implementationCapacityError(job: Live): Error {
@@ -1139,13 +1229,19 @@ export class SubagentTaskManager {
 			signal,
 			deadline: job.expires,
 			checkAncestor,
-			reviewedHandoff: child ? undefined : job.reviewedHandoff,
+			reviewedHandoff:
+				!child && job.implementation?.retry ? this.rejectedTasks.get(status.runId)?.review : undefined,
 			splitFailure: child ? undefined : () => splitFailure(job),
-			recordImplementationStop(stop) {
+			recordImplementationStop: (stop) => {
 				if (!open || !job.lease) return;
 				// Nested workers may require approval but cannot grant a reviewable retry.
 				if ("approval" in stop) job.approvalRequired = true;
-				else if (!child && job.implementation) job.rejectionDigest = stop.digest;
+				else if (!child && job.implementation) {
+					// Only detached work can outlive its parent. Foreground-only hosts have no settlement.
+					const run = this.settlement;
+					if (stop.repair && status.detached && (!run?.active || run.runId !== status.runId)) return;
+					job.rejection = stop;
+				}
 			},
 			reserveImplementation: () => {
 				if (!open || signal.aborted || this.closed || job.grouped || child?.role !== "custom_agent")
@@ -1238,8 +1334,14 @@ export class SubagentTaskManager {
 					throw new Error("Implementation not allowed in foreground groups");
 				if (!open || signal.aborted) throw new Error("Task scope closed");
 				const node: Child = { id: randomUUID(), parentId: id, role, label, startedAt: Date.now() };
-				if (!child && role === implementation && status.role === implementation && !status.detached)
+				if (!child && role === implementation && status.role === implementation) {
+					// The sole writer lease spans preflight. Consume the review only at actual worker dispatch.
+					if (job.implementation?.retry) {
+						job.reviewedRequirements = this.rejectedTasks.get(status.runId)?.review?.detachedRequirements;
+						this.rejectedTasks.delete(status.runId);
+					}
 					job.implementationWorker ??= node;
+				}
 				status.children.push(node);
 				status.childCount++;
 				status.activeChildren++;
@@ -1321,7 +1423,25 @@ export class SubagentTaskManager {
 			status.reason =
 				job.stop === "timeout" && status.startedAt === undefined ? "queue_timeout" : (job.stop ?? code);
 			if (status.detached) {
-				const { reportLost, beforeEffects: _beforeEffects, ...report } = result;
+				const { reportLost, beforeEffects, ledgerPrefixMismatch, ...report } = result;
+				const rejected = ledgerPrefixMismatch && this.rejectedTasks.get(status.runId);
+				if (
+					ledgerPrefixMismatch &&
+					!reportLost &&
+					beforeEffects &&
+					!status.childCount &&
+					status.state === "failed" &&
+					status.reason === "preflight_failed" &&
+					this.settlement?.runId === status.runId &&
+					rejected?.review?.repair &&
+					rejected.taskId === job.implementation?.retry?.taskId
+				) {
+					const { start, end } = ledgerPrefixMismatch;
+					const location = start === end ? `byte ${start}` : `bytes ${start}-${end}`;
+					report.value = { retryTaskId: rejected.taskId, ledgerPrefixMismatch: `${location} (zero-based)` };
+					// Leave the target intact. Like the rejection, this attempt still needs task_result delivery.
+					rejected.review.detachedRequirements = [...rejected.review.detachedRequirements, status.id];
+				}
 				const includesImplementation = status.role === implementation || this.nestedImplementations.has(status);
 				if (includesImplementation && reportLost && status.state !== "cancelled") status.state = "failed";
 				let json = canonical(
@@ -1357,6 +1477,9 @@ export class SubagentTaskManager {
 				}
 				this.results.set(status.id, { status, json });
 			} else {
+				// Foreground preflight exceptions also reach run(), but no worker report existed to lose.
+				if (result.reportLost && (job.implementationWorker || this.nestedImplementations.has(status)))
+					status.reportLost = true;
 				this.recent.set(status.id, status);
 				if (this.recent.size > slots) this.recent.delete(this.recent.keys().next().value!);
 			}
@@ -1366,7 +1489,7 @@ export class SubagentTaskManager {
 			}
 			if (status.role === implementation && status.state !== "completed") {
 				status.possiblePartialEdits = status.detached ? possibleEffects : status.startedAt !== undefined;
-				// Only an initial, verified split can proceed without review of an earlier rejection.
+				// A clean split during a reviewed retry still needs a bound review of the earlier work.
 				if (foregroundSplit(status) === "clean_decomposition") {
 					const failure = splitFailure(job) ?? (result.reportLost ? "split_report_lost" : undefined);
 					if (failure) {
@@ -1376,6 +1499,19 @@ export class SubagentTaskManager {
 				}
 				if (foregroundSplit(status) !== "clean_decomposition" || status.reviewedSplit)
 					this.rejectImplementation(status, job, result);
+			}
+			// Resolve only the consumed review chain, never rewrite the rejected reports or their statuses.
+			if (
+				job.reviewedRequirements?.length &&
+				this.settlement?.runId === status.runId &&
+				status.state === "completed" &&
+				job.implementationWorker?.status === "completed" &&
+				!job.implementationWorker.failed &&
+				!job.approvalRequired &&
+				!result.reportLost &&
+				positiveHandoff(result.value)
+			) {
+				for (const id of job.reviewedRequirements) this.settlement.resolved.add(id);
 			}
 			this.publish(status);
 			if (job.stop && !thrown && result.state === "failed" && result.retainFailureOnStop)

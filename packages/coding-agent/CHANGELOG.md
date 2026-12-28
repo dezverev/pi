@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Managed implementation workers can recover from routine failures in the same turn. After a ledger repair, the parent can verify existing edits with fresh evidence instead of redoing them ([#19](https://github.com/dezverev/pi/issues/19)).
+
 ## [1.12.11] - 2026-12-27
 
 ### Fixed

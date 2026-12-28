@@ -237,9 +237,10 @@ describe("generation and admission", () => {
 		}
 	});
 
-	// #9: a fresh prompt alone cannot release an outstanding delivery requirement.
-	it("reports pending delivery and rejection without hiding either recovery action", async () => {
+	// #19: delivery permits a corrected assignment, not acceptance of the earlier failed requirement.
+	it("admits same-run corrected work only after delivery and retains the rejection", async () => {
 		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+		const resolved = manager.beginImplementationSettlement("run");
 		const id = launch({
 			role: impl,
 			async execute() {
@@ -258,15 +259,140 @@ describe("generation and admission", () => {
 		const blocked = denied();
 		expect(blocked).toContain(id);
 		expect(blocked).toMatch(/undelivered.*task_result.*successful delivery.*retry/i);
-		expect(blocked).toMatch(/rejected this run.*partial work.*fresh user prompt/i);
+		expect(blocked).not.toContain("fresh user prompt");
+		const report = manager.result(id);
 		manager.acknowledge(id);
-		const rejected = denied();
-		expect(rejected).toContain(id);
-		expect(rejected).toMatch(/rejected this run.*partial work.*fresh user prompt/i);
-		expect(rejected).not.toContain("undelivered");
-		launch({ role: impl, runId: "fresh" });
+		const corrected = launch({ role: impl, title: "Corrected assignment after inspection" });
 		await manager.drain();
+		expect(manager.status(corrected)).toMatchObject({ state: "completed", runId: "run" });
+		expect(manager.status(id)).toMatchObject({ state: "blocked", acknowledged: true, runId: "run" });
+		expect(manager.result(id)).toEqual(report);
+		expect(resolved.has(id)).toBe(false);
 	});
+
+	// #19: an exception after the worker ran loses its report; a preflight refusal does not.
+	it.each([false, true])("keeps the foreground loss fence only after worker dispatch: %s", async (dispatched) => {
+		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+		const job = manager.foreground(
+			request({
+				role: impl,
+				async execute(context) {
+					if (dispatched)
+						await context.child(impl, async (worker) => {
+							worker.finishChild(false, { incomplete: false }, "completed");
+						});
+					throw new Error("no report");
+				},
+			}),
+		);
+		await expect(job.completion).rejects.toThrow("no report");
+		expect(manager.status(job.id)?.reportLost).toBe(dispatched ? true : undefined);
+		const next = () => manager.foreground(request({ role: impl }));
+		if (dispatched) expect(next).toThrow(/report loss/);
+		else await next().completion;
+	});
+
+	// #19: goal-off teardown may precede the native rejection or race its final cleanup.
+	it.each(["active", "during cleanup", "after teardown", "in next run", "late approval"])(
+		"limits detached repair review to the live parent: %s",
+		async (timing) => {
+			manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+			const resolved = manager.beginImplementationSettlement("run");
+			const implementation = {
+				implementationDoc: "design.md",
+				task: "Implement the change",
+				acceptanceCriteria: ["Change works"],
+				focusedValidation: ["Run focused tests"],
+			};
+			const ready = gate();
+			const finish = gate();
+			const id = launch({
+				role: impl,
+				implementation,
+				async execute(context) {
+					await context.child(impl, async (worker) => {
+						worker.finishChild(false, { incomplete: false }, "completed");
+					});
+					const pause = () => {
+						ready.release();
+						return finish.wait;
+					};
+					if (timing !== "during cleanup") await pause();
+					const prefix = {
+						digest: "private-ledger",
+						byteLength: 12,
+						lineCount: 1,
+						tailHasContent: false,
+						owners: new Set<string>(),
+					};
+					context.recordImplementationStop?.({
+						digest: "private-binding",
+						responseSha256: "private-response",
+						repair: { prefix },
+					});
+					if (timing === "during cleanup") await pause();
+					if (timing === "late approval") context.recordImplementationStop?.({ approval: true });
+					return { state: "blocked", reason: "handoff_rejected", value: { handoffAccepted: false } };
+				},
+			});
+			await ready.wait;
+			if (timing !== "active") manager.setRecoveryRun(undefined);
+			if (timing === "in next run") {
+				manager.beginImplementationSettlement("next");
+				manager.setRecoveryRun("next");
+			}
+			finish.release();
+			await manager.drain();
+			expect(manager.status(id)).toMatchObject({
+				state: "blocked",
+				reason: "handoff_rejected",
+				acknowledged: false,
+			});
+			expect(manager.result(id).value).toEqual({ handoffAccepted: false });
+			expect(JSON.stringify([manager.list(), manager.inspect(id), manager.result(id)])).not.toContain("private-");
+			expect(() => launch({ role: impl, runId: "next" })).toThrow(/undelivered/);
+			manager.acknowledge(id);
+			const retry = () => {
+				const revision = request({
+					role: impl,
+					implementation: {
+						...implementation,
+						task: "Append corrected evidence only",
+						retry: {
+							taskId: id,
+							review: "Reviewed the report and restored the ledger",
+							existingAuthority: true,
+						},
+					},
+				});
+				manager.reserve(revision).rollback();
+			};
+			expect(retry).toThrow(/fenced/);
+			const deliver = () =>
+				manager.observeImplementationDelivery({
+					id,
+					runId: "run",
+					callId: "delivery",
+					toolCallId: "delivery",
+					assistantEntryId: "assistant",
+					entryId: "result",
+					toolName: "task_result",
+					block: 0,
+					sha256: "proof",
+				});
+			if (timing === "active") {
+				deliver();
+				expect(retry).not.toThrow();
+				manager.setRecoveryRun(undefined);
+			}
+			deliver();
+			expect(retry).toThrow(/fenced/);
+			if (timing === "late approval") {
+				expect(() => launch({ role: impl, runId: "next" })).toThrow(/user decision/);
+			}
+			expect(resolved.has(id)).toBe(false);
+		},
+	);
 
 	it("does not infer irrecoverability from a failed state, reason or retrieval", async () => {
 		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
@@ -354,7 +480,7 @@ describe("generation and admission", () => {
 		manager.confirmImplementationInspection(id);
 	});
 
-	it("never queues implementations and requires delivery plus fresh run after rejection", async () => {
+	it("never queues implementations and requires delivery even across runs after rejection", async () => {
 		const release = vi.fn();
 		const token = Symbol();
 		const lock = vi.fn(() => ({ release, transfer: () => token }));
@@ -382,10 +508,10 @@ describe("generation and admission", () => {
 		expect(release).toHaveBeenCalledOnce();
 		expect(manager.result(id).state).toBe("blocked");
 		const fresh = () => manager.foreground(request({ role: impl, runId: "fresh" }));
-		expect(fresh).toThrow(/fenced/);
+		expect(fresh).toThrow(/undelivered/);
+		expect(next).toThrow(/undelivered/);
 		manager.acknowledge(id);
-		expect(next).toThrow(/fenced/);
-		await fresh().completion;
+		await next().completion;
 		expect(release).toHaveBeenCalledTimes(2);
 		manager = new SubagentTaskManager("s", 1, 2, () => undefined);
 		expect(next).toThrow(/busy/);

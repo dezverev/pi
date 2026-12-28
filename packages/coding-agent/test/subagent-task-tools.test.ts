@@ -363,6 +363,28 @@ describe("generation task controls", () => {
 		expect(worker).not.toHaveBeenCalled();
 	});
 
+	// #19: a committed sibling still counts for duplicate detection when the batch earns no progress.
+	it.each(["task_status", "task_start"] as const)(
+		"remembers a launch beside a status or rolled-back start: %s",
+		(name) => {
+			const { tools } = fixture();
+			tools.beginRun("parent");
+			const operation = { name: "task_start" as const, callId: "a", outerId: "a", ids: ["first"] };
+			const batch = {
+				disposition: "success" as const,
+				operations: [operation, { name, callId: "b", outerId: "b", ids: [] }],
+				truncated: false,
+				launched: ["first"],
+				requiredLaunchDigests: ["same request"],
+				deliveries: [],
+			};
+			expect(tools.poll(batch, false)).toBe("defer");
+			expect(tools.shouldPark).toBe(true);
+			const repeat = { ...operation, callId: "c", outerId: "c", ids: ["second"] };
+			expect(tools.poll({ ...batch, operations: [repeat], launched: ["second"] }, false)).toBe("stop");
+		},
+	);
+
 	it("bounds launches even across replacement and separates run limits from generation saturation", async () => {
 		const { invoke, nextRun, manager } = fixture();
 		for (let i = 0; i < 32; i++) (await invoke("task_start", start)).commit();

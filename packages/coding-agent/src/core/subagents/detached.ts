@@ -160,6 +160,7 @@ export function linkedTarget(
 						return {
 							state: "failed",
 							reason: error.reason === "cancelled" ? "preflight_cancelled" : "preflight_failed",
+							ledgerPrefixMismatch: error.ledgerPrefixMismatch,
 							value: null,
 							beforeEffects: true,
 						};

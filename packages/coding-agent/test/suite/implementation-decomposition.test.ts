@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	contentText,
@@ -8,14 +8,15 @@ import {
 	fauxToolCall,
 	getSystemMessageText,
 } from "@earendil-works/pi-ai";
-import { expect, onTestFinished, test } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { ledgerOnlyTrace } from "../../src/core/subagents/activity.ts";
 import { IMPLEMENTATION_DOC_ROOT } from "../../src/core/subagents/implementation-docs.ts";
-import { SubagentTaskManager, type TaskContext } from "../../src/core/subagents/task-manager.ts";
+import * as implementationLedger from "../../src/core/subagents/implementation-ledger.ts";
+import { SubagentTaskManager, statusSplitGuidance, type TaskContext } from "../../src/core/subagents/task-manager.ts";
 import type { TaskTools } from "../../src/core/subagents/task-tools.ts";
 import { createHarness } from "./harness.ts";
 
@@ -41,7 +42,7 @@ Please assign the fixture separately from the reader.`;
 async function recoverySession(
 	harness: Awaited<ReturnType<typeof createHarness>>,
 	taskControls = false,
-	redact?: "task_start" | "task_status" | "context" | typeof role,
+	redact?: "task_start" | "task_status" | "task_result" | "context" | "after delivery" | typeof role,
 	goal = false,
 ) {
 	const cwd = harness.tempDir;
@@ -75,15 +76,23 @@ async function recoverySession(
 		extensionFactories: [
 			(pi) => {
 				if (!redact) return;
-				if (redact === "context") {
+				if (redact === "context" || redact === "after delivery") {
 					pi.on("context", ({ messages }) => {
+						if (
+							redact === "after delivery" &&
+							!messages.some((m) => m.role === "toolResult" && m.toolName === "read")
+						)
+							return;
 						for (const message of messages) {
 							if (
 								message.role === "toolResult" &&
-								message.toolName === role &&
+								message.toolName === (redact === "context" ? role : "task_result") &&
 								message.content[0]?.type === "text"
-							)
+							) {
 								message.content[0].text = "Withheld report";
+								// Leave later deliveries intact, including a successful replacement.
+								if (redact === "after delivery") break;
+							}
 						}
 						return { messages };
 					});
@@ -340,7 +349,7 @@ test.each(["suggestion", "user prohibition"])("/goal reviews a pinned dependency
 	}
 });
 
-// #15: surface unsafe splits on the original handoff, not just on the next admission.
+// #15, #19: surface unsafe splits for inspection without forcing a new prompt for corrected work.
 const unsafeSplits = new Map([
 	["mixed", "split_non_ledger_mutation"],
 	["shell", "split_shell"],
@@ -428,6 +437,7 @@ test.each(scenarios)("managed decomposition: %s", async (scenario) => {
 		});
 		try {
 			const clean = ["clean", "direct scout", "batch scout", "disabled MCP scout"].includes(scenario);
+			const canReassign = scenario !== "approval" && scenario !== "blocked";
 			const scouting = scout
 				? [
 						call("readsubagent", { question: "Where is the approved design?" }),
@@ -469,7 +479,7 @@ test.each(scenarios)("managed decomposition: %s", async (scenario) => {
 					? [call("task_status", {}), () => call("task_result", { id: session.subagentTaskManager!.list()[0].id })]
 					: []),
 				call(role, { ...request, task: "Write only the empty export fixture" }),
-				...(clean ? [fauxAssistantMessage("second worker reached")] : []),
+				...(canReassign ? [fauxAssistantMessage("second worker reached")] : []),
 				fauxAssistantMessage("done"),
 			]);
 			await session.prompt("Delegate, inspect, and split the export work.");
@@ -488,23 +498,26 @@ test.each(scenarios)("managed decomposition: %s", async (scenario) => {
 				const status = session.messages
 					.filter((m) => m.role === "toolResult")
 					.find((m) => m.toolName === "task_status");
-				const guidance = expect.stringContaining("fresh user prompt");
+				const guidance = expect.stringContaining(canReassign ? "omit retry" : "fresh user prompt");
 				expect(results[0].details).toMatchObject({ splitReason: reason, splitGuidance: guidance });
 				expect(results[0].details).not.toHaveProperty("rejectedTaskId");
 				expect(jobs[0].reason).toBe(reason);
 				const snapshot = JSON.parse(contentText(status!.content));
 				expect(snapshot).toMatchObject({ id: jobs[0].id, reason, splitGuidance: guidance });
-				for (const result of results)
-					expect(contentText(result.content)).toContain(`[${reason}] ${snapshot.splitGuidance}`);
-				expect(results[1].isError).toBe(true);
+				expect(contentText(results[0].content)).toContain(`[${reason}] ${snapshot.splitGuidance}`);
+				if (!canReassign) {
+					expect(contentText(results[1].content)).toContain(`[${reason}] ${snapshot.splitGuidance}`);
+					expect(results[1].isError).toBe(true);
+				}
 			}
 			if (scenario === "batch scout") {
 				const diagnostic = session.messages.find((m) => m.role === "toolResult" && m.toolName === "task_result");
 				expect(JSON.stringify(diagnostic)).toContain("original implementationsubagent tool response");
 			}
 			expect(jobs[0].state).toBe(scenario === "malformed" ? "failed" : "blocked");
-			expect(contentText(results[1].content)).toContain(clean ? "second worker reached" : "busy or fenced");
-			expect(jobs).toHaveLength(clean ? 2 : 1);
+			expect(contentText(results[1].content)).toContain(canReassign ? "second worker reached" : "busy or fenced");
+			expect(jobs).toHaveLength(canReassign ? 2 : 1);
+			if (canReassign) expect(jobs[1]).toMatchObject({ runId: jobs[0].runId, childCount: 1 });
 			if (scout) {
 				expect(jobs[0].childCount).toBe(2);
 				expect(jobs[0].children[1]).toMatchObject({
@@ -514,10 +527,8 @@ test.each(scenarios)("managed decomposition: %s", async (scenario) => {
 					progress: { errors: scenario === "failed scout" ? 1 : 0 },
 				});
 			}
-			if (clean) {
-				expect(jobs[0].reason).toBe("clean_decomposition");
-				expect(jobs[1].runId).toBe(jobs[0].runId);
-			} else expect(jobs[0].reason).not.toBe("clean_decomposition");
+			if (clean) expect(jobs[0].reason).toBe("clean_decomposition");
+			else expect(jobs[0].reason).not.toBe("clean_decomposition");
 		} finally {
 			session.dispose();
 		}
@@ -595,7 +606,27 @@ test.each(["accounting", "cancelled", "detached", "nested", "unproven", "failed"
 			if (mode === "cancelled") await expect(completion).rejects.toThrow("cancelled");
 			else await completion;
 		}
-		expect(() => manager.foreground({ ...job, callId: "second" })).toThrow("busy or fenced");
+		const [original] = manager.list();
+		expect(original.state).not.toBe("completed");
+		expect(statusSplitGuidance(original)).not.toEqual(expect.stringContaining("Clean scope split"));
+		expect(() =>
+			manager.foreground({
+				...job,
+				callId: "unsupported",
+				implementation: {
+					...request,
+					retry: { taskId: original.id, review: "Inspected the incomplete assignment.", existingAuthority: true },
+				},
+			}),
+		).toThrow(/omit retry/i);
+		const next = manager.foreground({
+			...job,
+			callId: "second",
+			implementation: { ...request, task: "Write only the fixture" },
+			execute: async () => ({ state: "completed", value: null }),
+		});
+		await next.completion;
+		expect(manager.status(original.id)).toEqual(original);
 	},
 );
 
@@ -768,6 +799,7 @@ test("admits a revised foreground retry and preserves a rollback fence", async (
 		expect(results[4]).toMatchObject({ isError: false, details: { handoffAccepted: true, status: "completed" } });
 		expect(results[5].isError).toBe(true);
 		expect(contentText(results[5].content)).toContain("no outstanding rejected task");
+		expect(contentText(results[5].content)).toMatch(/omit retry/i);
 		expect(rollbackChecked).toBe(true);
 		expect(admissionError).toMatchObject({ rejectedTaskId });
 		const jobs = session.subagentTaskManager!.list();
@@ -929,15 +961,16 @@ test.each(["intact", "replaced", "unreadable"])("checks %s history across 250k w
 		]);
 		await session.prompt("Delegate the fixture and then a separate check.");
 		const [first, next] = session.messages.filter((m) => m.role === "toolResult");
-		expect(first.details).not.toHaveProperty("rejectedTaskId");
 		if (mode !== "intact") {
 			expect(first.details).toMatchObject({
 				handoffAccepted: false,
+				rejectedTaskId: session.subagentTaskManager!.list()[0].id,
 				confidenceErrorCode: `confidence-history-${mode}`,
 				ledgerError: expect.any(String),
 			});
 			return;
 		}
+		expect(first.details).not.toHaveProperty("rejectedTaskId");
 		expect(first.details).toMatchObject({
 			handoffAccepted: true,
 			confidenceCheckpointCount: 6,
@@ -1026,9 +1059,10 @@ test.each(["intact", "rotated", "extra continuation", "altered archive"])(
 	},
 );
 
-function requestCorrection(taskId: string) {
+function requestCorrection(taskId: string, focusedValidation = request.focusedValidation) {
 	return call(role, {
 		...request,
+		focusedValidation,
 		task: "Verify the existing export header, append fresh evidence and return a corrected report. Do not edit source.",
 		retry: {
 			taskId,
@@ -1037,6 +1071,680 @@ function requestCorrection(taskId: string) {
 		},
 	});
 }
+
+// #19: even after a shell check ends the split trace, the worker can only append evidence.
+const recoveryModes = ["edit", "write", "unassigned command", "assigned check"];
+test.each(recoveryModes)("enforces evidence-only recovery: %s", async (mode) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness);
+		const path = join(harness.tempDir, ledger);
+		mkdirSync(join(harness.tempDir, IMPLEMENTATION_DOC_ROOT, "ledgers"));
+		const original = "Previous history\n";
+		writeFileSync(path, original);
+		const rotated = mode === "write";
+		const rejected = `${rotated ? original : ""}Rejected work\n`;
+		const command = "grep -x header export.csv";
+		const allowed = mode === "assigned check";
+		let history = original + rejected;
+		let check = "";
+		let prompt = "";
+		harness.setResponses([
+			call(role, request),
+			call("write", { path: "export.csv", content: "header\n" }),
+			call("write", { path: ledger, content: rejected }),
+			fauxAssistantMessage(verifiedHeader),
+			() => {
+				if (rotated) {
+					const name = `ledger-${createHash("sha256").update(rejected).digest("hex")}.archive.md`;
+					renameSync(path, join(harness.tempDir, IMPLEMENTATION_DOC_ROOT, "ledgers", name));
+					history = `[Previous ledger](${name})\n`;
+				}
+				writeFileSync(path, history);
+				return requestCorrection(session.subagentTaskManager!.list()[0].id, [command]);
+			},
+			...(allowed ? [call("read", { path: "missing.csv" })] : []),
+			call("read", { path: "export.csv" }),
+			call("bash", { command }),
+			(ctx) => {
+				const user = ctx.messages.findLast((m) => m.role === "user");
+				prompt = user ? contentText(user.content) : "";
+				const last = ctx.messages.at(-1);
+				if (last?.role === "toolResult" && !last.isError) check = contentText(last.content);
+				if (mode === "edit")
+					return call("edit", { path: "export.csv", edits: [{ oldText: "header", newText: "changed" }] });
+				if (mode === "write") return call("write", { path: "export.csv", content: "changed" });
+				if (!allowed) return call("bash", { command: `${command} && echo changed > export.csv` });
+				return call("read", { path: ledger });
+			},
+			(ctx) => {
+				history += confidenceLedger(ctx, 85);
+				return call("write", { path: ledger, content: history });
+			},
+			fauxAssistantMessage(verifiedHeader),
+			// #19: a new target after a denied mutation must not drop the evidence-only restriction.
+			...(!allowed
+				? [
+						() => requestCorrection(session.subagentTaskManager!.list()[1].id),
+						call("write", { path: "export.csv", content: "changed on second retry" }),
+						(ctx: Parameters<FauxResponseFactory>[0]) => {
+							history += `\n${confidenceLedger(ctx, 85)}`;
+							return call("write", { path: ledger, content: history });
+						},
+						fauxAssistantMessage(verifiedHeader),
+					]
+				: []),
+			fauxAssistantMessage("done"),
+		]);
+		await session.prompt("Review the rejected handoff and verify the header.");
+		const [first, retry, next] = session.messages.filter((m) => m.role === "toolResult");
+		expect(first.details).toMatchObject({ handoffAccepted: false });
+		expect(check.trim()).toBe("header");
+		expect(readFileSync(join(harness.tempDir, "export.csv"), "utf8")).toBe("header\n");
+		expect(readFileSync(path, "utf8")).toBe(history);
+		expect(retry.details).toMatchObject({
+			pieceStatus: "completed",
+			confidenceGatePassed: true,
+			confidenceCheckpointCount: 2,
+			handoffAccepted: allowed,
+			status: allowed ? "completed" : "blocked",
+		});
+		expect(prompt).toContain(`Verified ledger ${rotated ? "rotation" : "repair"}`);
+		expect(prompt).toContain("verbatim");
+		expect(prompt).toContain("parent can supply results");
+		if (!allowed) {
+			expect(contentText(retry.content)).toContain("Evidence-only correction denied");
+			expect(next.details).toMatchObject({ handoffAccepted: false, confidenceGatePassed: true });
+			expect(contentText(next.content)).toContain("Evidence-only correction denied");
+		}
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #19: the rejected worker dropped a prior final checkpoint. Neither repair nor its suffix is fresh evidence.
+test.each(["replaced", "deleted", "unreadable"])("repairs %s foreground history in the same turn", async (damage) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness);
+		const path = join(harness.tempDir, ledger);
+		mkdirSync(join(harness.tempDir, IMPLEMENTATION_DOC_ROOT, "ledgers"));
+		const prior = "Private résumé\r\n<!-- implementationsubagent-confidence:current:initial:91% -->\r\n";
+		const original = `${prior}<!-- implementationsubagent-confidence:current:final:91% -->\r\n`;
+		writeFileSync(path, original);
+		let target = "";
+		let suffix = "";
+		let fresh = "";
+		let prompt = "";
+		harness.setResponses([
+			call(role, request),
+			call("write", { path: "export.csv", content: "header\n" }),
+			(ctx) => {
+				suffix = `Rejected work\r\n${confidenceLedger(ctx, 82)}\n`;
+				if (damage === "replaced") writeFileSync(path, prior + suffix);
+				else {
+					unlinkSync(path);
+					if (damage === "unreadable") mkdirSync(path);
+				}
+				return fauxAssistantMessage(verifiedHeader);
+			},
+			(ctx) => {
+				const result = ctx.messages.at(-1);
+				const text = result?.role === "toolResult" ? contentText(result.content) : "";
+				target = /Reviewed retry target: native task ([\w-]+)/.exec(text)?.[1] ?? "";
+				return requestCorrection(target);
+			},
+			() => {
+				if (damage === "unreadable") rmdirSync(path);
+				writeFileSync(path, original + suffix);
+				writeFileSync(join(harness.tempDir, request.implementationDoc), "Changed design");
+				return requestCorrection(target);
+			},
+			() => {
+				writeFileSync(join(harness.tempDir, request.implementationDoc), "Approved design");
+				return requestCorrection(target);
+			},
+			(ctx) => {
+				const user = ctx.messages.findLast((m) => m.role === "user");
+				prompt = user ? contentText(user.content) : "";
+				return call("read", { path: "export.csv" });
+			},
+			(ctx) => {
+				fresh = confidenceLedger(ctx, 85);
+				return call("write", { path: ledger, content: original + suffix + fresh });
+			},
+			fauxAssistantMessage(verifiedHeader),
+			fauxAssistantMessage("done"),
+		]);
+		await session.prompt("Review the rejected header handoff, restore the ledger and verify the existing edits.");
+		const [first, mismatch, changed, retry] = session.messages.filter((m) => m.role === "toolResult");
+		expect(first.details).toMatchObject({
+			handoffAccepted: false,
+			rejectedTaskId: target,
+			confidenceErrorCode: damage === "unreadable" ? "confidence-history-unreadable" : "confidence-history-replaced",
+		});
+		expect(contentText(first.content)).toContain("evidence-only");
+		expect(mismatch.isError).toBe(true);
+		const diagnostic = contentText(mismatch.content);
+		if (damage !== "unreadable")
+			expect(diagnostic).toContain(`prefix mismatch at byte ${damage === "deleted" ? 0 : Buffer.byteLength(prior)}`);
+		expect(diagnostic).toContain(target);
+		expect(diagnostic).not.toMatch(/Private|Rejected work|[a-f0-9]{64}/);
+		expect(changed.isError).toBe(true);
+		expect(contentText(changed.content)).toContain("Reviewed design");
+		expect(prompt).toContain(`Reviewed retry of native rejected task ${target}`);
+		expect(prompt).toContain("Verified ledger repair: this retry is evidence-only");
+		expect(prompt).toContain("Do not redo or modify the implementation");
+		expect(retry.details).toMatchObject({
+			handoffAccepted: true,
+			confidenceCheckpointCount: 2,
+			minimumObservedConfidence: 85,
+		});
+		const jobs = session.subagentTaskManager!.list();
+		expect(jobs).toMatchObject([
+			{ id: target, state: "blocked", reason: "handoff_rejected" },
+			{ state: "failed", childCount: 0 },
+			{ state: "failed", childCount: 0 },
+			{ state: "completed", childCount: 1 },
+		]);
+		expect(new Set(jobs.map((job) => job.runId)).size).toBe(1);
+		expect(readFileSync(path, "utf8")).toBe(original + suffix + fresh);
+		expect(readFileSync(join(harness.tempDir, "export.csv"), "utf8")).toBe("header\n");
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #19: the same native report must be present at delivery and when ledger preflight completes.
+const preflightChanges = ["withheld at delivery", "removed during scan", "design changed during scan"];
+test.each(preflightChanges)("retains the foreground retry target: %s", async (mode) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness);
+		const store = session.sessionManager;
+		let entryId = "";
+		let original = "";
+		let edited = false;
+		let restored = false;
+		session.subscribe((event) => {
+			if (!entryId && event.type === "turn_end") {
+				const entry = store.getBranch().at(-1);
+				if (entry?.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== role)
+					return;
+				entryId = entry.id;
+				original = contentText(entry.message.content);
+				if (mode === "withheld at delivery") {
+					store.appendContextEdit(entryId, { content: "Withheld report" });
+					edited = true;
+				}
+			} else if (edited && !restored && (event.type === "tool_execution_start" || event.type === "turn_end")) {
+				if (mode === "design changed during scan")
+					writeFileSync(join(harness.tempDir, request.implementationDoc), "Approved design");
+				else store.appendContextEdit(entryId, { content: original });
+				restored = true;
+			}
+		});
+		const read = implementationLedger.readImplementationLedger;
+		const scan = vi.spyOn(implementationLedger, "readImplementationLedger");
+		onTestFinished(() => {
+			scan.mockRestore();
+		});
+		let delivered = "";
+		let target = "";
+		let history = "";
+		harness.setResponses([
+			call(role, request),
+			(ctx) => {
+				history = confidenceLedger(ctx, 82);
+				return call("write", { path: ledger, content: history });
+			},
+			fauxAssistantMessage(verifiedHeader),
+			(ctx) => {
+				const result = ctx.messages.at(-1);
+				delivered = result?.role === "toolResult" ? contentText(result.content) : "";
+				target = session.subagentTaskManager!.list()[0].id;
+				if (mode !== "withheld at delivery") {
+					scan.mockImplementationOnce(async (...args) => {
+						const snapshot = await read(...args);
+						if (mode === "design changed during scan")
+							writeFileSync(join(harness.tempDir, request.implementationDoc), "Another design");
+						else store.appendContextEdit(entryId, null);
+						edited = true;
+						return snapshot;
+					});
+				}
+				return requestCorrection(target);
+			},
+			(ctx) =>
+				ctx.messages.at(-1)?.role === "user"
+					? fauxAssistantMessage("Unexpected worker")
+					: requestCorrection(target),
+			(ctx) => call("write", { path: ledger, content: `${history}\n${confidenceLedger(ctx, 85)}` }),
+			fauxAssistantMessage(verifiedHeader),
+			fauxAssistantMessage("done"),
+		]);
+		await session.prompt("Review the rejected handoff and correct the evidence only after seeing the report.");
+		expect(original).toContain(`Reviewed retry target: native task ${target}`);
+		expect(delivered).toBe(mode === "withheld at delivery" ? "Withheld report" : original);
+		expect(restored).toBe(true);
+		const attempts = session.messages.filter((m) => m.role === "toolResult").filter((m) => m.toolName === role);
+		expect(attempts[1].isError).toBe(true);
+		expect(contentText(attempts[1].content)).toContain(
+			mode === "withheld at delivery" ? "intact native report" : "foreground report changed or unavailable",
+		);
+		expect(attempts[2].details).toMatchObject({ handoffAccepted: true });
+		expect(session.subagentTaskManager!.list()).toMatchObject([
+			{ id: target, state: "blocked" },
+			...(mode !== "withheld at delivery" ? [{ state: "failed", childCount: 0 }] : []),
+			{ state: "completed", childCount: 1 },
+		]);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #19: a detached report must reach the parent intact before it can authorize a foreground repair.
+const changedDelivery = ["removed", "forged", "assistant removed", "unpaired"];
+test.each(["repair", "undelivered", "filtered", "after delivery", ...changedDelivery, "approval"])(
+	"reviews a detached ledger rejection only with intact delivery: %s",
+	async (scenario) => {
+		const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+		try {
+			const redact = scenario === "filtered" ? "task_result" : scenario === "after delivery" ? scenario : undefined;
+			const session = await recoverySession(harness, true, redact);
+			const manager = session.subagentTaskManager!;
+			const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+			session.subscribe((event) => {
+				if (event.type === "task_run_outcome") outcomes.push(event);
+			});
+			// Change the persisted call or block after delivery proof, before the retry preflight.
+			const restoreCall = scenario === "assistant removed" || scenario === "unpaired";
+			if (changedDelivery.includes(scenario)) {
+				const unsubscribe = session.subscribe((event) => {
+					if (event.type !== "tool_execution_start" || event.toolName !== role) return;
+					unsubscribe();
+					for (const entry of session.sessionManager.getBranch()) {
+						if (entry.type !== "message") continue;
+						if (restoreCall) {
+							if (entry.message.role !== "assistant") continue;
+							const { content } = entry.message;
+							const tool = content.find((c) => c.type === "toolCall" && c.name === "task_result");
+							if (tool?.type !== "toolCall") continue;
+							// Restore valid history for the next request, then retrieve a fresh proof for the same ID.
+							const restore = session.subscribe((end) => {
+								if (end.type !== "tool_execution_end" || end.toolName !== role) return;
+								session.sessionManager.appendContextEdit(entry.id, { content });
+								restore();
+							});
+							session.sessionManager.appendContextEdit(
+								entry.id,
+								scenario === "assistant removed" ? null : { content: [{ ...tool, id: "unpaired" }] },
+							);
+							return;
+						}
+						if (entry.message.role !== "toolResult") continue;
+						if (entry.message.toolName !== "task_result") continue;
+						const result = JSON.parse(contentText(entry.message.content));
+						const content = JSON.stringify({ ...result, deliveryToken: "forged" });
+						session.sessionManager.appendContextEdit(entry.id, scenario === "removed" ? null : { content });
+					}
+				});
+			}
+			const path = join(harness.tempDir, ledger);
+			mkdirSync(join(harness.tempDir, IMPLEMENTATION_DOC_ROOT, "ledgers"));
+			const prior = "Private history\r\n<!-- implementationsubagent-confidence:current:initial:91% -->\r\n";
+			const original = `${prior}<!-- implementationsubagent-confidence:current:final:91% -->\r\n`;
+			writeFileSync(path, original);
+			let suffix = "";
+			let fresh = "";
+			let prompt = "";
+			const respond: FauxResponseFactory = (ctx) => {
+				const user = ctx.messages.findLast((m) => m.role === "user");
+				const text = user ? contentText(user.content) : "";
+				if (text.includes("Assigned piece:")) {
+					if (ctx.messages.at(-1)?.role !== "user") return fauxAssistantMessage(verifiedHeader);
+					if (!suffix) {
+						suffix = `Rejected work\r\n${confidenceLedger(ctx, 82)}\n`;
+						writeFileSync(path, prior + suffix);
+						return fauxAssistantMessage(
+							scenario === "approval"
+								? `${verifiedHeader}\n## User approval required\nApprove the destination.`
+								: verifiedHeader,
+						);
+					}
+					prompt = text;
+					fresh = confidenceLedger(ctx, 85);
+					return call("write", { path: ledger, content: original + suffix + fresh });
+				}
+				const { id } = manager.list()[0];
+				const results = session.messages.filter((m) => m.role === "toolResult");
+				const last = results.at(-1)?.toolName;
+				if (last === "task_start") return call("task_wait", { ids: [id], timeoutMs: 5000 });
+				if (last === "task_wait" && scenario !== "undelivered") return call("task_result", { id });
+				if (last === "task_result" && scenario === "after delivery")
+					return call("read", { path: request.implementationDoc });
+				const attempts = results.filter((m) => m.toolName === role).length;
+				if (restoreCall && attempts === 1)
+					return last === "task_result" ? requestCorrection(id) : call("task_result", { id });
+				if (scenario === "repair" && !attempts) return requestCorrection(id);
+				if (attempts < (scenario === "repair" ? 3 : 1)) {
+					writeFileSync(path, original + suffix);
+					const design = join(harness.tempDir, request.implementationDoc);
+					writeFileSync(design, attempts === 1 ? "Changed" : "Approved design");
+					return requestCorrection(id);
+				}
+				return fauxAssistantMessage("Reviewed the handoff.");
+			};
+			harness.setResponses([call("task_start", { role, request }), ...Array.from({ length: 12 }, () => respond)]);
+			await session.prompt("Review the detached header handoff and correct its ledger evidence.");
+			const results = session.messages.filter((m) => m.role === "toolResult");
+			const attempts = results.filter((m) => m.toolName === role);
+			const [originalTask, ...retries] = manager.list();
+			expect(originalTask).toMatchObject({ detached: true, state: "blocked", reason: "handoff_rejected" });
+			expect(!!originalTask.acknowledged).toBe(!["undelivered", "filtered"].includes(scenario));
+			if (restoreCall) {
+				expect(retries).toMatchObject([
+					{ state: "failed", childCount: 0 },
+					{ state: "completed", childCount: 1, runId: originalTask.runId },
+				]);
+				expect(contentText(attempts[0].content)).toContain("detached report changed or unavailable");
+				expect(attempts[1].details).toMatchObject({ handoffAccepted: true });
+				expect(outcomes).toMatchObject([{ outcome: "verified", ids: [originalTask.id] }]);
+				return;
+			}
+			expect(outcomes).toMatchObject([
+				{ outcome: scenario === "repair" ? "verified" : "not_verified", ids: [originalTask.id] },
+			]);
+			if (scenario !== "repair") {
+				expect(attempts).toMatchObject([{ isError: true }]);
+				if (changedDelivery.includes(scenario)) {
+					expect(retries).toMatchObject([{ state: "failed", childCount: 0 }]);
+					expect(contentText(attempts[0].content)).toContain("detached report changed or unavailable");
+				} else expect(retries).toHaveLength(0);
+				if (scenario === "approval") expect(contentText(attempts[0].content)).toContain("user decision");
+				return;
+			}
+			const delivery = results.find((m) => m.toolName === "task_result")!;
+			const value = JSON.parse(contentText(delivery.content)).value;
+			expect(value.structuredContent).toMatchObject({ handoffAccepted: false, rejectedTaskId: originalTask.id });
+			expect(manager.result(originalTask.id)).toMatchObject({ state: "blocked", value });
+			expect(value.content[0].text).toContain(`Reviewed retry target: native task ${originalTask.id}`);
+			expect(contentText(delivery.content)).not.toMatch(/Private history|[a-f0-9]{64}/);
+			expect(contentText(attempts[0].content)).toContain(`prefix mismatch at byte ${Buffer.byteLength(prior)}`);
+			expect(contentText(attempts[1].content)).toContain("Reviewed design");
+			expect(prompt).toContain(`Reviewed retry of native rejected task ${originalTask.id}`);
+			expect(prompt).toContain("Verified ledger repair: this retry is evidence-only");
+			expect(attempts[2].details).toMatchObject({
+				handoffAccepted: true,
+				confidenceCheckpointCount: 2,
+				minimumObservedConfidence: 85,
+			});
+			expect(retries).toMatchObject([
+				{ state: "failed", childCount: 0 },
+				{ state: "failed", childCount: 0 },
+				{ state: "completed", detached: false, childCount: 1, runId: originalTask.runId },
+			]);
+			expect(readFileSync(path, "utf8")).toBe(original + suffix + fresh);
+		} finally {
+			harness.cleanup();
+		}
+	},
+);
+
+// #19: a detached prefix refusal belongs to the original review, but still requires its own delivery.
+const preflights = ["byte", "range", "deleted", "removed", "unrelated"];
+test.each(preflights)("settles a detached repair preflight: %s", async (mode) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness, true, mode === "removed" ? "after delivery" : undefined);
+		const manager = session.subagentTaskManager!;
+		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+		session.subscribe((event) => {
+			if (event.type === "task_run_outcome") outcomes.push(event);
+		});
+		const prepare = session.agent.prepareNextTurnWithContext!;
+		session.agent.prepareNextTurnWithContext = async (...args) => {
+			await manager.drain();
+			return prepare(...args);
+		};
+		const path = join(harness.tempDir, ledger);
+		mkdirSync(join(harness.tempDir, IMPLEMENTATION_DOC_ROOT, "ledgers"));
+		const prior = "Private résumé\r\n".padEnd(mode === "range" ? 70000 : 0, "x");
+		const original = `${prior}<!-- implementationsubagent-confidence:current:final:91% -->\r\n`;
+		const suffix = "Rejected work\n";
+		writeFileSync(path, original);
+		const detached = mode === "byte";
+		const result = () => call("task_result", { id: manager.list().findLast((task) => task.detached)!.id });
+		let target = "";
+		harness.setResponses([
+			detached ? call("task_start", { role, request }) : call(role, request),
+			() => {
+				if (mode === "deleted") unlinkSync(path);
+				else writeFileSync(path, prior + suffix);
+				return fauxAssistantMessage(verifiedHeader);
+			},
+			...(detached ? [result] : []),
+			() => {
+				target = manager.list()[0].id;
+				if (mode === "unrelated") {
+					const scan = vi.spyOn(implementationLedger, "readImplementationLedger");
+					scan.mockRejectedValueOnce(
+						new Error(`implementation ledger prefix mismatch at byte 1 (zero-based): ${path}`),
+					);
+					onTestFinished(() => {
+						scan.mockRestore();
+					});
+				}
+				return reviewedStart(target, "Verify only the export header evidence");
+			},
+			result,
+			() => {
+				writeFileSync(path, original + suffix);
+				return requestCorrection(target);
+			},
+			(ctx) => call("write", { path: ledger, content: original + suffix + confidenceLedger(ctx, 85) }),
+			fauxAssistantMessage(verifiedHeader),
+			call("read", { path: request.implementationDoc }),
+			fauxAssistantMessage("Reviewed the corrected evidence."),
+		]);
+		await session.prompt("Review the ledger, restore its prefix and verify the original work.");
+		const originalTask = manager.status(target)!;
+		expect(originalTask).toMatchObject({ state: "blocked", reason: "handoff_rejected" });
+		const denied = manager.list().findLast((task) => task.detached)!;
+		expect(denied).toMatchObject({
+			runId: originalTask.runId,
+			state: "failed",
+			reason: "preflight_failed",
+			childCount: 0,
+			acknowledged: true,
+		});
+		const results = session.messages.filter((m) => m.role === "toolResult");
+		const delivery = contentText(results.findLast((m) => m.toolName === "task_result")!.content);
+		const offset = mode === "deleted" ? 0 : Buffer.byteLength(prior);
+		const location = mode === "range" ? `bytes 65536-${Buffer.byteLength(prior + suffix)}` : `byte ${offset}`;
+		const value =
+			mode === "unrelated" ? null : { retryTaskId: target, ledgerPrefixMismatch: `${location} (zero-based)` };
+		expect(manager.result(denied.id)).toEqual({ state: "failed", reason: "preflight_failed", value });
+		expect(JSON.parse(delivery)).toMatchObject({ id: denied.id, state: "failed", value });
+		expect(delivery).not.toContain(harness.tempDir);
+		expect(delivery).not.toMatch(/Private|Rejected work|[a-f0-9]{64}/);
+		expect(results.findLast((m) => m.toolName === role)!.details).toMatchObject({ handoffAccepted: true });
+		const verified = mode !== "removed" && mode !== "unrelated";
+		expect(outcomes).toMatchObject([
+			{ outcome: verified ? "verified" : "not_verified", ids: detached ? [target, denied.id] : [denied.id] },
+		]);
+		if (mode === "removed") expect(outcomes[0].reasons).toContain(`${denied.id}: evidence_removed`);
+		if (mode === "unrelated") expect(outcomes[0].reasons).toEqual([`${denied.id}: failed (preflight_failed)`]);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #19: a corrected assignment can pass this turn without satisfying an unreviewable failed requirement.
+test("keeps a delivered execution failure after a successful same-turn correction", async () => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness, true);
+		const manager = session.subagentTaskManager!;
+		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+		session.subscribe((event) => {
+			if (event.type === "task_run_outcome") outcomes.push(event);
+		});
+		const prepare = session.agent.prepareNextTurnWithContext!;
+		session.agent.prepareNextTurnWithContext = async (...args) => {
+			await manager.drain();
+			return prepare(...args);
+		};
+		let history = "";
+		harness.setResponses([
+			call("task_start", { role, request }),
+			(ctx) => {
+				history = `${confidenceLedger(ctx, 85)}\n`;
+				return call("write", { path: ledger, content: history });
+			},
+			fauxAssistantMessage("Interrupted before the fixture was written", { stopReason: "length" }),
+			() => call("task_result", { id: manager.list()[0].id }),
+			call("read", { path: ledger }),
+			() => requestCorrection(manager.list()[0].id),
+			call(role, { ...request, task: "Write only the empty export fixture" }),
+			(ctx) => call("write", { path: ledger, content: history + confidenceLedger(ctx, 85) }),
+			fauxAssistantMessage(verifiedHeader),
+			fauxAssistantMessage("The narrower assignment passed; the first task failed."),
+		]);
+		await session.prompt("Inspect the failed export work and delegate only the fixture.");
+		const results = session.messages.filter((m) => m.role === "toolResult");
+		const [denied, corrected] = results.filter((m) => m.toolName === role);
+		expect(denied.isError).toBe(true);
+		expect(contentText(denied.content)).toMatch(/omit retry/i);
+		expect(corrected.details).toMatchObject({ handoffAccepted: true });
+		const [original] = manager.list();
+		expect(manager.list()).toMatchObject([
+			{ detached: true, acknowledged: true, state: "failed", childCount: 1 },
+			{ detached: false, state: "completed", runId: original.runId, childCount: 1 },
+		]);
+		const delivered = results.find((m) => m.toolName === "task_result")!;
+		expect(manager.result(original.id)).toMatchObject({
+			state: "failed",
+			value: JSON.parse(contentText(delivered.content)).value,
+		});
+		expect(outcomes).toMatchObject([{ outcome: "not_verified", ids: [original.id] }]);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #19: only a completed reviewed chain supersedes its own detached rejections, never their delivery proofs.
+test.each(["accepted", "rejected", "removed", "unrelated"])("settles a reviewed chain: %s", async (scenario) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const goal = scenario === "accepted";
+		const redact = scenario === "removed" ? "after delivery" : undefined;
+		const session = await recoverySession(harness, true, redact, goal);
+		const manager = session.subagentTaskManager!;
+		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+		session.subscribe((event) => {
+			if (event.type === "task_run_outcome") outcomes.push(event);
+		});
+		const prepare = session.agent.prepareNextTurnWithContext!;
+		session.agent.prepareNextTurnWithContext = async (...args) => {
+			await manager.drain();
+			return prepare(...args);
+		};
+		let history = "";
+		let review = "";
+		const append =
+			(score: number): FauxResponseFactory =>
+			(ctx) => {
+				history += `${confidenceLedger(ctx, score)}\n`;
+				return call("write", { path: ledger, content: history });
+			};
+		const rejected = [append(83), fauxAssistantMessage(verifiedHeader)];
+		const result = () => call("task_result", { id: manager.list().findLast((task) => task.detached)!.id });
+		const independent = call("task_start", { role, request: { ...request, task: "Check another fixture" } });
+		harness.setResponses([
+			call("task_start", { role, request }),
+			...rejected,
+			result,
+			() => reviewedStart(manager.list()[0].id),
+			...rejected,
+			result,
+			() => requestCorrection(manager.list()[1].id),
+			...rejected,
+			() => reviewedStart(manager.list()[2].id, "Verify only the corrected header evidence"),
+			append(scenario === "rejected" ? 84 : 85),
+			fauxAssistantMessage(verifiedHeader),
+			result,
+			...(scenario === "unrelated" ? [independent, ...rejected, result] : []),
+			call("read", { path: ledger }),
+			fauxAssistantMessage("Reviewed the fixture."),
+			(ctx) => {
+				const user = ctx.messages.findLast((m) => m.role === "user");
+				review = user ? contentText(user.content) : "";
+				return fauxAssistantMessage(JSON.stringify({ verdict: "DONE", evidence: "Header verified." }));
+			},
+		]);
+		await session.prompt(`${goal ? "/goal " : ""}Verify the fixture and review any rejected evidence.`);
+		const detached = manager.list().filter((task) => task.detached);
+		const blocked = { state: "blocked", acknowledged: true, reason: "handoff_rejected" };
+		expect(detached).toMatchObject([
+			blocked,
+			blocked,
+			scenario === "rejected" ? blocked : { state: "completed", acknowledged: true },
+			...(scenario === "unrelated" ? [blocked] : []),
+		]);
+		expect(outcomes).toMatchObject([{ outcome: goal ? "verified" : "not_verified", ids: detached.map((t) => t.id) }]);
+		if (goal) {
+			expect(review).toContain('"handoffAccepted":true');
+			expect(review).not.toContain('"handoffAccepted":false');
+		} else if (scenario === "removed") {
+			expect(outcomes[0].reasons).toContain(`${detached[0].id}: evidence_removed`);
+			expect(outcomes[0].reasons.every((reason) => !reason.includes(detached[2].id))).toBe(true);
+		} else {
+			const outstanding = scenario === "unrelated" ? detached.slice(-1) : detached;
+			expect(outcomes[0].reasons).toEqual(outstanding.map((task) => `${task.id}: blocked (handoff_rejected)`));
+		}
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #19: even when the original ledger was absent, repair cannot supply the new worker's checkpoints.
+test("rejects a repaired ledger without a fresh append", async () => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness);
+		const path = join(harness.tempDir, ledger);
+		let history = "";
+		harness.setResponses([
+			call(role, request),
+			(ctx) => {
+				mkdirSync(path, { recursive: true });
+				history = confidenceLedger(ctx, 85);
+				return fauxAssistantMessage(verifiedHeader);
+			},
+			() => {
+				rmdirSync(path);
+				writeFileSync(path, history);
+				return requestCorrection(session.subagentTaskManager!.list()[0].id);
+			},
+			fauxAssistantMessage(verifiedHeader),
+			fauxAssistantMessage("stopped"),
+		]);
+		await session.prompt("Review the fixture and delegate a ledger correction.");
+		const [first, retry] = session.messages.filter((m) => m.role === "toolResult");
+		const jobs = session.subagentTaskManager!.list();
+		expect(first.details).toMatchObject({ handoffAccepted: false, rejectedTaskId: jobs[0].id });
+		expect(retry.details).toMatchObject({
+			handoffAccepted: false,
+			rejectedTaskId: jobs[1].id,
+			confidenceCheckpointCount: 0,
+			confidenceErrorCode: "confidence-checkpoint-missing",
+		});
+		expect(readFileSync(path, "utf8")).toBe(history);
+	} finally {
+		harness.cleanup();
+	}
+});
 
 // #13: a clean split after a revised request still needs review of the earlier source edits.
 test("reviews a clean decomposition after a revised assignment before continuing with a smaller piece", async () => {
@@ -1197,7 +1905,7 @@ test.each(["missing to empty", "empty to missing"])("rejects a ledger change fro
 	}
 });
 
-// #13: missing bookkeeping cannot hide an approval stop, ambiguous report, failed worker or lost history.
+// #13: missing bookkeeping cannot hide an approval stop, ambiguous report or failed worker.
 test.each([
 	"approval",
 	"semantic",
@@ -1208,16 +1916,10 @@ test.each([
 	"blank",
 	"failed",
 	"truncated",
-	"deleted",
-	"replaced",
-	"snapshot error",
 ])("does not offer bookkeeping recovery for %s", async (failure) => {
 	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
 	try {
 		const session = await recoverySession(harness);
-		const path = join(harness.tempDir, ledger);
-		mkdirSync(join(harness.tempDir, IMPLEMENTATION_DOC_ROOT, "ledgers"));
-		if (failure === "deleted" || failure === "replaced") writeFileSync(path, "Previous work");
 		harness.setResponses([
 			call(role, request),
 			() => {
@@ -1233,9 +1935,6 @@ test.each([
 				if (failure === "blank") return fauxAssistantMessage("  ");
 				if (failure === "failed") return fauxAssistantMessage("Done", { stopReason: "length" });
 				if (failure === "truncated") return fauxAssistantMessage("x".repeat(41000));
-				if (failure === "deleted") unlinkSync(path);
-				if (failure === "replaced") writeFileSync(path, "Replacement");
-				if (failure === "snapshot error") mkdirSync(path);
 				return fauxAssistantMessage(verifiedHeader);
 			},
 			() => requestCorrection(session.subagentTaskManager!.list()[0].id),
@@ -1245,11 +1944,14 @@ test.each([
 		const [first, denied] = session.messages.filter((m) => m.role === "toolResult");
 		expect(first.details).toMatchObject({ handoffAccepted: false });
 		expect(first.details).not.toHaveProperty("rejectedTaskId");
-		expect(first.isError).toBe(!["deleted", "replaced", "snapshot error"].includes(failure));
+		expect(first.isError).toBe(true);
 		if (failure === "semantic") expect(first.details).toMatchObject({ parseErrorKind: "semantic" });
 		if (failure === "approval") {
 			expect(first.details).toMatchObject({ userApprovalRequired: true, parseErrorKind: "format" });
 			expect(contentText(denied.content)).toContain("explicitly requires a user decision");
+		} else {
+			expect(contentText(denied.content)).toMatch(/omit retry/i);
+			expect(contentText(denied.content)).not.toContain("fresh user prompt");
 		}
 		expect(denied.isError).toBe(true);
 		expect(contentText(denied.content)).toContain("busy or fenced");
@@ -1322,6 +2024,51 @@ function reviewedStart(taskId: string, task = "Write only the revised empty expo
 		request: { ...request, task, retry: { taskId, review, existingAuthority: true } },
 	});
 }
+
+// #19: inspecting a split must not cancel the next independent required piece.
+test("delivers a new required task after a single status lookup", async () => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const session = await recoverySession(harness, true);
+		const manager = session.subagentTaskManager!;
+		const outcomes: ReturnType<TaskTools["outcome"]>[] = [];
+		session.subscribe((event) => {
+			if (event.type === "task_run_outcome") outcomes.push(event);
+		});
+		let history = "";
+		const append = (ctx: Parameters<FauxResponseFactory>[0], score: number) => {
+			history += `${history ? "\n" : ""}${confidenceLedger(ctx, score)}`;
+			return call("write", { path: ledger, content: history });
+		};
+		const respond: FauxResponseFactory = (ctx) => {
+			if (ctx.messages.some((m) => m.role === "user" && contentText(m.content).includes("Assigned piece:")))
+				return ctx.messages.at(-1)?.role === "user" ? append(ctx, 85) : fauxAssistantMessage(verifiedHeader);
+			const { id } = manager.list().find((task) => task.detached)!;
+			const last = session.messages.findLast((m) => m.role === "toolResult");
+			if (last?.toolName === "task_start") return call("task_wait", { ids: [id], timeoutMs: 5000 });
+			if (last?.toolName === "task_wait") return call("task_result", { id });
+			return fauxAssistantMessage("Header checked.");
+		};
+		harness.setResponses([
+			call(role, request),
+			(ctx) => append(ctx, 79),
+			fauxAssistantMessage(report),
+			() => call("task_status", { id: manager.list()[0].id }),
+			call("task_start", { role, request: { ...request, task: "Check only the export header" } }),
+			...Array.from({ length: 5 }, () => respond),
+		]);
+		await session.prompt("Inspect the split and delegate the independent header check.");
+		const results = session.messages.filter((m) => m.role === "toolResult");
+		expect(results.map((m) => m.toolName)).toEqual([role, "task_status", "task_start", "task_wait", "task_result"]);
+		expect(results.every((result) => !result.isError)).toBe(true);
+		expect(contentText(results[4].content)).toContain("Verified the export header.");
+		const detached = manager.list().find((task) => task.detached)!;
+		expect(detached).toMatchObject({ required: true, state: "completed", acknowledged: true });
+		expect(outcomes).toMatchObject([{ outcome: "verified", ids: [detached.id] }]);
+	} finally {
+		harness.cleanup();
+	}
+});
 
 // #12: a refused launch and one native status must leave room for the reviewed revision and delivery.
 test("accepts a task_start reviewed retry after inspecting the rejected foreground task", async () => {
