@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Architecture and maintainability review](docs/subagents.md):** A fourth independent vetter identifies monoliths, unnecessary coupling, code smells and barriers to extension, and recommends concrete fixes.
+- **[Independent reviewer budgets](docs/subagents.md):** Each vetter gets 100,000 characters, allowing up to 400,000 characters of review evidence without competing for space.
+
 ### Added
 
 - Added a fourth [vetting reviewer](docs/subagents.md) for architecture and maintainability. It traces a likely extension to identify monoliths, unnecessary coupling and other barriers to change, and recommends targeted fixes.
