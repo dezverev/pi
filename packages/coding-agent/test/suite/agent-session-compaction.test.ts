@@ -534,12 +534,14 @@ describe("AgentSession compaction characterization", () => {
 			await harness.session.prompt("seed old history");
 			await harness.session.prompt("seed recent history");
 			const agentStartsBefore = harness.eventsOfType("agent_start").length;
+			const compactionsBefore = harness.eventsOfType("compaction_start").length;
 			await harness.session.prompt("run the large tool");
 
 			expect(order.slice(0, 2)).toEqual(["compaction", "provider"]);
 			expect(observedSettings[0]).toEqual({ enabled: true, reserveTokens: 400, keepRecentTokens: 1750 });
 			expect(harness.eventsOfType("agent_start")).toHaveLength(agentStartsBefore + 1);
-			expect(harness.eventsOfType("compaction_start").at(-1)).toEqual({
+			// The resumed reply can trigger a separate overflow check with the retained tool result.
+			expect(harness.eventsOfType("compaction_start")[compactionsBefore]).toEqual({
 				type: "compaction_start",
 				reason: "threshold",
 			});
