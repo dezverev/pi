@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { type DeliveryWatch, type OuterProof, paired } from "../request-provenance.ts";
+import type { DeliveryWatch, TaskDelivery } from "../request-provenance.ts";
 import type { ResponseStop } from "../response-watchdog.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { UsageTotals } from "../usage-totals.ts";
@@ -262,36 +262,6 @@ interface ImplementationReview {
 	readonly evidenceOnly?: "repair" | "rotation";
 	/** Present only for damaged history. Preserve the snapshot identity, even for an absent original ledger. */
 	readonly repair?: { readonly prefix: LedgerSnapshot | undefined };
-}
-
-export interface TaskDelivery extends OuterProof {
-	readonly id: string;
-	readonly runId: string;
-	readonly callId: string;
-	readonly assistantEntryId: string;
-	readonly toolName: string;
-}
-
-/** A proven result survives only with its original assistant, call pairing and exact block. */
-export function projectedTaskResults(projection: SessionProjection) {
-	const entries = new Map(projection.entries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
-	const calls = paired(projection.messages);
-	return (delivery: TaskDelivery): string | undefined => {
-		const result = entries.get(delivery.entryId);
-		const assistant = entries.get(delivery.assistantEntryId);
-		if (
-			!assistant ||
-			result?.role !== "toolResult" ||
-			result.isError ||
-			result.toolName !== delivery.toolName ||
-			result.toolCallId !== delivery.toolCallId ||
-			calls.get(result) !== assistant
-		)
-			return;
-		const block = result.content[delivery.block];
-		if (block?.type === "text" && createHash("sha256").update(block.text).digest("hex") === delivery.sha256)
-			return block.text;
-	};
 }
 
 type ReviewedHandoff = ImplementationReview &

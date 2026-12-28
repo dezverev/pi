@@ -4,7 +4,7 @@ import type { AgentTool, AgentTurnContext, BeforeToolCallContext } from "@earend
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
-import type { DeliveryWatch } from "../request-provenance.ts";
+import { type TaskDelivery as Delivery, type DeliveryWatch, projectedTaskResults } from "../request-provenance.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { ToolDef } from "../tools/index.ts";
 import { validateCustomAgent } from "./custom-agent.ts";
@@ -13,9 +13,7 @@ import type { CustomStartScript, ForegroundDispatch } from "./foreground.ts";
 import type { ManualIssueFactory, ManualJob, ManualOutcome } from "./manual-group.ts";
 import { SUBAGENT_NAMES } from "./names.ts";
 import {
-	type TaskDelivery as Delivery,
 	ImplementationAdmissionError,
-	projectedTaskResults,
 	type SubagentTaskManager,
 	statusSplitGuidance,
 	type TaskStatus,

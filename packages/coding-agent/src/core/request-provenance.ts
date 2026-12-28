@@ -66,6 +66,36 @@ export function paired(messages: readonly AgentMessage[]): Map<AgentMessage, Ass
 	return results;
 }
 
+export interface TaskDelivery extends OuterProof {
+	readonly id: string;
+	readonly runId: string;
+	readonly callId: string;
+	readonly assistantEntryId: string;
+	readonly toolName: string;
+}
+
+/** A proven result survives only with its original assistant, call pairing and exact block. */
+export function projectedTaskResults(projection: SessionProjection) {
+	const entries = new Map(projection.entries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
+	const calls = paired(projection.messages);
+	return (delivery: TaskDelivery): string | undefined => {
+		const result = entries.get(delivery.entryId);
+		const assistant = entries.get(delivery.assistantEntryId);
+		if (
+			!assistant ||
+			result?.role !== "toolResult" ||
+			result.isError ||
+			result.toolName !== delivery.toolName ||
+			result.toolCallId !== delivery.toolCallId ||
+			calls.get(result) !== assistant
+		)
+			return;
+		const block = result.content[delivery.block];
+		if (block?.type === "text" && createHash("sha256").update(block.text).digest("hex") === delivery.sha256)
+			return block.text;
+	};
+}
+
 interface NativeCall {
 	id: string;
 	name: string;

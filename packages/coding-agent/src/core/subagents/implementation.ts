@@ -7,7 +7,7 @@ import {
 	type SubagentDisplayDetails,
 } from "../../modes/interactive/components/subagent-tool-renderer.ts";
 import { defineTool } from "../extensions/types.ts";
-import { paired } from "../request-provenance.ts";
+import { paired, projectedTaskResults } from "../request-provenance.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
@@ -29,12 +29,11 @@ import {
 import { getImplementationGuidelines } from "./implementation-prompt.ts";
 import { type SplitReason, splitGuidance } from "./implementation-split.ts";
 import { limitReport } from "./report.ts";
-import {
-	type ImplementationLease,
-	type LedgerPrefixMismatch,
-	type ManagedImplementationRequest,
-	projectedTaskResults,
-	type TaskContext,
+import type {
+	ImplementationLease,
+	LedgerPrefixMismatch,
+	ManagedImplementationRequest,
+	TaskContext,
 } from "./task-manager.ts";
 
 const NAME = "implementationsubagent";
