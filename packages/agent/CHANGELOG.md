@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `AgentTool.deferInParallel` to run a tool after ordinary calls finish in a parallel batch without changing result order.
+
 ## [1.13.0] - 2026-12-28
 
 ## [1.12.13] - 2026-12-28

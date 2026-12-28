@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Reliable background task launches](docs/subagents.md#background-tasks):** Background tasks no longer expire while waiting for slow foreground tools in the same parallel batch.
+
+### Fixed
+
+- Direct `task_start` calls now reserve after ordinary parallel tools finish, preserving the 30-second window for batch commit.
+
 ## [1.13.0] - 2026-12-28
 
 ### New Features

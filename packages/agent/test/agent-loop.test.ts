@@ -2203,6 +2203,143 @@ describe("agentLoop with AgentMessage", () => {
 	});
 });
 
+describe("deferInParallel", () => {
+	async function runBatch(names: string[], config: Partial<AgentLoopConfig> = {}, signal?: AbortSignal) {
+		const trace: string[] = [];
+		const ordinary: AgentTool = {
+			name: "ordinary",
+			label: "Ordinary",
+			description: "Echo the call id",
+			parameters: obj({}),
+			async execute(id) {
+				trace.push(`execute:${id}`);
+				await Promise.resolve();
+				trace.push(`done:${id}`);
+				return { content: [{ type: "text", text: id }], details: {} };
+			},
+		};
+		const tools: AgentTool[] = [
+			ordinary,
+			{ ...ordinary, name: "deferred", deferInParallel: true },
+			{ ...ordinary, name: "serial", executionMode: "sequential" },
+		];
+		const calls: AgentToolCall[] = names.map((name, index) => ({
+			type: "toolCall",
+			id: String(index),
+			name,
+			arguments: {},
+		}));
+		const messages = await runAgentLoop(
+			[createUserMessage("run")],
+			{ messages: [], tools },
+			{
+				model: createModel(),
+				convertToLlm: identityConverter,
+				beforeToolCall: async ({ toolCall }) => {
+					trace.push(`prepare:${toolCall.id}`);
+					return undefined;
+				},
+				afterToolCall: async ({ toolCall }) => {
+					trace.push(`finalize:${toolCall.id}`);
+					return undefined;
+				},
+				finishTurn: () => ({ action: "end" }),
+				...config,
+			},
+			async (event) => {
+				if (event.type === "tool_execution_start") trace.push(`start:${event.toolCallId}`);
+				if (event.type === "tool_execution_end") {
+					await Promise.resolve();
+					trace.push(`end:${event.toolCallId}`);
+				}
+				if (event.type === "message_end" && event.message.role === "toolResult") {
+					trace.push(`result:${event.message.toolCallId}`);
+				}
+			},
+			signal,
+			() => {
+				const stream = createAssistantMessageEventStream();
+				stream.push({ type: "done", reason: "toolUse", message: createAssistantMessage(calls, "toolUse") });
+				return stream;
+			},
+		);
+		return { trace, results: toolResultTexts(messages) };
+	}
+
+	it("runs each group concurrently, awaiting ordinary end events before deferred execution", async () => {
+		const { trace, results } = await runBatch(["deferred", "ordinary", "deferred", "ordinary"]);
+		expect(trace.join(" ")).toBe(
+			"start:0 prepare:0 start:1 prepare:1 start:2 prepare:2 start:3 prepare:3 " +
+				"execute:1 execute:3 done:1 done:3 finalize:1 finalize:3 end:1 end:3 " +
+				"execute:0 execute:2 done:0 done:2 finalize:0 finalize:2 end:0 end:2 " +
+				"result:0 result:1 result:2 result:3",
+		);
+		expect(results).toEqual(["0", "1", "2", "3"].map((id) => [id, id]));
+	});
+
+	it("runs an all-deferred batch together and honors unanimous termination", async () => {
+		const { trace } = await runBatch(["deferred", "deferred"], {
+			afterToolCall: async () => ({ terminate: true }),
+			finishTurn: ({ toolBatch }) => {
+				expect(toolBatch).toEqual({ terminate: true, anyTermination: true, failed: false });
+				return { action: "end" };
+			},
+		});
+		expect(trace.join(" ")).toContain("execute:0 execute:1 done:0 done:1");
+	});
+
+	it("answers waiting calls without executing them when an ordinary call aborts the batch", async () => {
+		const controller = new AbortController();
+		const { trace, results } = await runBatch(
+			["deferred", "ordinary", "deferred"],
+			{
+				afterToolCall: async () => {
+					controller.abort();
+					return undefined;
+				},
+				finishTurn: ({ toolBatch }) => {
+					expect(toolBatch).toEqual({ terminate: false, anyTermination: false, failed: true });
+					return { action: "end" };
+				},
+			},
+			controller.signal,
+		);
+		expect(trace.filter((step) => step.startsWith("execute:"))).toEqual(["execute:1"]);
+		expect(trace.filter((step) => step.startsWith("end:"))).toEqual(["end:1", "end:0", "end:2"]);
+		expect(results).toEqual([
+			["0", "Operation aborted"],
+			["1", "1"],
+			["2", "Operation aborted"],
+		]);
+	});
+
+	it("keeps immediate errors and aggregates failures and termination across both groups", async () => {
+		const { trace, results } = await runBatch(["deferred", "missing", "ordinary"], {
+			afterToolCall: async ({ toolCall }) => ({ isError: toolCall.name === "ordinary", terminate: true }),
+			finishTurn: ({ toolBatch }) => {
+				expect(toolBatch).toEqual({ terminate: false, anyTermination: true, failed: true });
+				return { action: "end" };
+			},
+		});
+		expect(trace.filter((step) => step.startsWith("end:"))).toEqual(["end:1", "end:2", "end:0"]);
+		expect(results).toEqual([
+			["0", "0"],
+			["1", "Tool missing not found"],
+			["2", "2"],
+		]);
+	});
+
+	it.each(["global", "forced"])("ignores the hint for %s sequential execution", async (mode) => {
+		const { trace } = await runBatch(["deferred", mode === "forced" ? "serial" : "ordinary"], {
+			toolExecution: mode === "global" ? "sequential" : "parallel",
+		});
+		expect(trace.join(" ")).toBe(
+			"start:0 prepare:0 execute:0 done:0 finalize:0 end:0 result:0 " +
+				"start:1 prepare:1 execute:1 done:1 finalize:1 end:1 result:1",
+		);
+	});
+});
+
 describe("agentLoopContinue with AgentMessage", () => {
 	it("should throw when context has no messages", () => {
 		const context: AgentContext = {

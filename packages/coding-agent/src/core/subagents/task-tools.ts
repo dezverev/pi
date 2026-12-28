@@ -612,7 +612,7 @@ export class TaskTools {
 	}
 
 	readonly guidance =
-		"Use task_start only for independent work. Specialist routing takes precedence: keep initial orientation with the scout, diagnosis with the debugger and review with the assigned reviewers. Only non-gating research may be optional. Do not poll in loops; use task_wait or await notices. Consume each required detached task_result before finishing. Retrieve it directly after a terminal notice, retrieval reminder or resultAvailable: true. Foreground reports return in the original role response, not task_result. Use task_cancel for unwanted work; cancellation does not undo edits or satisfy a requirement. During implementation avoid conflicting writes, Git mutations and dependent steps. Review the handoff, diff, ledger and validation before advancing; delivery is not acceptance.";
+		"Use task_start only for independent work. For immediate overlap, send task_start calls in a launch-only batch before foreground work. Specialist routing takes precedence: keep initial orientation with the scout, diagnosis with the debugger and review with the assigned reviewers. Only non-gating research may be optional. Do not poll in loops; use task_wait or await notices. Consume each required detached task_result before finishing. Retrieve it directly after a terminal notice, retrieval reminder or resultAvailable: true. Foreground reports return in the original role response, not task_result. Use task_cancel for unwanted work; cancellation does not undo edits or satisfy a requirement. During implementation avoid conflicting writes, Git mutations and dependent steps. Review the handoff, diff, ledger and validation before advancing; delivery is not acceptance.";
 
 	eligibleRoles(candidate: ReadonlySet<string>) {
 		return directRoles.filter((role) => this.host.callableNative(role, candidate));
@@ -621,7 +621,8 @@ export class TaskTools {
 	launcher(tool: AgentTool, roles: string[]): AgentTool {
 		return {
 			...tool,
-			description: `${tool.description} Eligible roles: ${roles.join(", ")}.`,
+			deferInParallel: true,
+			description: `${tool.description} For immediate overlap, use a launch-only batch; direct starts wait for other parallel tools. Eligible roles: ${roles.join(", ")}.`,
 			parameters: Type.Object(
 				{ ...schemas.task_start.properties, role: Type.Union(roles.map((role) => Type.Literal(role))) },
 				strict,

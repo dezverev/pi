@@ -530,6 +530,8 @@ export interface AgentTool<TParameters extends object = object, TDetails = any> 
 	 * If omitted, the default execution mode applies.
 	 */
 	executionMode?: ToolExecutionMode;
+	/** In parallel batches, execute alongside other deferred calls after all ordinary calls have finalized. */
+	deferInParallel?: boolean;
 }
 
 /** Context snapshot passed into the low-level agent loop. */
