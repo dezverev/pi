@@ -1,6 +1,6 @@
 import { type Static, Type } from "typebox";
 import type { ChildResult } from "./child.ts";
-import { limitReport } from "./report.ts";
+import { limitReport, MAX_VETTING_LENS_CHARS } from "./report.ts";
 import { parseReview, reviewInstructions, reviewText } from "./review-json.ts";
 
 const lensReview = Type.Object({
@@ -43,7 +43,7 @@ export function collectLens(label: string, run: ChildResult): Static<typeof lens
 		: {
 				label,
 				status: "invalid_report",
-				reason: `Lens did not return a valid structured review. Unvalidated output:\n${limitReport(run.text, 32_767)}`,
+				reason: `Lens did not return a valid structured review. Unvalidated output:\n${limitReport(run.text, MAX_VETTING_LENS_CHARS)}`,
 			};
 }
 

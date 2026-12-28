@@ -151,7 +151,7 @@ The MCP resource tools (`list_mcp_resources`, `list_mcp_resource_templates`, `re
 | `find` | Find paths using glob patterns |
 | `ls` | List directory contents |
 | `readsubagent` | Scout unfamiliar code or answer a narrow non-debug question |
-| `vettingagents` | Review a plan or change through three independent lenses |
+| `vettingagents` | Review a plan or change through four independent lenses |
 | `implementationsubagent` | Implement one already-designed, independently verifiable piece |
 | `debuggersubagent` | Investigate one scoped failure and recommend a fix without applying it |
 | `visual-critic` | Review rendered captures against images in a fresh vision session |

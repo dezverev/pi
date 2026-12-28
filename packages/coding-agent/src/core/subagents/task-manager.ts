@@ -8,6 +8,7 @@ import type { LedgerSnapshot } from "./implementation-ledger.ts";
 import { isSplitFailure, type SplitFailure, type SplitReason, splitGuidance } from "./implementation-split.ts";
 import type { SubagentName } from "./names.ts";
 import { claims, conflicts, type TaskResources } from "./task-resources.ts";
+import type { Lens } from "./vetting-lenses.ts";
 
 export type { SplitReason } from "./implementation-split.ts";
 
@@ -81,8 +82,6 @@ export interface TaskProgress {
 	cost?: number;
 	errors?: number;
 }
-
-type Lens = "Research / grounding" | "Feasibility against the live tree" | "Consistency / severity";
 
 interface Child {
 	label?: Lens;

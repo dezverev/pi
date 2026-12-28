@@ -1,6 +1,6 @@
 # zzpi
 
-**An agentic fork of [Pi](https://github.com/earendil-works/pi) for software engineering.** You work with one coding agent in the terminal. It can delegate research, hand off a bounded change, ask three independent reviewers to challenge the result, and use their findings to decide what to fix next.
+**An agentic fork of [Pi](https://github.com/earendil-works/pi) for software engineering.** You work with one coding agent in the terminal. It can delegate research, hand off a bounded change, ask four independent reviewers to challenge the result, and use their findings to decide what to fix next.
 
 The idea is simple: **parallelize investigation and review, keep implementation focused, and make the main agent responsible for the result.** All five specialists are enabled by default. You don't need an orchestration plugin or custom agent files.
 
@@ -17,7 +17,7 @@ For example, suppose you ask for CSV export. The code works on a sample file, bu
 | `readsubagent` | Maps unfamiliar code and returns relevant files, symbols and line numbers rather than a dump of everything it read. |
 | `implementationsubagent` | Implements one approved piece, runs focused checks and records progress and evidence in a project ledger. |
 | `debuggersubagent` | Investigates a specific failure and recommends the smallest fix without editing the code. |
-| `vettingagents` | Runs three reviews in parallel: do the claims match the evidence, does the change work in this checkout, and how serious are any inconsistencies? |
+| `vettingagents` | Runs four reviews in parallel: do the claims match the evidence, does the change work in this checkout, how serious are any inconsistencies, and can you extend it without changing unrelated systems? |
 | `visual-critic` | Compares rendered captures with reference images and your brief, without seeing the author's explanation. Requires an image-capable model and unblocked images. |
 
 The main agent chooses specialists as needed. It still handles small edits, design decisions, integration and final verification. **Only one implementation worker runs at a time per zzpi process.** Independent checks can run in parallel without several implementation workers editing the same project.
@@ -85,7 +85,7 @@ From a checkout, `nix run .` runs the local flake and `nix build .` creates `res
 
 ### Direct calls — the default
 
-Leave **Subagent execution mode** on `legacy`. The main agent calls specialists directly and waits for their reports. All five are loaded by default, including the three-way parallel review. Try `Review my current diff for regressions and missing tests. Don't change any files.`
+Leave **Subagent execution mode** on `legacy`. The main agent calls specialists directly and waits for their reports. All five are loaded by default, including the four-way parallel review. Try `Review my current diff for regressions and missing tests. Don't change any files.`
 
 ### Managed execution — recommended for multi-step work
 
@@ -97,7 +97,7 @@ In `/settings`, change **Subagent execution mode** to `managed`, then run `/relo
 /subagents mode status
 ```
 
-Reopen `/settings` to see the managed controls. **Max concurrent subagent tasks** defaults to `3` (range `1`–`16`). A three-reviewer vetting call uses one task slot. Managed mode alone doesn't start background work, enable custom agents or save lessons.
+Reopen `/settings` to see the managed controls. **Max concurrent subagent tasks** defaults to `3` (range `1`–`16`). All four reviewers in a vetting call share one task slot. Managed mode alone doesn't start background work, enable custom agents or save lessons.
 
 **Suggested setup:** start with managed execution, the default concurrency limit and **Implementation guidance** set to `medium`. Leave background tasks off until you have independent work you want to overlap. To go back, run `/subagents mode legacy` and `/reload` after outstanding work finishes.
 

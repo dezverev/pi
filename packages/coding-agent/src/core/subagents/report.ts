@@ -8,28 +8,20 @@ export function limitReport(text: string, limit: number): string {
 	return `${text.slice(0, head)}${TRUNCATION}${text.slice(text.length - tail)}`;
 }
 
+export const MAX_VETTING_LENS_CHARS = 100_000;
+
 export function formatVettingReport(
 	lenses: ReadonlyArray<{ label: string; status: string; text: string }>,
-	limit: number,
+	maxReportChars = MAX_VETTING_LENS_CHARS,
 ): string {
 	const prefix =
-		"# Vetting agents report\n\nCheck Blockers and Major findings in each lens. Repeated findings are stronger evidence.\n\n";
-	const headers = lenses.map((lens) => `## ${lens.label} (${lens.status})\n\n`);
-	const fixed = prefix.length + headers.reduce((sum, header) => sum + header.length + 2, 0);
-	if (fixed >= limit) return limitReport(prefix + headers.join("\n"), limit);
-
-	// Redistribute room left by shorter lenses before clipping any longer one.
-	const budgets = lenses.map(() => 0);
-	let remaining = limit - fixed;
-	const byLength = lenses.map((_, index) => index).sort((a, b) => lenses[a].text.length - lenses[b].text.length);
-	for (const [position, index] of byLength.entries()) {
-		const share = Math.floor(remaining / (lenses.length - position));
-		budgets[index] = Math.min(share, 32_767, lenses[index].text.length);
-		remaining -= budgets[index];
-	}
+		"# Vetting agents report\n\nCheck Blockers and Major findings in every lens. A single well-supported finding can require changes.\n\n";
+	const limit = Math.min(maxReportChars, MAX_VETTING_LENS_CHARS);
 	return (
 		prefix +
-		lenses.map((lens, index) => `${headers[index]}${limitVettingLens(lens.text, budgets[index])}\n\n`).join("")
+		lenses
+			.map(({ label, status, text }) => `## ${label} (${status})\n\n${limitVettingLens(text, limit)}\n\n`)
+			.join("")
 	);
 }
 

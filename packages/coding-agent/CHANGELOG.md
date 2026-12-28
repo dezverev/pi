@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added a fourth [vetting reviewer](docs/subagents.md) for architecture and maintainability. It traces a likely extension to identify monoliths, unnecessary coupling and other barriers to change, and recommends targeted fixes.
+
+### Changed
+
+- `vettingagents` now allows 100,000 Markdown characters per reviewer. `maxReportChars` applies to each report independently instead of the combined output.
+
 ## [1.12.13] - 2026-12-28
 
 ### New Features

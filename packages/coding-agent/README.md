@@ -1,6 +1,6 @@
 # zzpi
 
-zzpi is an agentic fork of [Pi](https://github.com/earendil-works/pi) for software engineering. You give one coding agent a task. It can send a scout to map the code, delegate one approved change at a time, and ask three independent reviewers to check the result against the actual project. The main agent integrates the work and verifies the outcome.
+zzpi is an agentic fork of [Pi](https://github.com/earendil-works/pi) for software engineering. You give one coding agent a task. It can send a scout to map the code, delegate one approved change at a time, and ask four independent reviewers to check the result against the actual project. The main agent integrates the work and verifies the outcome.
 
 Use zzpi if you want that workflow built in, without assembling a collection of extensions. For example, `/goal` lets you specify how a fix should be tested and have an independent goal analyzer check the evidence before the agent declares it done. Specialist calls take time and use additional tokens. See [what differs from upstream Pi](https://github.com/dezverev/pi#what-differs-from-upstream-pi).
 

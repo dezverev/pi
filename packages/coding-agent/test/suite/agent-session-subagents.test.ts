@@ -787,6 +787,14 @@ describe("built-in subagents", () => {
 			expect(prompt).toContain("Use readsubagent first for initial context in unfamiliar repo areas");
 			expect(prompt).toContain("Call debuggersubagent proactively");
 			expect(prompt).toContain("Use vettingagents for adversarial verification");
+			expect(prompt).toContain("four independent reviews, including architecture and maintainability");
+			expect(prompt).toContain("fix and test confirmed in-scope issues, including unnecessary coupling");
+			expect(prompt).toContain("100,000 Markdown characters per lens independently");
+			expect(declarations.find(({ name }) => name === "vettingagents")?.parameters).toMatchObject({
+				properties: {
+					maxReportChars: { minimum: 1, description: expect.stringContaining("Markdown character cap per lens") },
+				},
+			});
 			expect(prompt).toContain("When the project's visual gate requires independent review");
 			expect(prompt).toContain("Advance only when handoffAccepted=true");
 			// #12: only the managed implementation declaration adds the reviewed-retry arguments.
@@ -808,8 +816,8 @@ describe("built-in subagents", () => {
 			expect(prompt).toContain("Distinguish user restrictions from limits you set for the worker");
 			expect(createHash("sha256").update(surface).digest("hex")).toBe(
 				mode === "managed"
-					? "84b1529c2555af0a3dea332107e5bf3e9acac7744b8cd95cff5d312a0da6408f"
-					: "44ef9e8097136bb3b387f052f1dca3aee60ab9fa79a244c31a2d5c1a8b3eccad",
+					? "bb32d0ebd075d131cea0853a2a0f50ce31a282b791de5a4620f34cfc87dd6b56"
+					: "1b4eefbf97cade90ffdb3d98edffe7951f595ef7b2cd514a9215548852639bbf",
 			);
 		}
 	});
@@ -1461,9 +1469,10 @@ describe("built-in subagents", () => {
 			review,
 			review,
 			review,
+			review,
 			fauxAssistantMessage("Vetting done"),
 		]);
-		await run.session.prompt("Call all three lenses");
+		await run.session.prompt("Call all four lenses");
 		expect(getToolResult(run, "vettingagents").isError).toBe(false);
 	});
 
@@ -4980,7 +4989,7 @@ describe("built-in subagents", () => {
 		writeFileSync(reference, PNG);
 		run.setResponses([
 			fauxAssistantMessage("Diagnosis"),
-			...Array.from({ length: 3 }, () => fauxAssistantMessage("Malformed review")),
+			...Array.from({ length: 4 }, () => fauxAssistantMessage("Malformed review")),
 			fauxAssistantMessage("Missing reference"),
 		]);
 		hooks.filter = async (_role, _id, _input, result) => ({
@@ -6982,15 +6991,36 @@ describe("built-in subagents", () => {
 		expect(run.session.isIdle).toBe(true);
 	});
 
-	bothModes("%s runs three fresh lenses, and the nested scout uses its own profile", async (mode) => {
+	function vettingBodies(report: string) {
+		return report
+			.split(/^## .+ \((?:completed|invalid_report)\)\n\n/mu)
+			.slice(1)
+			.map((body) => body.trimEnd());
+	}
+
+	bothModes("%s runs four fresh lenses, and the nested scout uses its own profile", async (mode) => {
 		const run = await start({ mode });
 		const requests: TranscriptContext[] = [];
+		const labels = [
+			"Research / grounding",
+			"Feasibility against the live tree",
+			"Consistency / severity",
+			"Architecture / maintainability",
+		];
+		const architecture = "Assigned lens: Architecture / maintainability";
 		const lensReport = (label: string) =>
 			JSON.stringify({
 				verdict: label,
 				findings: [
-					{ severity: "blocker", citation: "config.ts:12", evidence: `Specific blocker ${label}` },
-					{ severity: "minor", citation: "config.ts:13", evidence: "minor ".repeat(7000) },
+					label === architecture
+						? {
+								severity: "major",
+								citation: "simulation.ts:42",
+								evidence:
+									"Adding a render pass requires editing the simulation loop. Move pass selection to the renderer and test it without simulation state.",
+							}
+						: { severity: "blocker", citation: "config.ts:12", evidence: `Specific blocker ${label}` },
+					{ severity: "minor", citation: "config.ts:13", evidence: "minor.".repeat(20_000) },
 				],
 				verificationGaps: [],
 			});
@@ -7011,36 +7041,42 @@ describe("built-in subagents", () => {
 		// The nested scout can start before the other lenses reach their first model request.
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("vettingagents", { task: "Verify the plan" })], { stopReason: "toolUse" }),
-			...Array.from({ length: 5 }, () => review),
+			...Array.from({ length: 6 }, () => review),
 			fauxAssistantMessage("Vetting done"),
 		]);
-		await run.session.prompt("Call all three lenses");
+		await run.session.prompt("Call all four lenses");
 		const result = getToolResult(run, "vettingagents");
 		const report = contentText(result.content);
 		expect(result.isError, report.slice(0, 200)).toBe(false);
-		expect(report.length).toBeLessThanOrEqual(100_000);
+		const bodies = vettingBodies(report);
+		expect(bodies.map((body) => body.length)).toEqual(labels.map(() => 100_000));
+		for (const body of bodies) expect(body).toContain("[… report truncated …]\n## Minor findings");
 		expect(report.match(/Specific blocker/g)).toHaveLength(3);
+		const architectureReport = report.split("## Architecture / maintainability (completed)")[1];
+		expect(architectureReport).toContain(
+			"## Major findings\n- simulation.ts:42: Adding a render pass requires editing the simulation loop.",
+		);
+		expect(architectureReport).toContain("report truncated");
 		if (mode === "managed") {
 			const [task] = run.session.listSubagentTasks();
-			expect(task).toMatchObject({ role: "vettingagents", childCount: 4, state: "completed", activeChildren: 0 });
+			expect(task).toMatchObject({ role: "vettingagents", childCount: 5, state: "completed", activeChildren: 0 });
 			const detail = run.session.inspectSubagentTask(task.id)!;
-			expect(detail.children.filter((c) => c.parentId === task.id).map((c) => c.label)).toEqual([
-				"Research / grounding",
-				"Feasibility against the live tree",
-				"Consistency / severity",
-			]);
+			expect(detail.children.filter((c) => c.parentId === task.id).map((c) => c.label)).toEqual(labels);
 			expect(detail.children.flatMap((c) => c.toolCalls)).toMatchObject([{ name: "readsubagent", status: "done" }]);
 			expect(JSON.stringify(detail)).not.toMatch(/Specific blocker|Locate the configuration|Verify the plan/);
 			expect(JSON.stringify(task)).not.toContain("toolCalls");
 		}
-		expect(report).toContain("report truncated");
-		expect(requests).toHaveLength(5);
+		expect(requests).toHaveLength(6);
 		const initialLenses = requests.filter(
 			(context) =>
 				task(context).startsWith("Assigned lens:") &&
 				context.messages.every(({ role }) => role === "system" || role === "user"),
 		);
-		expect(initialLenses).toHaveLength(3);
+		expect(initialLenses).toHaveLength(4);
+		const assignment = initialLenses.map(task).find((prompt) => prompt.startsWith(architecture));
+		expect(assignment).toContain("Trace one plausible extension");
+		expect(assignment).toContain("state ownership and dependency direction");
+		expect(assignment).toContain("at least major even when tests pass");
 		for (const context of initialLenses) {
 			expect(context.messages.map(({ role }) => role)).toEqual(["system", "user"]);
 			expect(tools(context)).toEqual(["read", "bash", "grep", "find", "ls", "readsubagent"]);
@@ -7049,12 +7085,13 @@ describe("built-in subagents", () => {
 		if (!scout) throw new Error("Missing scout request");
 		expect(tools(scout)).toEqual(["read", "grep", "find", "ls", "codemode"]);
 		const recorded = run.session.sessionManager.getEntries().filter((entry) => entry.type === "usage");
-		expect(recorded.filter(({ model }) => model === "vetter")).toHaveLength(3);
+		expect(recorded.filter(({ model }) => model === "vetter")).toHaveLength(4);
 		expect(recorded.filter(({ model }) => model === "scout")).toMatchObject([
 			{ kind: "subagent", note: "readsubagent", usage: { output: 3 } },
 		]);
 		expect(result.details).toMatchObject({
-			lenses: Array.from({ length: 3 }, () => ({
+			lenses: labels.map((label) => ({
+				label,
 				status: "completed",
 				model: `${harness.getModel().provider}/vetter`,
 				usage: { turns: expect.any(Number) },
@@ -7072,10 +7109,39 @@ describe("built-in subagents", () => {
 		);
 		card.updateResult(result);
 		const output = stripAnsi(card.render(120).join("\n"));
-		expect(output).toContain("Research / grounding completed · faux/vetter");
-		expect(output).toContain("Feasibility against the live tree completed · faux/vetter");
-		expect(output).toContain("Consistency / severity completed · faux/vetter");
-		expect(output).toContain("tokens (all lenses): 4 turns");
+		for (const label of labels) expect(output).toContain(`${label} completed · faux/vetter`);
+		expect(output).toContain("tokens (all lenses): 5 turns");
+	});
+
+	test.each([512, 150_000])("caps each Markdown body independently for maxReportChars=%i", async (maxReportChars) => {
+		const run = await start();
+		let structured: unknown;
+		run.session.subscribe((event) => {
+			if (event.type === "tool_execution_end" && event.toolName === "vettingagents")
+				structured = event.result.structuredContent;
+		});
+		const evidence = "x".repeat(110_000);
+		const review = { verdict: "Verified", findings: [], verificationGaps: [evidence] };
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("vettingagents", { task: "Verify", maxReportChars })], {
+				stopReason: "toolUse",
+			}),
+			...Array.from(
+				{ length: 4 },
+				() => (context: TranscriptContext) =>
+					fauxAssistantMessage(task(context).includes("Research / grounding") ? evidence : JSON.stringify(review)),
+			),
+			fauxAssistantMessage("Vetting incomplete"),
+		]);
+		await run.session.prompt("Check per-lens limits");
+		const bodies = vettingBodies(contentText(getToolResult(run, "vettingagents").content));
+		expect(bodies.map((body) => body.length)).toEqual(Array(4).fill(Math.min(maxReportChars, 100_000)));
+		expect(structured).toMatchObject({
+			lenses: [
+				{ status: "invalid_report", reason: expect.stringContaining("x".repeat(40_000)) },
+				...Array(3).fill({ status: "completed", review }),
+			],
+		});
 	});
 
 	test("managed cancelled vetting preserves finished lens findings and marks the interrupted lens", async () => {
@@ -7106,6 +7172,7 @@ describe("built-in subagents", () => {
 			review,
 			review,
 			review,
+			review,
 			fauxAssistantMessage("Interrupted"),
 		]);
 		const turn = run.session.prompt("Vet");
@@ -7120,7 +7187,10 @@ describe("built-in subagents", () => {
 		expect(manager.list()).toMatchObject([{ state: "cancelled", activeChildren: 0 }]);
 		expect(getToolResult(run, "vettingagents").isError).toBe(true);
 		const finished = { status: "completed", review: { findings: [{ citation: "config.ts:12" }] } };
-		expect(structured).toMatchObject({ complete: false, lenses: [{ status: "aborted" }, finished, finished] });
+		expect(structured).toMatchObject({
+			complete: false,
+			lenses: [{ status: "aborted" }, finished, finished, finished],
+		});
 	});
 
 	test("returns other lenses' evidence and an error when one lens fails", async () => {
@@ -7151,16 +7221,17 @@ describe("built-in subagents", () => {
 			review,
 			review,
 			review,
+			review,
 			fauxAssistantMessage("Vetting incomplete"),
 		]);
-		await run.session.prompt("Call all three lenses");
+		await run.session.prompt("Call all four lenses");
 		const result = getToolResult(run, "vettingagents");
 		expect(result.isError).toBe(true);
 		expect(structured).toMatchObject({
 			complete: false,
 			lenses: [
 				{ status: "failed" },
-				...Array.from({ length: 2 }, () => ({
+				...Array.from({ length: 3 }, () => ({
 					status: "completed",
 					review: {
 						findings: [{ severity: "blocker", citation: "config.ts:12" }],
@@ -7170,9 +7241,9 @@ describe("built-in subagents", () => {
 			],
 		});
 		expect(contentText(result.content)).toContain("Model rejected this review");
-		expect(contentText(result.content).match(/Verified Assigned lens:/g)).toHaveLength(2);
+		expect(contentText(result.content).match(/Verified Assigned lens:/g)).toHaveLength(3);
 		expect(result.details).toMatchObject({
-			lenses: [{ status: "failed" }, { status: "completed" }, { status: "completed" }],
+			lenses: [{ status: "failed" }, { status: "completed" }, { status: "completed" }, { status: "completed" }],
 		});
 	});
 
@@ -7186,7 +7257,7 @@ describe("built-in subagents", () => {
 		const code = `const v = await tools.vettingagents({task: 'verify'}); const c = await tools.visual_critic(${JSON.stringify(params)}); return {complete: v.complete, lens: v.lenses[0].status, note: v.lenses[0].reason, blind: c.blind, verdict: c.review.verdict};`;
 		run.setResponses([
 			fauxAssistantMessage([fauxToolCall("codemode", { code })], { stopReason: "toolUse" }),
-			...Array.from({ length: 3 }, () => fauxAssistantMessage("Substantive but malformed review")),
+			...Array.from({ length: 4 }, () => fauxAssistantMessage("Substantive but malformed review")),
 			fauxAssistantMessage("Missing reference"),
 			fauxAssistantMessage("Reviews incomplete"),
 		]);

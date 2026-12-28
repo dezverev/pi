@@ -55,7 +55,7 @@ Use `/settings` for saved defaults. Switching a role on or off here changes its 
 | `/tasks cancel <id>` | Request cancellation without stopping siblings. Wait for cleanup; edits are not rolled back. |
 | `/readsubagent [on\|off\|toggle\|status]` | Control the non-debug scout |
 | `/readsubagent rust [on\|off\|status]` | Manage Rust symbol access for this checkout. Enabling it starts rust-analyzer. |
-| `/vettingagents [on\|off\|toggle\|status]` | Control the three-lens reviewer |
+| `/vettingagents [on\|off\|toggle\|status]` | Control the four-lens reviewer |
 | `/implementationsubagent [on\|off\|toggle\|status\|config]` | Control the implementation worker or show its profile configuration |
 | `/implementation-mode [on\|off\|toggle\|status]` | Toggle the implementation worker on the current session branch |
 | `/debuggersubagent [on\|off\|toggle\|status]` | Control the diagnostic specialist |

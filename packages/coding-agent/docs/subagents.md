@@ -5,14 +5,18 @@ Pi has five built-in specialists, an optional [sidetask](#sidetask), and opt-in 
 | Tool | Use it for | Default child tools |
 |---|---|---|
 | `readsubagent` | Initial source orientation before broad reads, a focused read plan, or a cited factual answer about code, config, or docs. This includes finding relevant files at the start of a bug fix. Do not use the scout for diagnosis or judgment. | `read`, `grep`, `find`, `ls`, `codemode` |
-| `vettingagents` | Independent grounding, live-tree feasibility, and consistency/severity reviews of a plan, document, or completed change. Each lens verifies its own evidence. | `read`, `grep`, `find`, `ls`, `bash`, `readsubagent` |
+| `vettingagents` | Independent grounding, live-tree feasibility, consistency/severity, and architecture/maintainability reviews of a plan, document, or completed change. Each lens verifies its own evidence. | `read`, `grep`, `find`, `ls`, `bash`, `readsubagent` |
 | `implementationsubagent` | Implement one already-designed, independently vettable piece. It can edit code and tests and must maintain a progress ledger. | `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`, `readsubagent` |
 | `debuggersubagent` | Investigate one substantial unexplained failure, cite the evidence, and recommend a fix without applying it. | `read`, `bash`, `grep`, `find`, `ls`, `readsubagent` |
 | `visual-critic` | A cold review of rendered captures against positive references. | No tools; images are attached directly |
 
 The default parent prompt tells Pi to call these tools when the task calls for them; the user does not have to name them. For unfamiliar code, start by asking the scout where the subsystem lives and which exact slices to read. Do not ask it what caused the bug or send it diagnostic evidence. Use independent vetting for consequential work, and visual review when the project requires a blind review of rendered changes. These rules do not force every request through every tool.
 
-Vetting runs three sessions in parallel. Use one full pass and at most one narrow follow-up for blockers after substantial fixes. Leave `maxReportChars` unset unless you need a smaller report: the default is 100,000 characters combined, up to 32,767 per lens. On truncation, verdicts, blockers, and major findings take priority. If a lens fails, the other reports are still returned and the aggregate is marked incomplete. The reviewer's read-only shell policy is an instruction, not a sandbox.
+Vetting runs four sessions in parallel. Use one full pass and at most one narrow follow-up for blockers after substantial fixes. Even a small change merits review if it gives a monolith another responsibility or couples previously independent systems.
+
+The **architecture and maintainability** reviewer traces a likely extension through the proposed design or actual code. For example, would adding a render pass require editing simulation logic? A large file is a reason to inspect ownership, not a failure by itself. Findings should cite the coupling, explain what it costs to change or test, and propose the smallest fix and a way to verify it. The reviewer stays read-only. The main agent should resolve confirmed in-scope blockers and major findings before accepting implementation work, even if tests pass.
+
+Each reviewer gets **100,000 Markdown characters** independently, up to 400,000 across the four reports plus headings. Set `maxReportChars` to lower the limit for each reviewer. A long report never reduces another reviewer's space. Each report prioritizes verdicts, blockers and major findings when truncated. Background tasks still have a separate 960 KiB storage limit for the serialized result, including structured data. If a lens fails, the other reports are still returned and the aggregate is marked incomplete. The reviewer's read-only shell policy is an instruction, not a sandbox.
 
 ## Delegate an implementation piece
 
@@ -100,7 +104,7 @@ The child can run bounded local checks, which may produce disposable test or bui
 
 Start from an idle session with `/goal Add CSV export and test empty input` or `/goal @docs/export design.md`. The file path is relative to the session's working directory unless absolute. Pi reads the text once; editing the design later does not change the goal for that run.
 
-The current session does the work. When it would otherwise stop, Pi starts one fresh `goalanalyzer` to check the requested outcome. It works in both execution modes, even with `vettingagents` disabled. Ordinary three-way vetting remains a separate review tool.
+The current session does the work. When it would otherwise stop, Pi starts one fresh `goalanalyzer` to check the requested outcome. It works in both execution modes, even with `vettingagents` disabled. The four vetting reviewers run separately from goal checks.
 
 - **Done:** The analyzer explains what evidence shows the result is ready to hand over. The worker's answer stays the final answer. Optional polish and the user's later acceptance are not requirements.
 - **Continue:** The analyzer identifies a missing requirement and gives the same worker one concrete action with an observable success condition. For example, if a CSV export works but empty input is untested, the next step might be to add and run an empty-input regression test.
@@ -118,7 +122,7 @@ The analyzer receives the goal, scoped progress, latest answer, recent attempts,
 
 By default (`legacy`), Pi calls each specialist directly. To limit concurrent work, choose **Subagent execution mode** in `/settings` or enter `/subagents mode managed`, then run `/reload`. Calling a specialist by name still returns its result in the foreground. The same five tools, model settings and exclusions apply.
 
-In managed mode, **Max concurrent subagent tasks** in `/settings` limits top-level invocations per session (1–16, default 3), not model connections. A vetting call uses one slot for all three parallel reviewers, and nested workers share their parent's slot. Up to 32 calls can wait for up to five minutes. The earliest runnable job starts first. An independent reader can pass a writer waiting for a resource, but a later conflicting job cannot. Implementation work requires immediate capacity and the process-wide implementation lock; it never queues.
+In managed mode, **Max concurrent subagent tasks** in `/settings` limits top-level invocations per session (1–16, default 3), not model connections. A vetting call uses one slot for all four parallel reviewers, and nested workers share their parent's slot. Up to 32 calls can wait for up to five minutes. The earliest runnable job starts first. An independent reader can pass a writer waiting for a resource, but a later conflicting job cannot. Implementation work requires immediate capacity and the process-wide implementation lock; it never queues.
 
 `/subagents mode` or `/subagents mode status` shows the effective and saved settings without calling a model. If an extension owns `/subagents`, legacy mode runs the extension; use `/settings` instead. Changes are saved in the parent agent directory, not the project, and apply together on successful `/reload` or startup. Wait for active work to finish or cancel it and wait for cleanup before changing settings or reloading.
 
@@ -423,7 +427,7 @@ Review `.zzpi` model selections in unfamiliar checkouts: they can select a diffe
 
 Use `/<tool> thinking` to pick a role's default thinking level, `/<tool> thinking high` to set it directly, or `/<tool> thinking default` to clear it. This changes only `defaultThinkingLevel` in that role's profile and takes effect on the next call. A per-model override in that profile still takes precedence, and Pi clamps the requested level to what the selected model supports.
 
-Each role has its own global agent directory: `~/.pi/agent/subagents/<tool>/` (under `PI_CODING_AGENT_DIR` when set). The `globalmodel` picker saves `defaultProvider` and `defaultModel` there. All three vetting lenses use the `vettingagents` profile; a nested scout still uses the `readsubagent` profile. `/implementationsubagent config` shows the implementation profile path, configured model and scope (or `automatic`), and thinking default. If migrating custom model or prompt settings from the zz-plug, set them in this profile; Pi does not load the legacy JSONC config.
+Each role has its own global agent directory: `~/.pi/agent/subagents/<tool>/` (under `PI_CODING_AGENT_DIR` when set). The `globalmodel` picker saves `defaultProvider` and `defaultModel` there. All four vetting lenses use the `vettingagents` profile; a nested scout still uses the `readsubagent` profile. `/implementationsubagent config` shows the implementation profile path, configured model and scope (or `automatic`), and thinking default. If migrating custom model or prompt settings from the zz-plug, set them in this profile; Pi does not load the legacy JSONC config.
 
 For the five specialists only, use normal Pi configuration files in the role directory:
 
