@@ -1,5 +1,5 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import type { ReadonlyFooterDataProvider } from "../src/core/footer-data-provider.ts";
 import { FooterComponent, formatCwdForFooter } from "../src/modes/interactive/components/footer.ts";
@@ -208,6 +208,46 @@ describe("FooterComponent width handling", () => {
 
 		const statsLine = stripAnsi(footer.render(120)[1]);
 		expect(statsLine).toContain("$1.250");
+	});
+
+	it("refreshes cached context only when the effective override changes at the same leaf", () => {
+		const base = createSession({ sessionName: "" });
+		const session = Object.assign(base, {
+			model: base.state.model,
+			autoCompactionEnabled: true,
+			compactContext: undefined as number | undefined,
+		});
+		const getEntries = vi.spyOn(session.sessionManager, "getEntries");
+		const getContextUsage = vi.spyOn(session, "getContextUsage").mockImplementation(() => {
+			const tokens = 100_000;
+			const contextWindow =
+				session.autoCompactionEnabled && session.compactContext ? session.compactContext + 16_384 : 200_000;
+			return { tokens, contextWindow, percent: (tokens / contextWindow) * 100 };
+		});
+		const footer = new FooterComponent(session, createFooterData(1));
+		const expectContext = (display: string, scans: number) => {
+			const statsLine = stripAnsi(footer.render(120)[1]);
+			expect(statsLine).toContain(display);
+			expect(stripAnsi(footer.render(120)[1])).toBe(statsLine);
+			expect(getContextUsage).toHaveBeenCalledTimes(scans);
+			expect(getEntries).toHaveBeenCalledTimes(scans);
+		};
+
+		expectContext("50.0%/200k (auto)", 1);
+		session.compactContext = 400_000 - 16_384;
+		expectContext("25.0%/400k (auto)", 2);
+		session.compactContext = 500_000 - 16_384;
+		expectContext("20.0%/500k (auto)", 3);
+		session.autoCompactionEnabled = false;
+		footer.setAutoCompactEnabled(false);
+		expectContext("50.0%/200k", 4);
+		session.compactContext = 400_000 - 16_384;
+		expectContext("50.0%/200k", 4);
+		session.autoCompactionEnabled = true;
+		footer.setAutoCompactEnabled(true);
+		expectContext("25.0%/400k (auto)", 5);
+		session.compactContext = undefined;
+		expectContext("50.0%/200k (auto)", 6);
 	});
 
 	it("updates cached usage totals after an entry is appended", () => {

@@ -50,6 +50,7 @@ interface SessionStats {
 	leafId: string | null;
 	entryCount: number;
 	limitsModel: unknown;
+	effectiveCompactContext: number | undefined;
 	usageTotals: UsageTotals;
 	latestCacheHitRate: number | undefined;
 	contextUsage: ContextUsage | undefined;
@@ -96,8 +97,8 @@ export class FooterComponent implements Component {
 
 	/**
 	 * Usage totals and context usage scan the whole session, and the footer renders on every frame.
-	 * Entries are append-only and every append moves the leaf, so the results only change with the
-	 * session, leaf, entry count, or the model whose context window applies.
+	 * Entries are append-only and every append moves the leaf. The model or effective compaction
+	 * override can change the context window without appending an entry.
 	 */
 	private getSessionStats(): SessionStats {
 		const sessionManager = this.session.sessionManager;
@@ -105,6 +106,7 @@ export class FooterComponent implements Component {
 		const sessionId = sessionManager.getSessionId();
 		const leafId = sessionManager.getLeafId();
 		const limitsModel = this.session.routedModel?.model ?? this.session.model;
+		const effectiveCompactContext = this.session.autoCompactionEnabled ? this.session.compactContext : undefined;
 		const cached = this.sessionStats;
 		if (
 			cached &&
@@ -112,7 +114,8 @@ export class FooterComponent implements Component {
 			cached.sessionId === sessionId &&
 			cached.leafId === leafId &&
 			cached.entryCount === entryCount &&
-			cached.limitsModel === limitsModel
+			cached.limitsModel === limitsModel &&
+			cached.effectiveCompactContext === effectiveCompactContext
 		) {
 			return cached;
 		}
@@ -147,6 +150,7 @@ export class FooterComponent implements Component {
 			leafId,
 			entryCount,
 			limitsModel,
+			effectiveCompactContext,
 			usageTotals,
 			latestCacheHitRate,
 			contextUsage,

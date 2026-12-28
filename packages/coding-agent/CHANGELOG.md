@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Session auto-compaction threshold](docs/compaction.md#when-it-triggers):** Run `/compactcontext 500000` to compact above 500,000 tokens for the selected model in this session. Use `/compactcontext default` to restore the normal threshold. Longer contexts may cost more and are subject to provider limits.
+
 ## [1.12.12] - 2026-12-28
 
 ### Fixed

@@ -225,6 +225,88 @@ describe("AgentSession virtual models", () => {
 		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
 	});
 
+	it("uses the virtual selection's trigger and reserve for physical requests and summaries", async () => {
+		const { harness, reasons } = await createRoutedHarness(defaultRoute, {
+			settings: {
+				compaction: {
+					keepRecentTokens: 1,
+					reserveTokens: 0,
+					modelOverrides: { "router/auto": { reserveTokens: 2000 } },
+				},
+			},
+		});
+		const { session } = harness;
+		session.setCompactContext(60_000);
+		const requests: string[] = [];
+		const reply: FauxResponseStep = (_context, _options, _state, model) => {
+			requests.push(`${model.id}:${model.contextWindow}`);
+			return fauxAssistantMessage("answer");
+		};
+		harness.setResponses([reply, reply, reply, reply]);
+		await session.prompt("x".repeat(8000));
+		session.setThinkingLevel("low");
+		await session.prompt("next");
+		expect(harness.eventsOfType("compaction_start")).toHaveLength(0);
+		expect(session.getContextUsage()?.contextWindow).toBe(62_000);
+		expect(session.routedModel?.model.contextWindow).toBe(1000);
+		await session.compact();
+		expect(reasons()).toEqual(["user", "user", "direct"]);
+		expect(requests).toEqual(["large:62000", "small:62000", "large:62000", "large:62000"]);
+		await session.setModel(harness.getModel("small")!);
+		expect(session.compactContext).toBeUndefined();
+		expect(session.getContextUsage()?.contextWindow).toBe(1000);
+	});
+
+	it.each([false, true])("sizes a serialized summary on a wider direct route (reset: %s)", async (reset) => {
+		const { harness } = await createRoutedHarness(defaultRoute, {
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+		});
+		const { session } = harness;
+		session.setThinkingLevel("low");
+		session.setCompactContext(49_000);
+		const windows: number[] = [];
+		const summary: FauxResponseStep = (_context, _options, _state, model) => {
+			windows.push(model.contextWindow);
+			return fauxAssistantMessage("summary");
+		};
+		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second"), summary, summary]);
+		await session.prompt("x".repeat(155_000));
+		await session.prompt("second");
+		expect(session.routedModel?.model.id).toBe("small");
+		if (reset) session.setCompactContext(undefined);
+		await session.compact();
+		// The serialized history needs headroom beyond the 50k summary route; the short prefix does not.
+		expect(Math.max(...windows)).toBeGreaterThan(50_000);
+		expect(Math.min(...windows)).toBe(50_000);
+	});
+
+	it.each(["physical", "virtual"])("checks an early %s trigger before the next request", async (selection) => {
+		const { harness } = await createRoutedHarness(defaultRoute, {
+			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+			extensionFactories: [
+				(pi) => {
+					pi.on("session_before_compact", ({ preparation: { firstKeptEntryId, tokensBefore } }) => ({
+						compaction: { summary: "compacted", firstKeptEntryId, tokensBefore },
+					}));
+				},
+			],
+		});
+		if (selection === "physical") await harness.session.setModel(harness.getModel("large")!);
+		harness.session.setCompactContext(5000);
+		let beforeNextRequest = false;
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("echo", { text: "hi" }), { stopReason: "toolUse" }),
+			() => {
+				beforeNextRequest = harness.eventsOfType("compaction_end").length === 1;
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await harness.session.prompt("x".repeat(24_000));
+		expect(beforeNextRequest).toBe(true);
+		expect(harness.eventsOfType("compaction_start").map((event) => event.reason)).toEqual(["threshold"]);
+		expect(harness.session.getContextUsage()?.contextWindow).toBe(50_000);
+	});
+
 	it("compacts before a request routed to a model with a smaller window", async () => {
 		const { harness, dispatched } = await createRoutedHarness(defaultRoute, {
 			settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },

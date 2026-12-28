@@ -66,6 +66,7 @@ import {
 	resetApiProviders,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
+import { estimateContextTokens as estimateTranscriptTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { getAgentDir } from "../config.ts";
 import {
 	bindInheritedSource,
@@ -512,6 +513,15 @@ export interface SessionStats {
 interface ToolDefinitionEntry {
 	definition: ToolDefinition;
 	sourceInfo: SourceInfo;
+}
+
+interface SummaryBudget {
+	active: number;
+	allowance: number;
+}
+
+function compactContextKey(model: Model<string>): string {
+	return JSON.stringify([model.provider, model.id]);
 }
 
 function estimateMessagesTokens(messages: AgentMessage[]): number {
@@ -1055,6 +1065,9 @@ export class AgentSession {
 	private _pendingCustomMessages: CustomMessage[] = [];
 
 	// Compaction state
+	private readonly _compactContexts = new Map<string, number>();
+	private readonly _pendingSummaryWindows = new Map<string, number>();
+	private readonly _sdkRequests = new WeakMap<AbortSignal, { model: Model<string>; selection: Model<string> }>();
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
@@ -2007,11 +2020,13 @@ export class AgentSession {
 
 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
 	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
-		if (model.contextWindow <= 0) return false;
+		const trigger = this.compactContext;
+		if (model.contextWindow <= 0 && trigger === undefined) return false;
 		return shouldCompact(
 			estimateProjectedContextTokens(projection, this.sessionManager.getBranch()).tokens,
 			model.contextWindow,
 			this.settingsManager.getCompactionSettings(this.model),
+			trigger,
 		);
 	}
 
@@ -2099,9 +2114,20 @@ export class AgentSession {
 				return { previous, context: explaining ? { ...context, tools: [] } : context, projection };
 			};
 			let { previous, context, projection } = await prepare();
-			const model = previous?.model ?? this.agent.state.model;
+			const selection = this.agent.state.model;
+			const model = previous?.model ?? selection;
 			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
+			const projectModel = (physical: Model<string>) => {
+				if (runtimeStreamFunctions.get(this.agent.streamFunction) !== this._modelRuntime)
+					return this._requestModel(physical, selection);
+				// SDK authority checks need the original model. Keep the selection that chose this route
+				// even if a context hook switches models before the SDK stream starts.
+				if (signal) this._sdkRequests.set(signal, { model: physical, selection });
+				return physical;
+			};
+			if (!isVirtualModel(model)) {
+				return { ...previous, context, model: projectModel(model), thinkingLevel };
+			}
 
 			// The selection stays in agent state; only this request uses the routed model. A routing
 			// failure rejects, which ends the run with an error response. Only messages the user wrote
@@ -2129,7 +2155,12 @@ export class AgentSession {
 				await this._runAutoCompaction("threshold", false);
 				({ previous, context } = await prepare());
 			}
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
+			return {
+				...previous,
+				context,
+				model: projectModel(route.model),
+				thinkingLevel: route.thinkingLevel,
+			};
 		};
 	}
 
@@ -6164,16 +6195,97 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
+	/** Absolute auto-compaction trigger for the selected model in this session. */
+	get compactContext(): number | undefined {
+		const model = this.model;
+		return model && this._compactContexts.get(compactContextKey(model));
+	}
+
+	setCompactContext(tokens: number | undefined): void {
+		const model = this.model;
+		if (!model) throw new Error(formatNoModelSelectedMessage());
+		const key = compactContextKey(model);
+		const next = tokens === undefined ? 0 : this._compactContextBudget(model, tokens);
+		// Remember the previous budget even when auto-compaction is temporarily disabled. Only the
+		// serialized summary can tell us whether the previous history still needs the extra room.
+		const trigger = this._compactContexts.get(key);
+		if (trigger !== undefined) {
+			const previous = this._compactContextBudget(model, trigger);
+			if (previous > next && previous > (this._limitsModel()?.contextWindow ?? model.contextWindow)) {
+				this._pendingSummaryWindows.set(key, Math.max(previous, this._pendingSummaryWindows.get(key) ?? 0));
+			}
+		}
+		if (tokens === undefined) this._compactContexts.delete(key);
+		else this._compactContexts.set(key, tokens);
+	}
+
+	private _compactContextBudget(selection: Model<string>, tokens: number): number {
+		const budget = tokens + this.settingsManager.getCompactionReserveTokens(selection);
+		if (!Number.isSafeInteger(tokens) || tokens <= 0 || !Number.isSafeInteger(budget)) {
+			throw new Error("Expected a positive integer token count that is safe including the compaction reserve.");
+		}
+		return budget;
+	}
+
+	/** The selection owns the trigger and reserve, but each physical route retains its full window. */
+	private _effectiveContextWindow(model: Model<string> | undefined, selection = this.model): number {
+		const window = model?.contextWindow ?? 0;
+		if (!selection) return window;
+		const trigger = this._compactContexts.get(compactContextKey(selection));
+		if (trigger === undefined || !this.autoCompactionEnabled) return window;
+		return Math.max(window, this._compactContextBudget(selection, trigger));
+	}
+
+	/** @internal Only the SDK stream for this projected request may use its selection's budget. */
+	takeRequestContextWindow(model: Model<string>, signal: AbortSignal | undefined): number | undefined {
+		if (!signal) return;
+		const request = this._sdkRequests.get(signal);
+		this._sdkRequests.delete(signal);
+		if (request?.model === model) return this._effectiveContextWindow(model, request.selection);
+	}
+
+	private _requestModel(model: Model<string>, selection: Model<string>): Model<string> {
+		const contextWindow = this._effectiveContextWindow(model, selection);
+		return contextWindow > model.contextWindow ? { ...model, contextWindow } : model;
+	}
+
+	/** Capture before hooks and auth; the physical summary route is not known yet. */
+	private _summaryBudget(model: Model<string>): SummaryBudget | undefined {
+		if (!this.autoCompactionEnabled) return;
+		const active = this._effectiveContextWindow(undefined, model);
+		const pending = this._pendingSummaryWindows.get(compactContextKey(model)) ?? 0;
+		if (!active && !pending) return;
+		const base = this._limitsModel()?.contextWindow ?? model.contextWindow;
+		return { active, allowance: Math.max(pending, active > base ? active : 0) };
+	}
+
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
 	private async _runDefaultCompaction(
 		preparation: CompactionPreparation,
 		model: Model<any>,
+		budget: SummaryBudget | undefined,
 		customInstructions: string | undefined,
 		signal: AbortSignal,
 		reason: "manual" | "threshold" | "overflow",
 	): Promise<CompactionResult> {
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		const request = await this._getSummarizationRequestAuth(model, signal);
+		const stream = this.agent.streamFunction;
+		const summaryStream: StreamFn = (physical, context, options) => {
+			if (!budget || (!budget.allowance && budget.active <= physical.contextWindow))
+				return stream(physical, context, options);
+			// Serialization loses provider usage. Size each final transcript for the adapter's fresh
+			// estimate plus its fixed safety margin (clampMaxTokensToContext) and room for output.
+			const reserve = Math.max(SETTINGS_DEFAULTS.compaction.reserveTokens, preparation.settings.reserveTokens);
+			const required = estimateTranscriptTokens(context).tokens + 4096 + reserve;
+			const allowance = required > physical.contextWindow ? budget.allowance : 0;
+			const contextWindow = Math.max(budget.active, required, allowance);
+			return stream(
+				contextWindow > physical.contextWindow ? { ...physical, contextWindow } : physical,
+				context,
+				options,
+			);
+		};
 		return compact(
 			preparation,
 			request.model,
@@ -6182,7 +6294,7 @@ export class AgentSession {
 			customInstructions,
 			signal,
 			request.thinkingLevel,
-			this.agent.streamFunction,
+			summaryStream,
 			request.env,
 			this.settingsManager.getRetrySettings(),
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
@@ -6215,12 +6327,13 @@ export class AgentSession {
 		await this.abort();
 		this._assertNoManualSidetask();
 		this._compactionAbortController = new AbortController();
-		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
 		let cancelledByExtension = false;
 
 		try {
 			const model = this.model;
+			const summaryBudget = model ? this._summaryBudget(model) : undefined;
+			this._emit({ type: "compaction_start", reason: "manual" });
 			if (!model) {
 				throw new Error(formatNoModelSelectedMessage());
 			}
@@ -6280,6 +6393,7 @@ export class AgentSession {
 				const result = await this._runDefaultCompaction(
 					preparation,
 					model,
+					summaryBudget,
 					customInstructions,
 					this._compactionAbortController.signal,
 					"manual",
@@ -6296,6 +6410,7 @@ export class AgentSession {
 			}
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			this._pendingSummaryWindows.delete(compactContextKey(model));
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
@@ -6410,7 +6525,7 @@ export class AgentSession {
 		// physical model that produced the message supplies the limits.
 		const messageModel = this._modelForMessage(assistantMessage);
 		const sameModel = messageModel !== undefined;
-		const contextWindow = (messageModel ?? this.model)?.contextWindow ?? 0;
+		const contextWindow = this._effectiveContextWindow(messageModel ?? this.model);
 
 		// Skip compaction checks if this assistant message is older than the latest
 		// compaction boundary. This prevents a stale pre-compaction usage/error
@@ -6526,7 +6641,7 @@ export class AgentSession {
 		} else {
 			contextTokens = directContextTokens;
 		}
-		if (shouldCompact(contextTokens, contextWindow, settings)) {
+		if (shouldCompact(contextTokens, contextWindow, settings, this.compactContext)) {
 			return await this._runAutoCompaction("threshold", false);
 		}
 		return false;
@@ -6561,6 +6676,7 @@ export class AgentSession {
 				return false;
 			}
 
+			const summaryBudget = this._summaryBudget(model);
 			abortController = new AbortController();
 			this._autoCompactionAbortController = abortController;
 			started = true;
@@ -6610,6 +6726,7 @@ export class AgentSession {
 				const compactResult = await this._runDefaultCompaction(
 					preparation,
 					model,
+					summaryBudget,
 					undefined,
 					abortController.signal,
 					reason,
@@ -6623,6 +6740,7 @@ export class AgentSession {
 			abortController.signal.throwIfAborted();
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			this._pendingSummaryWindows.delete(compactContextKey(model));
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
@@ -7748,7 +7866,9 @@ export class AgentSession {
 	 */
 	private _isRetryableError(message: AssistantMessage): boolean {
 		// Context overflow is handled by compaction, not retry.
-		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)) return false;
+		if (isContextOverflow(message, this._effectiveContextWindow(this._modelForMessage(message) ?? this.model))) {
+			return false;
+		}
 		return isRetryableAssistantError(message);
 	}
 
@@ -8317,7 +8437,7 @@ export class AgentSession {
 		const model = this._limitsModel();
 		if (!model) return undefined;
 
-		const contextWindow = model.contextWindow ?? 0;
+		const contextWindow = this._effectiveContextWindow(model);
 		if (contextWindow <= 0) return undefined;
 
 		// After compaction, the last assistant usage reflects pre-compaction context size.

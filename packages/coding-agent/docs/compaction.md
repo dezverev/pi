@@ -26,13 +26,19 @@ Both use closely related structured formats and track file operations cumulative
 
 ### When It Triggers
 
-Auto-compaction triggers when:
+By default, auto-compaction triggers when:
 
 ```
 contextTokens > contextWindow - reserveTokens
 ```
 
-By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). It only decides when compaction starts. Summary requests use the model's output limit, reduced when needed so input and output fit the context window.
+`reserveTokens` defaults to 16384 (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). Summary requests use the model's output limit, reduced when needed so input and output fit the context window.
+
+In the terminal, `/compactcontext 500000` tells Pi to compact **above 500000 tokens** instead of subtracting the reserve from that number. `/compactcontext default` restores the formula above. The override applies only to the selected model in this running session, including all routes of a virtual model. It takes effect at the next check and does not turn on disabled auto-compaction.
+
+For example, on an OpenAI model listed at 272000 tokens, the default trigger is 255616. With `/compactcontext 500000`, the footer shows a 516k window: 500000 tokens plus the 16384-token reserve. Setting an earlier trigger never reduces the model's request window. Longer contexts can cost more, and the provider can still reject requests above its actual limit.
+
+Lowering or resetting a raised threshold changes the budget for normal requests immediately. If the existing conversation still needs the extra room, Pi can use it for the next built-in compaction summary.
 
 During a multi-turn agent run, Pi checks the canonical projected context after tools finish and their results are appended, before starting the next assistant response. If the threshold is crossed, Pi compacts during `prepareNextTurn`, then performs the existing catch-up steering poll before `turn_start`. It skips this between-turn check when the completed tool batch terminates the run and no queued message requires another response. Pi also checks before a new user prompt and performs final-attempt overflow recovery after the low-level run ends.
 

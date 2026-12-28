@@ -9,7 +9,7 @@ import {
 	normalizeContext,
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
@@ -183,6 +183,100 @@ describe("createAgentSession stream options", () => {
 			},
 		};
 	}
+
+	async function createContextSession(mode: "legacy" | "managed") {
+		const model = createModel("anthropic-messages");
+		const auth = AuthStorage.create(join(agentDir, "auth.json"));
+		const runtime = getModelRuntime(await createModelRegistry(auth, join(agentDir, "models.json")));
+		const dispatched: Model<Api>[] = [];
+		await runtime.initializeProviders(() => {
+			runtime.registerProvider(model.provider, {
+				api: model.api,
+				apiKey: "test-api-key",
+				baseUrl: model.baseUrl,
+				models: [{ ...model, headers: undefined }],
+				streamSimple: (requestModel) => {
+					dispatched.push(requestModel);
+					return createDoneStream(model.api);
+				},
+			});
+			for (const [provider, id] of [
+				["routing/test", "model"],
+				["routing", "test/model"],
+			]) {
+				runtime.registerVirtualModel({ provider, id, name: id, route: () => ({ model, thinkingLevel: "off" }) });
+			}
+		});
+		const physical = runtime.getPhysicalModel(model.provider, model.id)!;
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model: physical,
+			modelRuntime: runtime,
+			settingsManager: SettingsManager.inMemory({
+				subagentExecutionMode: mode,
+				subagentTasks: { sidetask: true },
+			}),
+			sessionManager: SessionManager.inMemory(cwd),
+		});
+		return { session, runtime, physical, dispatched };
+	}
+
+	it.each(["legacy", "managed"] as const)("raises only the provider window for %s SDK requests", async (mode) => {
+		const { session, runtime, physical, dispatched } = await createContextSession(mode);
+		const stream = vi.spyOn(runtime, "streamSimple");
+		const auth = vi.spyOn(runtime, "getAuth");
+		const guard = vi.fn();
+		runtime.guardWorkerRequests(guard);
+		try {
+			session.setCompactContext(500_000);
+			await session.prompt("test");
+			expect(session.model).toBe(physical);
+			expect(stream.mock.calls[0][0]).toBe(physical);
+			expect(!!stream.mock.calls[0][3]).toBe(mode === "managed");
+			expect(auth.mock.calls[0][0]).toBe(physical);
+			expect(guard.mock.calls[0][0]).toBe(physical);
+			expect(physical.contextWindow).toBe(128_000);
+			expect(dispatched).toEqual([{ ...physical, contextWindow: 516_384 }]);
+
+			const direct = await session.agent.streamFunction(physical, normalizeContext({ messages: [] }));
+			await direct.result();
+			expect(dispatched[1]).toBe(physical);
+			session.setCompactContext(undefined);
+			await session.prompt("reset");
+			expect(dispatched[2]).toBe(physical);
+		} finally {
+			await session.shutdown();
+		}
+	});
+
+	it("isolates virtual selections with the same slash-joined name on the same physical route", async () => {
+		const { session, runtime, physical, dispatched } = await createContextSession("managed");
+		const resolve = vi.spyOn(runtime, "resolveModel");
+		const stream = vi.spyOn(runtime, "streamSimple");
+		try {
+			const first = runtime.getModel("routing/test", "model")!;
+			await session.setModel(first);
+			session.setCompactContext(500_000);
+			await session.prompt("first");
+			// The extension catalog creates a fresh model on every lookup. Compare to this exact route.
+			const firstRoute = await resolve.mock.results[0].value;
+			expect(firstRoute.model).toEqual(physical);
+			expect(stream.mock.calls[0][0]).toBe(firstRoute.model);
+			expect(dispatched[0].contextWindow).toBe(516_384);
+			await session.setModel(runtime.getModel("routing", "test/model")!);
+			expect(session.compactContext).toBeUndefined();
+			await session.prompt("second");
+			const secondRoute = await resolve.mock.results[1].value;
+			expect(stream.mock.calls[1][0]).toBe(secondRoute.model);
+			expect(dispatched[1]).toBe(secondRoute.model);
+			session.setCompactContext(undefined);
+			await session.setModel(first);
+			expect(session.compactContext).toBe(500_000);
+		} finally {
+			await session.shutdown();
+		}
+	});
 
 	it("schedules cache warming after a completed session request", async () => {
 		const fixture = await createCacheWarmingSession();

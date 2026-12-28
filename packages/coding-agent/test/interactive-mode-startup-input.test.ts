@@ -1,5 +1,7 @@
+import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { describe, expect, it, vi } from "vitest";
+import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
 type SubmitContext = {
@@ -41,12 +43,15 @@ const controls = InteractiveMode.prototype as unknown as {
 	createBaseAutocompleteProvider(): AutocompleteProvider;
 	submitAgentsCommand(text: string): Promise<void>;
 	submitStreamingInput(text: string, behavior: "steer" | "followUp"): Promise<void>;
+	submitInitialInput(text: string, images?: ImageContent[]): Promise<void>;
 	submitPendingInput(text: string): Promise<void>;
 	isExtensionCommand(text: string): boolean;
 	queueCompactionMessage(text: string, mode: "steer" | "followUp"): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	rejectBusySubmission(text: string): boolean;
 	handleFollowUp(this: SubmitContext): Promise<void>;
+	handleCompactContextCommand(text: string): void;
+	handleCompactCommand(customInstructions?: string): Promise<void>;
 };
 
 function createSubmitContext(): SubmitContext {
@@ -217,6 +222,125 @@ describe("InteractiveMode /agents", () => {
 		expect(dormant.isExtensionCommand).toHaveBeenCalledWith(run);
 		expect(dormant.session.prompt).toHaveBeenCalledExactlyOnceWith(run);
 		expect(dormant.editor.addToHistory).toHaveBeenCalledWith(run);
+	});
+});
+
+describe("InteractiveMode /compactcontext", () => {
+	function setup() {
+		const context = Object.assign(createSubmitContext(), {
+			handleCompactContextCommand: controls.handleCompactContextCommand,
+			handleCompactCommand: controls.handleCompactCommand,
+			rejectBusySubmission: controls.rejectBusySubmission,
+			clearStatusIndicator: vi.fn(),
+			footer: { invalidate: vi.fn() },
+			settingsManager: { getCompactionReserveTokens: () => 16384 },
+			showStatus: vi.fn(),
+			showWarning: vi.fn(),
+			showError: vi.fn(),
+		});
+		const session = Object.assign(context.session, {
+			classifySubagentCommand: () => undefined,
+			model: { api: "faux", contextWindow: 272000 },
+			autoCompactionEnabled: true,
+			setCompactContext: vi.fn(),
+			compact: vi.fn(),
+		});
+		interactiveModePrototype.setupEditorSubmitHandler.call(context);
+		return { context, session };
+	}
+
+	it("registers the built-in command with its argument hint", () => {
+		expect(BUILTIN_SLASH_COMMANDS.filter(({ name }) => name === "compactcontext")).toMatchObject([
+			{ argumentHint: "<tokens|default>" },
+		]);
+	});
+
+	it("handles valid and malformed startup commands locally", async () => {
+		const { context, session } = setup();
+		await controls.submitInitialInput.call(context, "  /compactcontext 500000  ");
+		await controls.submitInitialInput.call(context, "/compactcontext default");
+		await controls.submitInitialInput.call(context, "/compactcontext 1 2");
+		expect(session.setCompactContext.mock.calls).toEqual([[500000], [undefined]]);
+		expect(context.showError).toHaveBeenCalledExactlyOnceWith("Usage: /compactcontext <tokens|default>");
+		expect(session.prompt).not.toHaveBeenCalled();
+		expect(session.compact).not.toHaveBeenCalled();
+	});
+
+	it("forwards unrelated startup input with its original whitespace and images", async () => {
+		const { context, session } = setup();
+		const text = "  /compactcontextual example  ";
+		const images: ImageContent[] = [{ type: "image", mimeType: "image/png", data: "AA==" }];
+		await controls.submitInitialInput.call(context, text, images);
+		expect(session.prompt).toHaveBeenCalledExactlyOnceWith(text, { images });
+		expect(session.setCompactContext).not.toHaveBeenCalled();
+	});
+
+	it("sets and resets the trigger locally, warning only for longer context", async () => {
+		const { context, session } = setup();
+		await context.defaultEditor.onSubmit?.("/compactcontext 500000");
+		expect(context.showStatus).toHaveBeenCalledWith(expect.stringContaining("500000 tokens"));
+		expect(context.showWarning).toHaveBeenCalledWith(expect.stringMatching(/charge more.*reject.*limits/i));
+		await context.defaultEditor.onSubmit?.("/compactcontext 255616");
+		await context.defaultEditor.onSubmit?.("/compactcontext default");
+		expect(session.setCompactContext.mock.calls).toEqual([[500000], [255616], [undefined]]);
+		expect(context.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("default"));
+		expect(context.showWarning).toHaveBeenCalledOnce();
+		expect(session.compact).not.toHaveBeenCalled();
+		expect(session.prompt).not.toHaveBeenCalled();
+		expect(context.pendingUserInputs).toEqual([]);
+	});
+
+	it("reports disabled auto-compaction and keeps busy follow-ups local", async () => {
+		const { context, session } = setup();
+		session.autoCompactionEnabled = false;
+		session.isStreaming = true;
+		Object.assign(context.editor, { getText: () => "/compactcontext\t500000" });
+		await controls.handleFollowUp.call(context);
+		expect(session.setCompactContext).toHaveBeenCalledExactlyOnceWith(500000);
+		expect(context.showStatus).toHaveBeenCalledWith(expect.stringMatching(/500000.*disabled/));
+		expect(session.prompt).not.toHaveBeenCalled();
+		expect(session.compact).not.toHaveBeenCalled();
+	});
+
+	it.each(["", "0", "-1", "1.5", "1e3", "0xff", "9007199254740992", "1 2", "default extra", "Default"])(
+		"shows usage without changing or forwarding invalid input: %s",
+		async (argument) => {
+			const { context, session } = setup();
+			await context.defaultEditor.onSubmit?.(`/compactcontext ${argument}`);
+			expect(context.showError).toHaveBeenCalledExactlyOnceWith("Usage: /compactcontext <tokens|default>");
+			expect(session.setCompactContext).not.toHaveBeenCalled();
+			expect(session.compact).not.toHaveBeenCalled();
+			expect(session.prompt).not.toHaveBeenCalled();
+			expect(context.pendingUserInputs).toEqual([]);
+		},
+	);
+
+	it("surfaces setter errors without confirming or forwarding the command", async () => {
+		const { context, session } = setup();
+		session.setCompactContext.mockImplementationOnce(() => {
+			throw new Error("Unsafe with reserve.");
+		});
+		await context.defaultEditor.onSubmit?.(`/compactcontext ${Number.MAX_SAFE_INTEGER}`);
+		expect(context.showError).toHaveBeenCalledWith(expect.stringMatching(/Unsafe with reserve.*Usage:/));
+		Object.assign(session, { model: undefined });
+		session.setCompactContext.mockImplementationOnce(() => {
+			throw new Error("No model selected.");
+		});
+		await context.defaultEditor.onSubmit?.("/compactcontext 500000");
+		expect(context.showError).toHaveBeenLastCalledWith("No model selected.");
+		expect(context.showStatus).not.toHaveBeenCalled();
+		expect(context.showWarning).not.toHaveBeenCalled();
+		expect(session.prompt).not.toHaveBeenCalled();
+		expect(session.compact).not.toHaveBeenCalled();
+		expect(context.pendingUserInputs).toEqual([]);
+	});
+
+	it("keeps manual compaction and its instructions separate", async () => {
+		const { context, session } = setup();
+		await context.defaultEditor.onSubmit?.("/compact");
+		await context.defaultEditor.onSubmit?.("/compact keep the plan");
+		expect(session.compact.mock.calls).toEqual([[undefined], ["keep the plan"]]);
+		expect(session.setCompactContext).not.toHaveBeenCalled();
 	});
 });
 

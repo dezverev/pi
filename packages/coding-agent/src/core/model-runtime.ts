@@ -1058,6 +1058,7 @@ export class ModelRuntime implements Models {
 		) => RequestSnapshot | undefined,
 		afterPrepare?: (model: Model<Api>, provider: Provider) => void,
 		learning?: LearningWire,
+		contextWindow?: number,
 	): AssistantMessageEventStream {
 		const transcript = normalizeContext(context);
 		const wire = options?.apiKey === undefined && !options?.env && !options?.fetch ? learning : undefined;
@@ -1118,8 +1119,13 @@ export class ModelRuntime implements Models {
 					(prepared.model.samplingParams ||
 						prepared.model.samplingParamsByThinkingLevel ||
 						request.samplingParams);
+				// Only the provider sees the raised window. Guards, provenance and learning use prepared.model.
+				const providerModel =
+					contextWindow !== undefined && contextWindow > prepared.model.contextWindow
+						? { ...prepared.model, contextWindow }
+						: prepared.model;
 				if ((!beforeSend && !wire) || request.fetch || unverifiedBody)
-					return prepared.provider.streamSimple(prepared.model, transcript, request);
+					return prepared.provider.streamSimple(providerModel, transcript, request);
 				const observe = (dispatch: Provider["streamSimple"]) => {
 					if (prepared.provider !== this.models.getProvider(prepared.model.provider)) return;
 					const snapshot = beforeSend?.(transcript.messages, request, dispatch);
@@ -1157,9 +1163,9 @@ export class ModelRuntime implements Models {
 				const physical = this.physicalProviders.get(entry);
 				const dispatch = physical ? physical.streamSimple : entry;
 				const composed = observedComposer(dispatch);
-				if (composed) return composed(prepared.model, transcript, request, observe);
+				if (composed) return composed(providerModel, transcript, request, observe);
 				observe(dispatch);
-				return Reflect.apply(dispatch, physical ?? prepared.provider, [prepared.model, transcript, request]);
+				return Reflect.apply(dispatch, physical ?? prepared.provider, [providerModel, transcript, request]);
 			},
 			undefined,
 			options?.signal,

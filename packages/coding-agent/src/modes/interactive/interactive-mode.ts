@@ -129,6 +129,7 @@ import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
+import { isVirtualModel } from "../../core/virtual-models.ts";
 import { addMcpServerConfig } from "../../extensions/mcp/config.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../../utils/clipboard.ts";
@@ -274,6 +275,8 @@ class BuiltInHeader extends ExpandableText {
 }
 
 type ExtensionDialogComponent = Component & { dispose?(): void };
+
+const COMPACT_CONTEXT_COMMAND = /^\/compactcontext(?:\s|$)/u;
 
 type CompactionQueuedMessage = {
 	text: string;
@@ -3488,6 +3491,8 @@ export class InteractiveMode {
 
 	private async submitInitialInput(text: string, images?: ImageContent[]): Promise<void> {
 		try {
+			const trimmed = text.trim();
+			if (COMPACT_CONTEXT_COMMAND.test(trimmed)) return this.handleCompactContextCommand(trimmed);
 			const command = this.session.classifySubagentCommand(text);
 			if (command === "tasks") this.openTasks(text);
 			else if (command === "workflow") {
@@ -3759,6 +3764,7 @@ export class InteractiveMode {
 				await this.handleClearCommand();
 				return;
 			}
+			if (COMPACT_CONTEXT_COMMAND.test(text)) return this.handleCompactContextCommand(text);
 			if (text === "/compact" || text.startsWith("/compact ")) {
 				const customInstructions = text.startsWith("/compact ") ? text.slice(9).trim() : undefined;
 				this.editor.setText("");
@@ -5067,6 +5073,7 @@ export class InteractiveMode {
 			return;
 		}
 		if (!text || this.rejectBusySubmission(text)) return;
+		if (COMPACT_CONTEXT_COMMAND.test(text)) return this.handleCompactContextCommand(text);
 
 		// Queue input during compaction (extension commands execute immediately)
 		if (this.session.isCompacting) {
@@ -7771,6 +7778,39 @@ export class InteractiveMode {
 
 		this.bashComponent = undefined;
 		this.ui.requestRender();
+	}
+
+	private handleCompactContextCommand(text: string): void {
+		this.editor.setText("");
+		const usage = "Usage: /compactcontext <tokens|default>";
+		const argument = text.slice("/compactcontext".length).trim();
+		const tokens = argument === "default" ? undefined : Number(argument);
+		if (tokens !== undefined && (!/^\d+$/u.test(argument) || !Number.isSafeInteger(tokens) || tokens <= 0)) {
+			this.showError(usage);
+			return;
+		}
+
+		const model = this.session.model;
+		let warn: boolean;
+		try {
+			// A virtual selection can route to a smaller window on the next turn.
+			warn =
+				tokens !== undefined &&
+				model !== undefined &&
+				(isVirtualModel(model) ||
+					tokens > model.contextWindow - this.settingsManager.getCompactionReserveTokens(model));
+			this.session.setCompactContext(tokens);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			this.showError(model ? `${message} ${usage}` : message);
+			return;
+		}
+
+		this.footer.invalidate();
+		const threshold = tokens === undefined ? "reset to default" : `${tokens} tokens`;
+		const disabled = this.session.autoCompactionEnabled ? "" : " (auto-compaction disabled)";
+		this.showStatus(`Auto-compaction threshold: ${threshold}${disabled}`);
+		if (warn) this.showWarning("Providers may charge more for long context or reject requests over their limits.");
 	}
 
 	private async handleCompactCommand(customInstructions?: string): Promise<void> {

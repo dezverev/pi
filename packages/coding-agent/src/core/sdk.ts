@@ -555,11 +555,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return transformProviderPayload(payload);
 			};
 			if (learning) dispatchOptions.onPayload = trackPayload;
-			const response = watch((signal) =>
+			const response = watch((requestSignal) =>
 				modelRuntime.streamSimple(
 					model,
 					context,
-					{ ...dispatchOptions, signal },
+					{ ...dispatchOptions, signal: requestSignal },
 					pending
 						? (messages, prepared, dispatch) => {
 								if (
@@ -576,6 +576,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						: undefined,
 					issue?.prepared,
 					learning,
+					options?.sessionId === sessionManager.getSessionId()
+						? session.takeRequestContextWindow(model, signal)
+						: undefined,
 				),
 			);
 			if (issue)
