@@ -11,6 +11,8 @@
 - Keep the same content in view when resizing a scrolled fullscreen transcript.
 - Rank fuzzy queries such as `opus55` and `55opus` by the model name and version together.
 
+## [1.13.2] - 2026-12-29
+
 ## [1.13.1] - 2026-12-28
 
 ## [1.13.0] - 2026-12-28

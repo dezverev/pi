@@ -7,7 +7,7 @@ import type {
 	ToolDefinition,
 } from "../src/core/extensions/types.ts";
 import { createCoopExtension } from "../src/extensions/zz-coop/index.ts";
-import { CoopError, CoopState } from "../src/extensions/zz-coop/state.ts";
+import { CoopError, CoopState, type Job } from "../src/extensions/zz-coop/state.ts";
 
 interface Notification {
 	text: string;
@@ -88,6 +88,10 @@ class SimulatedPi {
 		for (const handler of [...(this.hooks.get(eventName) ?? [])]) {
 			await handler(event, this.ctx);
 		}
+	}
+
+	hookCount(event: string): number {
+		return this.hooks.get(event)?.size ?? 0;
 	}
 
 	async command(args: string): Promise<void> {
@@ -280,8 +284,8 @@ async function until(check: () => boolean | Promise<boolean>, description = "zz-
 	throw new Error(`Timed out waiting for ${description}`);
 }
 
-async function jobStatus(host: SimulatedPi, jobId: string): Promise<{ status: string; result?: string }> {
-	return (await host.tool("get", { jobId })) as { status: string; result?: string };
+async function jobStatus(host: SimulatedPi, jobId: string): Promise<Job> {
+	return (await host.tool("get", { jobId })) as Job;
 }
 
 test("startup is idle, cleans stale tool activation, and keeps host-only controls closed", async () => {
@@ -441,6 +445,98 @@ test("idle host retries failed review and does not repeat handled worker replies
 		expect(prompt).toContain('"result":"private three"');
 	}
 	expect(await host.tool("report")).toEqual([]);
+});
+
+test("joined activity reaches jobs and get only for the held task via regular polls", async () => {
+	const poll = vi.spyOn(CoopState.prototype, "poll");
+	onTestFinished(() => poll.mockRestore());
+	const host = await simulated();
+	const release = Promise.withResolvers<void>();
+	const worker = await simulated({
+		runner: async () => {
+			await release.promise;
+			return "assigned answer";
+		},
+	});
+	const { member } = await startPair(host, worker);
+	worker.setAdmission(false);
+	const { id } = (await host.tool("delegate", { memberId: member.id, text: "held" })) as Job;
+	const get = () => jobStatus(host, id);
+	const assistant = { message: { role: "assistant", content: "private reasoning" } };
+	const first = { toolCallId: "private-id", toolName: "read", args: { path: "private/path" } };
+	const second = { toolCallId: "other", toolName: "private/path" };
+	try {
+		await until(async () => (await get()).status === "running");
+		const claim = await get();
+		await until(async () => (await get()).updatedAt > claim.updatedAt, "waiting heartbeat");
+		expect((await get()).progress).toEqual({
+			phase: "waiting",
+			turns: 0,
+			toolCalls: 0,
+			activeTools: 0,
+			events: 0,
+			lastActivityAt: claim.progress?.lastActivityAt,
+		});
+		worker.setAdmission(true);
+		await until(async () => (await get()).progress?.phase === "model", "task marker");
+		const model = await get();
+		expect(model.progress).toMatchObject({ turns: 0, events: 1 });
+		await worker.emit("message_start", assistant);
+		await worker.emit("message_update", assistant);
+		await worker.emit("message_update", { message: { role: "user" } });
+		await worker.emit("tool_execution_start", first);
+		await until(async () => (await get()).progress?.activeTools === 1);
+		const tool = await get();
+		expect(tool.progress).toMatchObject({ phase: "tool", turns: 1, events: 4, lastTool: "read" });
+		expect(tool.progress?.lastActivityAt).toBeGreaterThan(model.updatedAt);
+		await worker.emit("tool_execution_update", { ...first, partialResult: "private output" });
+		await until(async () => (await get()).progress?.events === 5, "streaming tool progress");
+		await worker.emit("tool_execution_start", second);
+		await until(async () => (await get()).progress?.activeTools === 2);
+		const jobs = await host.tool("jobs");
+		expect(jobs).toMatchObject([{ id, progress: (await get()).progress }]);
+		expect((await get()).progress).toEqual({
+			phase: "tool",
+			turns: 1,
+			toolCalls: 2,
+			activeTools: 2,
+			events: 6,
+			lastActivityAt: expect.any(Number),
+		});
+		await worker.emit("tool_execution_end", { ...first, result: "private output" });
+		await worker.emit("tool_execution_end", first);
+		await until(async () => (await get()).progress?.activeTools === 1);
+		expect((await get()).progress?.phase).toBe("tool");
+		await worker.emit("tool_execution_end", second);
+		await worker.emit("message_start", assistant);
+		await until(async () => (await get()).progress?.turns === 2);
+		const idle = await get();
+		expect(idle.progress).toMatchObject({ phase: "model", activeTools: 0, events: 9 });
+		await until(async () => (await get()).updatedAt > idle.updatedAt);
+		expect((await get()).progress).toEqual(idle.progress);
+
+		const unnamed = { toolCallId: "", toolName: "read" };
+		await worker.emit("tool_execution_start", unnamed);
+		await worker.emit("tool_execution_start", unnamed);
+		await until(async () => (await get()).progress?.activeTools === 2);
+		await worker.emit("tool_execution_end", unnamed);
+		await worker.emit("tool_execution_update", unnamed);
+		await until(async () => (await get()).progress?.events === 13);
+		expect((await get()).progress).toMatchObject({ phase: "tool", activeTools: 1 });
+		await worker.emit("tool_execution_end", unnamed);
+		await until(async () => (await get()).progress?.activeTools === 0);
+		expect(host.submitted).toEqual([]);
+		expect(JSON.stringify([jobs, idle, poll.mock.calls.map(([, update]) => update)])).not.toContain("private");
+	} finally {
+		release.resolve();
+	}
+	await until(async () => (await get()).status === "completed");
+	expect((await get()).progress).toBeUndefined();
+	expect(await host.tool("jobs")).toEqual([expect.not.objectContaining({ progress: expect.anything() })]);
+	for (const event of ["message_update", "tool_execution_start", "tool_execution_update", "tool_execution_end"]) {
+		expect(worker.hookCount(event)).toBe(0);
+	}
+	await until(() => poll.mock.calls.at(-1)?.[1] === undefined, "plain poll after completion");
 });
 
 test("a claimed job retries false idle admission without rerunning the task", async () => {
@@ -607,7 +703,15 @@ test("worker cancellation, stop, and local-turn ownership stay scoped", async ()
 	});
 	const { member } = await startPair(host, cancelledWorker);
 	const first = (await host.tool("delegate", { memberId: member.id, text: "First build" })) as { id: string };
-	await until(async () => (await jobStatus(host, first.id)).status === "running", "first job to run");
+	await until(async () => (await jobStatus(host, first.id)).progress?.phase === "model", "first job to run");
+	await cancelledWorker.emit("message_start", {
+		message: { role: "custom", customType: "zz-coop task", details: { jobId: "unrelated" } },
+	});
+	await cancelledWorker.emit("message_start", { message: { role: "assistant" } });
+	await cancelledWorker.emit("tool_execution_start", { toolCallId: "local", toolName: "local" });
+	const prior = await jobStatus(host, first.id);
+	await until(async () => (await jobStatus(host, first.id)).updatedAt > prior.updatedAt);
+	expect((await jobStatus(host, first.id)).progress).toMatchObject({ turns: 0, events: 1, toolCalls: 0 });
 	await cancelledWorker.command("cancel");
 	await until(async () => (await jobStatus(host, first.id)).status === "cancelled", "first job cancellation");
 	const second = (await host.tool("delegate", { memberId: member.id, text: "Second build" })) as { id: string };

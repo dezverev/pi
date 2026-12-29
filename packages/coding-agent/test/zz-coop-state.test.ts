@@ -77,6 +77,110 @@ describe("zz-coop host state", () => {
 		expectStatus(409, () => state.delegate(bob.id, "still offline"));
 	});
 
+	test("progress polls refresh the heartbeat but only new events replace the isolated snapshot", () => {
+		const timer = clockAt();
+		const state = new CoopState(timer.clock);
+		const { id, token } = state.join("worker", "one");
+		const jobId = state.delegate(id, "task").id;
+		timer.set(1100);
+		const started = state.start(token, jobId);
+		const waiting = { phase: "waiting", turns: 0, toolCalls: 0, activeTools: 0, events: 0 };
+		expect(started.progress).toEqual({ ...waiting, lastActivityAt: 1100 });
+		timer.set(1200);
+		expect(state.poll(token).jobs[0]).toEqual(started);
+		expect(state.poll(token, { jobId, activity: waiting }).jobs[0]).toEqual({ ...started, updatedAt: 1200 });
+
+		timer.set(1300);
+		const tool = { phase: "tool", turns: 1, toolCalls: 2, activeTools: 2, events: 6, lastTool: "A_1.b-c" };
+		const activity = { ...tool, lastActivityAt: 1, output: "private" };
+		const polled = state.poll(token, { jobId, activity }).jobs[0];
+		const expected = { ...tool, lastActivityAt: 1300 };
+		expect(polled.progress).toStrictEqual(expected);
+		activity.events = 99;
+		for (const copy of [polled, state.getJob(jobId), state.snapshot().jobs[0], state.start(token, jobId)]) {
+			expect(copy.progress).toStrictEqual(expected);
+			if (copy.progress) copy.progress.events = 100;
+		}
+		expect(state.getJob(jobId).progress).toStrictEqual(expected);
+		for (const events of [6, 5]) {
+			timer.add(100);
+			state.poll(token, { jobId, activity: { ...waiting, phase: "model", events } });
+			expect(state.getJob(jobId)).toMatchObject({ updatedAt: timer.clock(), progress: expected });
+		}
+		timer.set(1400);
+		state.poll(token, { jobId, activity: tool });
+		expect(state.getJob(jobId).updatedAt).toBe(1500);
+		timer.set(1600);
+		const model = { ...tool, phase: "model", activeTools: 0, events: 7 };
+		state.poll(token, { jobId, activity: model });
+		expect(state.getJob(jobId).progress).toStrictEqual({ ...model, lastActivityAt: 1600 });
+	});
+
+	test("only the authenticated owner can update running jobs and finish clears progress", () => {
+		const timer = clockAt();
+		const state = new CoopState(timer.clock);
+		const { id, token } = state.join("worker", "one");
+		const other = state.join("other", "two");
+		const queued = state.delegate(id, "task");
+		const activity = { phase: "model", turns: 1, toolCalls: 0, activeTools: 0, events: 1 };
+		const update = { jobId: queued.id, activity };
+		timer.add(100);
+		expectStatus(409, () => state.poll(token, update));
+		expect(state.getJob(queued.id)).toEqual(queued);
+		const running = state.start(token, queued.id);
+		timer.add(100);
+		expectStatus(401, () => state.poll("bad", update));
+		expectStatus(404, () => state.poll(other.token, update));
+		expect(state.getJob(queued.id)).toEqual(running);
+		state.poll(token, update);
+		const finished = state.finish(token, queued.id, { status: "completed", result: "done" });
+		expect(finished).not.toHaveProperty("progress");
+		timer.add(100);
+		expectStatus(409, () => state.poll(token, update));
+		expect(state.getJob(queued.id)).toEqual(finished);
+	});
+
+	test("malformed progress never changes job or membership timestamps", () => {
+		const timer = clockAt();
+		const state = new CoopState(timer.clock);
+		const { id, token } = state.join("worker", "one");
+		const jobId = state.delegate(id, "task").id;
+		state.start(token, jobId);
+		const before = state.snapshot();
+		timer.add(100);
+		const activity = { phase: "model", turns: 1, toolCalls: 0, activeTools: 0, events: 1 };
+		const malformed = [
+			null,
+			[],
+			false,
+			{},
+			{ jobId },
+			{ activity },
+			{ jobId: 1, activity },
+			{ jobId, activity: null },
+		];
+		for (const invalid of malformed) {
+			expectStatus(400, () => state.poll(token, invalid));
+		}
+		for (const invalid of [
+			{ phase: "idle" },
+			{ phase: "waiting" },
+			{ phase: "tool" },
+			{ phase: "tool", toolCalls: 1, activeTools: 2 },
+			{ phase: "model", toolCalls: 1, activeTools: 1 },
+			{ lastTool: "read" },
+			{ turns: -1 },
+			{ toolCalls: 1.5 },
+			{ activeTools: "0" },
+			{ events: Number.MAX_SAFE_INTEGER + 1 },
+			{ events: undefined },
+			...[null, 1, "", "bad/name", "α", "x".repeat(65)].map((lastTool) => ({ toolCalls: 1, lastTool })),
+		]) {
+			expectStatus(400, () => state.poll(token, { jobId, activity: { ...activity, ...invalid } }));
+		}
+		expect(state.snapshot()).toEqual(before);
+	});
+
 	test("job transitions enforce ownership, one running job, and retry semantics", () => {
 		const state = new CoopState(() => 2000);
 		const alice = state.join("alice", "one");
@@ -114,6 +218,7 @@ describe("zz-coop host state", () => {
 
 		state.leave(worker.token);
 		expect(state.getJob(running.id).status).toBe("cancelled");
+		expect(state.getJob(running.id)).not.toHaveProperty("progress");
 		expect(state.getJob(queued.id).status).toBe("cancelled");
 		expect(state.snapshot().members).toHaveLength(0);
 		expectStatus(401, () => state.poll(worker.token));

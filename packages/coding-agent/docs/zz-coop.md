@@ -12,7 +12,11 @@ Or ask the controller in plain language: “Have the backend worker check the re
 
 **Joining gives the host permission to run tasks unattended with the worker's existing tools**, including shell and file access if enabled. This is not a sandbox. A worker waits for local work and queued input, then runs one visible job at a time. The controller receives the final text, not the full transcript or raw tool calls. This text can still contain information from the worker's workspace or conversation. Choose trusted sessions and avoid sharing secrets.
 
-Workers poll every four seconds. The controller checks for unhandled replies every 30 seconds and reviews them automatically when idle. Only replies to assigned jobs can trigger a review. Worker replies are private to the controller until it chooses to publish a report. Both tasks and reviews use the respective sessions' models and can incur normal provider costs.
+Workers poll every four seconds. For running jobs, `zz_coop` actions `jobs` and `get` return a `progress` snapshot. For example, `phase: "tool"`, `toolCalls: 3`, `activeTools: 1`, and `lastTool: "read"` mean the session reported three tool starts, one call has not yet reported an end, and `read` started most recently. The other phases are `waiting` (claimed but not yet admitted) and `model` (in the delegated turn with no outstanding tool calls). `turns` counts assistant messages started. Tool names are limited to short identifiers; progress contains no message text, arguments, or tool output.
+
+Compare the job's `updatedAt` with `progress.lastActivityAt` (both in milliseconds since the Unix epoch). Each progress poll refreshes `updatedAt`, but `lastActivityAt` only advances when the host sees new session events, including streaming updates. If `events` stays flat while `updatedAt` advances, the worker is connected but has reported no new activity. Progress disappears when the job ends.
+
+The controller checks for unhandled replies every 30 seconds and reviews them automatically when idle. Only replies to assigned jobs can trigger a review. Worker replies are private to the controller until it chooses to publish a report. Both tasks and reviews use the respective sessions' models and can incur normal provider costs.
 
 ## Across machines
 

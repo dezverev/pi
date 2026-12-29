@@ -16,6 +16,7 @@ import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { builtInExtensions } from "../../src/extensions/index.ts";
 import { createCoopExtension } from "../../src/extensions/zz-coop/index.ts";
+import { CoopState } from "../../src/extensions/zz-coop/state.ts";
 import { createHarness, createTestUiContext, type Harness } from "./harness.ts";
 
 async function until(check: () => boolean, description: string): Promise<void> {
@@ -78,10 +79,23 @@ test("bundled zz-coop delegates between real sessions without sharing worker his
 		models: [{ id: "controller", contextWindow: 50_000 }],
 		extensionFactories,
 	});
+	let startLocalFollowUp = false;
 	const workerRun = await createHarness({
 		provider: "zz-worker-faux",
 		models: [{ id: "worker", contextWindow: 50_000 }],
-		extensionFactories,
+		extensionFactories: [
+			...extensionFactories,
+			(pi) => {
+				pi.on("agent_settled", () => {
+					if (!startLocalFollowUp) return;
+					startLocalFollowUp = false;
+					pi.sendMessage(
+						{ customType: "local", content: "local follow-up", display: false },
+						{ triggerTurn: true },
+					);
+				});
+			},
+		],
 	});
 	let host: Awaited<ReturnType<typeof createRealSession>> | undefined;
 	let worker: Awaited<ReturnType<typeof createRealSession>> | undefined;
@@ -129,6 +143,9 @@ test("bundled zz-coop delegates between real sessions without sharing worker his
 
 	const hostRequests: TranscriptContext[] = [];
 	const workerRequests: TranscriptContext[] = [];
+	const releaseReply = Promise.withResolvers<void>();
+	const releaseLocal = Promise.withResolvers<void>();
+	let localWaiting = false;
 	workerRun.setResponses([
 		(context) => {
 			workerRequests.push(context);
@@ -138,9 +155,19 @@ test("bundled zz-coop delegates between real sessions without sharing worker his
 			workerRequests.push(context);
 			return fauxAssistantMessage([fauxToolCall("read", { path: "shared.txt" })], { stopReason: "toolUse" });
 		},
-		(context) => {
+		async (context) => {
 			workerRequests.push(context);
+			await releaseReply.promise;
+			startLocalFollowUp = true;
 			return fauxAssistantMessage("VISIBLE_WORKER_MARKER");
+		},
+		fauxAssistantMessage([fauxToolCall("write", { path: "local.txt", content: "local only" })], {
+			stopReason: "toolUse",
+		}),
+		async () => {
+			localWaiting = true;
+			await releaseLocal.promise;
+			return fauxAssistantMessage("DEFERRED_LOCAL_ANSWER");
 		},
 	]);
 	hostRun.setResponses([
@@ -165,13 +192,32 @@ test("bundled zz-coop delegates between real sessions without sharing worker his
 	const memberId = /\s·\s([0-9a-f-]+)\s·\sonline/.exec(members)?.[1];
 	expect(members).toContain("worker-backend");
 	if (!memberId) throw new Error(`Host did not report an online worker id: ${members}`);
-	await host.session.prompt(`/zz-coop delegate ${memberId} Read shared.txt and report completion`);
-	await until(
-		() =>
-			worker.session.getLastAssistantText() === "VISIBLE_WORKER_MARKER" &&
-			host.session.getLastAssistantText() === "HOST_PRIVATE_REVIEW_MARKER",
-		"unattended worker completion and host reply review",
-	);
+	const poll = vi.spyOn(CoopState.prototype, "poll");
+	try {
+		await host.session.prompt(`/zz-coop delegate ${memberId} Read shared.txt and report completion`);
+		await until(
+			() =>
+				poll.mock.results.some(
+					(result) =>
+						result.type === "return" &&
+						result.value.jobs[0]?.progress?.lastTool === "read" &&
+						result.value.jobs[0].progress.activeTools === 0,
+				),
+			"host progress after the worker read, before the final reply",
+		);
+		expect(hostRequests).toHaveLength(0);
+		releaseReply.resolve();
+		await until(
+			() => localWaiting && host.session.getLastAssistantText() === "HOST_PRIVATE_REVIEW_MARKER",
+			"delegated reply delivered while a deferred local turn is still running",
+		);
+		expect(JSON.stringify(poll.mock.calls.map(([, progress]) => progress))).not.toContain("write");
+	} finally {
+		poll.mockRestore();
+		releaseReply.resolve();
+		releaseLocal.resolve();
+	}
+	await until(() => worker.session.getLastAssistantText() === "DEFERRED_LOCAL_ANSWER", "local turn completion");
 	await delay(80);
 
 	expect(hostRequests).toHaveLength(1);
@@ -192,6 +238,7 @@ test("bundled zz-coop delegates between real sessions without sharing worker his
 	expect(hostHistory).toContain("VISIBLE_WORKER_MARKER");
 	expect(hostHistory).toContain("HOST_PRIVATE_REVIEW_MARKER");
 	expect(hostHistory).not.toContain("UNRELATED_LOCAL_ANSWER");
+	expect(hostHistory).not.toContain("DEFERRED_LOCAL_ANSWER");
 	expect(hostHistory).not.toContain("WORKER_TOOL_OUTPUT_ONLY");
 	expect(hostHistory).not.toContain("HOST_ONLY_FIXTURE");
 	expect(workerHistory).not.toContain("HOST_PRIVATE_REVIEW_MARKER");

@@ -13,6 +13,16 @@
 - Reuse discovered Bash and PowerShell executables on Windows until they disappear.
 - Updated `semver` to 7.8.6 for [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6).
 
+## [1.13.2] - 2026-12-29
+
+### New Features
+
+- **[Live worker progress](docs/zz-coop.md):** Hosts can now monitor delegated jobs in real time, including worker activity, current phase, turn counts, tool usage, and last activity timestamps.
+
+### Added
+
+- `zz_coop` now reports live worker activity in `jobs` and `get`, including the current phase, turn and tool counts, and last activity time.
+
 ## [1.13.1] - 2026-12-28
 
 ### New Features
