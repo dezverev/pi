@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Clickable local file links](docs/settings.md#terminal-and-display):** Open files directly from Markdown responses.
+- **[Stable fullscreen scrolling](docs/settings.md#terminal-and-display):** Keep your reading position when resizing the terminal.
+- **[Clearer compaction history](docs/compaction.md#compaction):** See where earlier messages were summarized and use `/tree` to review the full history.
+
 ### Added
 
 - Markdown links to existing files open relative to the session directory. Enable **Show link URLs** in `/settings` to also display targets beside clickable text.
@@ -12,6 +18,10 @@
 - Count shell setup after spawn toward the Bash timeout and reported runtime.
 - Reuse discovered Bash and PowerShell executables on Windows until they disappear.
 - Updated `semver` to 7.8.6 for [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6).
+- Keep the same message in view when resizing a scrolled fullscreen transcript.
+- Match model names and versions together in searches such as `opus55` and `55opus`.
+- Show unresolved Markdown links as plain text with their target instead of a dead link.
+- Prevent MCP shutdown from hanging on open output pipes and clean up leftover server processes.
 
 ## [1.13.2] - 2026-12-29
 
