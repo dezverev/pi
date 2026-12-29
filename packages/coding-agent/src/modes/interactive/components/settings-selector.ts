@@ -97,6 +97,7 @@ export interface SettingsConfig {
 	availableThemes: string[];
 	hideThinkingBlock: boolean;
 	mermaidRenderingMode: MermaidRenderingMode;
+	showLinkUrls: boolean;
 	showCacheMissNotices: boolean;
 	collapseChangelog: boolean;
 	enableInstallTelemetry: boolean;
@@ -147,6 +148,7 @@ export interface SettingsCallbacks {
 	onThemePreview?: (theme: string) => void;
 	onHideThinkingBlockChange: (hidden: boolean) => void;
 	onMermaidRenderingModeChange: (mode: MermaidRenderingMode) => void;
+	onShowLinkUrlsChange: (show: boolean) => void;
 	onShowCacheMissNoticesChange: (shown: boolean) => void;
 	onCollapseChangelogChange: (collapsed: boolean) => void;
 	onEnableInstallTelemetryChange: (enabled: boolean) => void;
@@ -637,6 +639,13 @@ export class SettingsSelectorComponent extends Container {
 				values: ["off", "final", "streaming"],
 			},
 			{
+				id: "show-link-urls",
+				label: "Show link URLs",
+				description: "Show link targets after the link text even when links are clickable",
+				currentValue: config.showLinkUrls ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
 				id: "cache-miss-notices",
 				label: "Cache miss notices",
 				description: "Show transcript notices for cache costs and provider recovery diagnostics",
@@ -1081,6 +1090,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "mermaid-rendering":
 						callbacks.onMermaidRenderingModeChange(newValue as MermaidRenderingMode);
+						break;
+					case "show-link-urls":
+						callbacks.onShowLinkUrlsChange(newValue === "true");
 						break;
 					case "cache-miss-notices":
 						callbacks.onShowCacheMissNoticesChange(newValue === "true");

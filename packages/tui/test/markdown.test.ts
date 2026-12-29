@@ -2059,6 +2059,68 @@ bar`,
 			assert.ok(joined.includes("\x1b]8;;\x1b\\"), "Should contain OSC 8 close sequence");
 		});
 
+		it("should render unresolved links without link styling and show only distinct targets", () => {
+			const theme: MarkdownTheme = {
+				...defaultMarkdownTheme,
+				link: (text) => `<link>${text}</link>`,
+				underline: (text) => `<u>${text}</u>`,
+			};
+			for (const hyperlinks of [true, false]) {
+				setCapabilities({ images: null, trueColor: false, hyperlinks });
+				const source = "[notes](_trash/notes.md) and […](…) and [other](custom:target)";
+				const output = new Markdown(source, 0, 0, theme).render(80).join("");
+				assert.strictEqual(stripAnsi(output).trimEnd(), "notes (_trash/notes.md) and … and other (custom:target)");
+
+				const rejected = new Markdown("[Pi](https://pi.dev/)", 0, 0, { ...theme, resolveLink: () => undefined });
+				assert.strictEqual(stripAnsi(rejected.render(80).join("")).trimEnd(), "Pi (https://pi.dev/)");
+			}
+		});
+
+		it("should hyperlink file URLs by default", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const output = new Markdown("[notes](file:///repo/notes.md)", 0, 0, defaultMarkdownTheme).render(80).join("");
+			assert.ok(output.includes("\x1b]8;;file:///repo/notes.md\x1b\\"));
+		});
+
+		it("should hyperlink the resolved URL but display the original href when requested", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const theme: MarkdownTheme = {
+				...defaultMarkdownTheme,
+				resolveLink: (href) => `file:///repo/${href}`,
+				showLinkUrls: false,
+			};
+			const markdown = new Markdown("[notes](notes.md)", 0, 0, theme);
+			const link = "\x1b]8;;file:///repo/notes.md\x1b\\notes\x1b]8;;\x1b\\";
+			assert.strictEqual(stripAnsi(markdown.render(80).join("")).trimEnd(), link);
+
+			theme.showLinkUrls = true;
+			markdown.invalidate();
+			assert.strictEqual(stripAnsi(markdown.render(80).join("")).trimEnd(), `${link} (notes.md)`);
+		});
+
+		it("should show distinct clickable targets without duplicating bare URLs or emails", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const theme = { ...defaultMarkdownTheme, showLinkUrls: true };
+			const source = "[Pi](https://pi.dev/) https://example.com www.example.org <user@example.com>";
+			const output = new Markdown(source, 0, 0, theme).render(100).join("");
+			assert.ok(output.includes("\x1b]8;;https://pi.dev/\x1b\\"));
+			assert.strictEqual(
+				stripAnsi(output.replace(/\x1b\]8;;[^\x1b]*\x1b\\/g, "")).trimEnd(),
+				"Pi (https://pi.dev/) https://example.com www.example.org user@example.com",
+			);
+		});
+
+		it("should apply the OSC 8 limit to the resolved URL and fall back to the original target", () => {
+			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
+			const url = "file:///".padEnd(8192, "x");
+			const theme = { ...defaultMarkdownTheme, resolveLink: () => url };
+			const output = new Markdown("[notes](notes.md)", 0, 0, theme).render(80).join("");
+			assert.ok(output.includes(`\x1b]8;;${url}\x1b\\`));
+
+			const oversized = new Markdown("[notes](notes.md)", 0, 0, { ...theme, resolveLink: () => `${url}x` });
+			assert.strictEqual(stripAnsi(oversized.render(80).join("")).trimEnd(), "notes (notes.md)");
+		});
+
 		it("should use OSC 8 for bare URLs when terminal supports hyperlinks", () => {
 			setCapabilities({ images: null, trueColor: false, hyperlinks: true });
 			const markdown = new Markdown("Visit https://example.com for more", 0, 0, defaultMarkdownTheme);

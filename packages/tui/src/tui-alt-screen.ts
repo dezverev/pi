@@ -18,6 +18,7 @@ import {
 	type ScrollbarGeometry,
 } from "./layout.ts";
 import { getLayoutNode } from "./layout-node.ts";
+import { SCROLL_CONTENT_OWNER } from "./scroll-anchor.ts";
 import { fitSixelAtBottom, SIXEL_PREFIX } from "./sixel.ts";
 import type { Terminal } from "./terminal.ts";
 import {
@@ -211,7 +212,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private previousScreenHeight = 0;
 	private layoutRoot: Component | undefined;
 	private currentLayout: LayoutFrame | undefined;
-	private readonly implicitDocument: Component;
 	private readonly implicitScrollView: ScrollView;
 	private readonly flashes: AltScreenFlashContainer;
 	private altScreenActive = false;
@@ -262,14 +262,15 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		options: TuiAltScreenOptions = {},
 	) {
 		super(terminal, showHardwareCursor, logDirectory);
-		this.implicitDocument = {
+		const implicitDocument: Component & { [SCROLL_CONTENT_OWNER]: Container } = {
+			[SCROLL_CONTENT_OWNER]: this,
 			render: (width) => super.render(width),
 			handleMouse: (event) => super.handleMouse(event),
 			invalidate: () => {
 				for (const child of this.children) child.invalidate();
 			},
 		};
-		this.implicitScrollView = new ScrollView(this.implicitDocument, { follow: "end", primary: true });
+		this.implicitScrollView = new ScrollView(implicitDocument, { follow: "end", primary: true });
 		this.flashes = new AltScreenFlashContainer(() => this.requestViewRender());
 		this.wheelScroll = new WheelScrollAccelerator(options.wheelScrollLines ?? 1);
 		this.mouseEnabled = options.mouse ?? true;

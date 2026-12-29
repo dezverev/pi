@@ -1,7 +1,7 @@
 import type * as ChildProcess from "node:child_process";
 import type * as Fs from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getPowerShellConfig, getShellConfig } from "../src/utils/shell.ts";
+import { cacheShellConfig, getPowerShellConfig, getShellConfig } from "../src/utils/shell.ts";
 
 const { accessSyncMock, spawnSyncMock } = vi.hoisted(() => ({
 	accessSyncMock: vi.fn(),
@@ -47,13 +47,17 @@ describe("Windows Store shell aliases", () => {
 		stubPlatform("win32");
 	});
 
-	it.each(["bash.exe", "pwsh.exe"])("accepts %s found on PATH", (executable) => {
+	it.each(["bash.exe", "pwsh.exe"])("accepts and revalidates %s found on PATH", (executable) => {
 		const alias = `${aliasesDir}\\${executable}`;
 		spawnSyncMock.mockReturnValue({ status: 0, stdout: `${alias}\r\n` });
 
-		const config = executable === "pwsh.exe" ? getPowerShellConfig() : getShellConfig();
+		const resolve = cacheShellConfig(executable === "pwsh.exe" ? getPowerShellConfig : getShellConfig);
+		const config = resolve();
 
 		expect(config.shell).toBe(alias);
+		expect(resolve()).toBe(config);
+		expect(spawnSyncMock).toHaveBeenCalledTimes(1);
+		expect(accessSyncMock).toHaveBeenCalledTimes(2);
 	});
 
 	it("accepts an explicitly configured shell alias", () => {

@@ -93,6 +93,27 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
+	// #13255: the implicit document forwards the same joined rows as an explicit scroll view.
+	it("preserves the top message on resize when children are mounted directly", async () => {
+		const terminal = new VirtualTerminal(30, 4);
+		const tui = new TuiAltScreen(terminal);
+		for (let i = 1; i <= 10; i++)
+			tui.addChild(new Text(`message ${i} one two three four five six seven eight nine ten`, 0, 0));
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			tui.scrollBy(6 - tui.viewportTop);
+			await terminal.waitForRender();
+			assert.match(terminal.getViewport()[0]!, /^message 4 one/);
+			terminal.resize(15, 4);
+			await terminal.waitForRender();
+			assert.match(terminal.getViewport()[0]!, /^message 4 one/);
+			assert.strictEqual(tui.viewportTop, 12);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("renders a terminal-height viewport and preserves manual scroll position", async () => {
 		const terminal = new VirtualTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);

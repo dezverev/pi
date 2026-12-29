@@ -1,6 +1,16 @@
-import { Container, type SettingsList, setKeybindings } from "@earendil-works/pi-tui";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { RolePreferenceChoice } from "../src/core/agent-session.ts";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+	Container,
+	resetCapabilitiesCache,
+	type SettingsList,
+	setCapabilities,
+	setKeybindings,
+} from "@earendil-works/pi-tui";
+import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { AgentSessionEvent, RolePreferenceChoice } from "../src/core/agent-session.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import {
 	type SettingsCallbacks,
@@ -115,6 +125,82 @@ describe("SettingsSelectorComponent", () => {
 		rust.handleInput("\x1b");
 		expect(choose).toHaveBeenCalledTimes(6);
 		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("toggles link targets in already rendered chat and resolves paths against the session cwd", async () => {
+		harness = await createHarness();
+		const { session, sessionManager, settingsManager, tempDir } = harness;
+		vi.spyOn(sessionManager, "getCwd").mockReturnValue(tempDir);
+		const file = join(tempDir, "my notes.md");
+		writeFileSync(file, "");
+		sessionManager.appendMessage({
+			role: "user",
+			content: "[Notes](my%20notes.md:12:4) and [Missing](missing.md)",
+			timestamp: Date.now(),
+		});
+		setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+		onTestFinished(resetCapabilitiesCache);
+		const chatContainer = new Container();
+		const setFocus = vi.fn();
+		const pendingTools = new Map();
+		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
+			isInitialized: true,
+			footer: { invalidate: vi.fn() },
+			programStatus: { handleEvent: vi.fn() },
+			getRegisteredToolDefinition: () => undefined,
+			runtimeHost: { session },
+			chatContainer,
+			pendingTools,
+			getMarkdownTransformers: () => [],
+			editorContainer: new Container(),
+			ui: { setFocus, requestRender: vi.fn(), mode: "inline" },
+			themeController: { getThemeSelection: () => "dark", getTerminalTheme: () => undefined },
+		}) as {
+			rebuildChatFromMessages(): void;
+			showSettingsSelector(): Promise<void>;
+			handleEvent(event: AgentSessionEvent): Promise<void>;
+		};
+		const render = () => chatContainer.render(120).join("\n");
+		mode.rebuildChatFromMessages();
+		expect(render()).toContain(`\x1b]8;;${pathToFileURL(file).href}\x1b\\`);
+		expect(stripAnsi(render()).trim()).toBe("Notes and Missing (missing.md)");
+
+		await mode.showSettingsSelector();
+		const list = setFocus.mock.lastCall![0] as SettingsList;
+		for (const character of "Show link URLs") list.handleInput(character);
+		expect(stripAnsi(list.render(120).join("\n"))).toMatch(/Show link URLs\s+false/);
+		list.handleInput("\r");
+		expect(settingsManager.getShowLinkUrls()).toBe(true);
+		expect(stripAnsi(render()).trim()).toBe("Notes (my%20notes.md:12:4) and Missing (missing.md)");
+		list.handleInput("\r");
+		expect(settingsManager.getShowLinkUrls()).toBe(false);
+		expect(stripAnsi(render()).trim()).toBe("Notes and Missing (missing.md)");
+
+		const call = fauxToolCall("read", { path: "notes.md" });
+		const message = fauxAssistantMessage([fauxText("Live [link](https://pi.dev)"), call]);
+		await mode.handleEvent({ type: "message_start", message });
+		await mode.handleEvent({
+			type: "message_update",
+			message,
+			assistantMessageEvent: { type: "start", partial: message },
+		});
+		const tool = pendingTools.get(call.id);
+		expect(tool).toBeDefined();
+		expect(stripAnsi(render())).not.toContain("Live link (https://pi.dev)");
+		list.handleInput("\r");
+		expect(stripAnsi(render())).toContain("Live link (https://pi.dev)");
+		expect(pendingTools.get(call.id)).toBe(tool);
+		const final = fauxAssistantMessage([fauxText("Live [link](https://pi.dev) finished"), call], {
+			stopReason: "toolUse",
+		});
+		await mode.handleEvent({ type: "message_end", message: final });
+		expect(stripAnsi(render())).toContain("Live link (https://pi.dev) finished");
+		list.handleInput("\r");
+
+		setCapabilities({ images: null, trueColor: true, hyperlinks: false });
+		mode.rebuildChatFromMessages();
+		expect(render()).not.toContain("\x1b]8;;");
+		expect(stripAnsi(render()).trim()).toBe("Notes (my%20notes.md:12:4) and Missing (missing.md)");
 	});
 
 	it("cycles through fullscreen settings", () => {

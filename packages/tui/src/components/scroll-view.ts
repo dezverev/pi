@@ -1,4 +1,13 @@
 import { LAYOUT_NODE, type ScrollLayoutNode } from "../layout-node.ts";
+import {
+	anchorAt,
+	anchorUnchanged,
+	PREPARE_SCROLL_LAYOUT,
+	rowOfAnchor,
+	type ScrollAnchor,
+	type ScrollContent,
+	scrollContent,
+} from "../scroll-anchor.ts";
 import { type Component, Container } from "../tui.ts";
 
 export type ScrollViewScrollbar = "hidden" | "auto" | "always";
@@ -31,6 +40,9 @@ export class ScrollView extends Container {
 	private currentScrollTop = 0;
 	private contentHeight = 0;
 	private currentViewportHeight = 0;
+	private content: ScrollContent | undefined;
+	// Keep the original text offset across resizes: re-anchoring at each new row start drifts upward.
+	private resizeAnchor: ScrollAnchor | undefined;
 	private followingEnd: boolean;
 	private followSuppressedAtEnd = false;
 	private requestRenderCallback: (() => void) | undefined;
@@ -138,6 +150,7 @@ export class ScrollView extends Container {
 			return;
 		}
 		const moved = next !== this.currentScrollTop;
+		this.resizeAnchor = undefined;
 		this.currentScrollTop = next;
 		this.followingEnd = nextFollowingEnd;
 		this.followSuppressedAtEnd = nextFollowSuppressedAtEnd;
@@ -153,6 +166,7 @@ export class ScrollView extends Container {
 		const next = Math.max(0, Math.min(maxScrollTop, start + requested));
 		const moved = next - start;
 		const wasFollowingEnd = this.followingEnd;
+		if (moved !== 0) this.resizeAnchor = undefined;
 		this.currentScrollTop = next;
 		this.followingEnd = this.followEnd && next === maxScrollTop;
 		this.followSuppressedAtEnd = false;
@@ -162,6 +176,7 @@ export class ScrollView extends Container {
 	}
 
 	scrollToStart(): void {
+		this.resizeAnchor = undefined;
 		const changed =
 			this.currentScrollTop !== 0 ||
 			this.followingEnd !== (this.followEnd && this.contentHeight <= this.currentViewportHeight);
@@ -175,6 +190,7 @@ export class ScrollView extends Container {
 	}
 
 	scrollToEnd(): void {
+		this.resizeAnchor = undefined;
 		const next = Math.max(0, this.contentHeight - this.currentViewportHeight);
 		const changed = this.currentScrollTop !== next || this.followingEnd !== this.followEnd;
 		this.currentScrollTop = next;
@@ -184,6 +200,38 @@ export class ScrollView extends Container {
 			this.markScrollbarActivity();
 			this.requestRenderCallback?.();
 		}
+	}
+
+	/** #13255: adjust the old row before updateLayout clamps it to the new viewport. */
+	[PREPARE_SCROLL_LAYOUT](width: number, lines: readonly string[] | undefined): void {
+		const previous = this.content;
+		const current = this.followingEnd ? undefined : scrollContent(this.child, width, lines);
+		this.content = current;
+		if (!previous || !current) {
+			this.resizeAnchor = undefined;
+			return;
+		}
+		if (previous.width === width) {
+			if (
+				this.resizeAnchor &&
+				previous.lines !== current.lines &&
+				!anchorUnchanged(previous, current, this.resizeAnchor)
+			) {
+				this.resizeAnchor = undefined;
+			}
+			return;
+		}
+
+		const anchor = this.resizeAnchor ?? anchorAt(previous, this.currentScrollTop);
+		const row = anchor && rowOfAnchor(current, anchor);
+		if (row === undefined) {
+			this.resizeAnchor = undefined;
+			return;
+		}
+		this.resizeAnchor = anchor;
+		this.currentScrollTop = row;
+		// Widening may temporarily clamp this position to the end. Don't resume following it.
+		this.followSuppressedAtEnd = true;
 	}
 
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): void {

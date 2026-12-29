@@ -1,45 +1,22 @@
 #!/bin/sh
 
-# Get list of staged files before running check
-STAGED_FILES=$(git diff --cached --name-only)
+node scripts/check-lockfile-commit.mjs || exit 1
 
-node scripts/check-lockfile-commit.mjs
-if [ $? -ne 0 ]; then
-  exit 1
-fi
+# Check partially staged text before formatting the working copy. Restage whole
+# files even on failure so they don't look partly staged on the next attempt.
+STATE=$(mktemp "$(git rev-parse --git-path pi-pre-commit).XXXXXX") || exit 1
+trap 'rm -f -- "$STATE"' EXIT
+node scripts/pre-commit-stage.mjs record "$STATE" || exit 1
 
-# Run the check script (formatting, linting, and type checking)
 echo "Running formatting, linting, and type checking..."
-npm run check
-if [ $? -ne 0 ]; then
-  echo "❌ Checks failed. Please fix the errors before committing."
+CHECK=0
+# The root check includes the browser smoke check.
+npm run check || CHECK=$?
+node scripts/pre-commit-stage.mjs restage "$STATE" || exit 1
+
+if [ "$CHECK" -ne 0 ]; then
+  echo "Checks failed. Please fix the errors before committing."
   exit 1
 fi
 
-RUN_BROWSER_SMOKE=0
-for file in $STAGED_FILES; do
-  case "$file" in
-    packages/ai/*|packages/web-ui/*|package.json|package-lock.json)
-      RUN_BROWSER_SMOKE=1
-      break
-      ;;
-  esac
-done
-
-if [ $RUN_BROWSER_SMOKE -eq 1 ]; then
-  echo "Running browser smoke check..."
-  npm run check:browser-smoke
-  if [ $? -ne 0 ]; then
-    echo "❌ Browser smoke check failed."
-    exit 1
-  fi
-fi
-
-# Restage files that were previously staged and may have been modified by formatting
-for file in $STAGED_FILES; do
-  if [ -f "$file" ]; then
-    git add "$file"
-  fi
-done
-
-echo "✅ All pre-commit checks passed!"
+echo "All pre-commit checks passed!"

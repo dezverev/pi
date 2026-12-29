@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	canonicalizePath,
 	getCwdRelativePath,
@@ -12,9 +12,12 @@ import {
 	normalizePath,
 	normalizeWindowsShellPath,
 	pathsEqual,
+	resolveLinkUrl,
 	resolvePath,
 	shortenHomePath,
 } from "../src/utils/paths.ts";
+
+vi.mock("node:fs", { spy: true });
 
 let tempDir: string;
 
@@ -189,6 +192,79 @@ describe("resolvePath", () => {
 		const pathname = pathToFileURL(filePath).pathname;
 		expect(pathname).toMatch(/^\/[A-Za-z]:/);
 		expect(resolvePath(pathname, "E:\\project")).toBe(resolve(pathname));
+	});
+});
+
+describe("resolveLinkUrl", () => {
+	it("keeps web and email targets intact, including ports and fragments", () => {
+		for (const href of ["https://pi.dev/#L3", "http://localhost:8080", "mailto:a@b.c"]) {
+			expect(resolveLinkUrl(href, "/repo")).toBe(href);
+		}
+	});
+
+	it("resolves existing paths against the session directory without line or column suffixes", () => {
+		const dir = createTempDir();
+		const file = join(dir, "notes.md");
+		writeFileSync(file, "");
+		const url = pathToFileURL(file).href;
+		for (const suffix of ["", ":12", ":12:4", "#L3", "#L3-L5", "#L3-5"]) {
+			expect(resolveLinkUrl(`notes.md${suffix}`, dir)).toBe(url);
+		}
+		expect(resolveLinkUrl(file, join(dir, "elsewhere"))).toBe(url);
+		expect(resolveLinkUrl(`${url}:12:4`, dir)).toBe(url);
+	});
+
+	it("decodes Markdown paths once and escapes spaces in file URLs", () => {
+		const dir = createTempDir();
+		const file = join(dir, "my notes%20.md");
+		writeFileSync(file, "");
+		const url = pathToFileURL(file).href;
+		expect(resolveLinkUrl("my%20notes%2520.md#L3-L5", dir)).toBe(url);
+		expect(resolveLinkUrl(url, dir)).toBe(url);
+	});
+
+	it("rejects network links before probing the filesystem on any platform", () => {
+		const exists = vi.mocked(existsSync).mockClear().mockReturnValue(true);
+		try {
+			for (const href of [
+				"file://files.example/share/a.md",
+				"file:////files.example/share/a.md",
+				"//files.example/share/a.md",
+				"%2F%2Ffiles.example/share/a.md",
+				"%5C%5Cfiles.example%5Cshare%5Ca.md",
+				String.raw`\\files.example\share\a.md`,
+			]) {
+				expect(resolveLinkUrl(href, process.cwd())).toBeUndefined();
+			}
+			expect(exists).not.toHaveBeenCalled();
+		} finally {
+			exists.mockReset();
+		}
+	});
+
+	it("rejects missing, malformed, fragment-only and unsupported links", () => {
+		const dir = createTempDir();
+		for (const href of [
+			"",
+			":12:4",
+			"#L3-L5",
+			"#section",
+			"missing.md",
+			pathToFileURL(join(dir, "missing.md")).href,
+			"%E0%A4%A",
+			"file:///%E0%A4%A",
+			"file://",
+			"https://",
+			"vscode://file/x",
+		]) {
+			expect(resolveLinkUrl(href, dir)).toBeUndefined();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")("never treats an unsupported scheme as a local filename", () => {
+		const dir = createTempDir();
+		writeFileSync(join(dir, "custom:value"), "");
+		expect(resolveLinkUrl("custom:value", dir)).toBeUndefined();
 	});
 });
 

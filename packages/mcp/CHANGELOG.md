@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Bound stdio shutdown when a surviving helper holds output pipes open. Clean up remaining server processes after a Unix server exits or a Windows host exits without closing its servers.
+
 ## [1.13.1] - 2026-12-28
 
 ## [1.13.0] - 2026-12-28

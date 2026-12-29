@@ -1,7 +1,7 @@
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve as nodeResolvePath, posix, relative, sep, win32 } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnProcessSync } from "./child-process.ts";
 
 export interface PathInputOptions {
@@ -152,6 +152,37 @@ export function getCwdRelativePath(filePath: string, cwd: string): string | unde
 export function formatPathRelativeToCwdOrAbsolute(filePath: string, cwd: string): string {
 	const absolutePath = resolvePath(filePath, cwd);
 	return (getCwdRelativePath(absolutePath, cwd) ?? absolutePath).split(sep).join("/");
+}
+
+/** Resolve Markdown links to URLs a terminal can open. Missing or malformed paths stay plain text. */
+export function resolveLinkUrl(href: string, cwd: string): string | undefined {
+	if (/^(https?|mailto):/i.test(href)) {
+		return URL.canParse(href) && !/^mailto:$/i.test(href) ? href : undefined;
+	}
+
+	// Agents often append line numbers that terminals cannot open. Strip these before
+	// checking for a scheme, since even `notes.md:12` looks like one.
+	const target = href.replace(/(:\d+(:\d+)?|#L\d+(-L?\d+)?)$/, "");
+	if (!target || target.startsWith("#")) return undefined;
+	try {
+		let path: string;
+		if (/^file:\/\/.+/i.test(target)) {
+			const url = new URL(target);
+			if (url.hostname) return undefined;
+			path = fileURLToPath(url);
+		} else {
+			const decoded = decodeURIComponent(target);
+			// Rendering a message must not initiate a network share lookup, even on Windows.
+			if (/^[\\/]{2}/.test(decoded)) return undefined;
+			if (/^[a-z][a-z\d+.-]*:/i.test(decoded) && !isAbsolute(decoded)) return undefined;
+			path = resolvePath(decoded, cwd);
+		}
+		if (/^[\\/]{2}/.test(path)) return undefined;
+		return existsSync(path) ? pathToFileURL(path).href : undefined;
+	} catch {
+		// Invalid percent escapes and malformed file URLs.
+		return undefined;
+	}
 }
 
 export function markPathIgnoredByCloudSync(path: string): void {

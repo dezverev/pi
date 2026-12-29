@@ -75,6 +75,38 @@ describe("fuzzyMatch", () => {
 		const result = fuzzyMatch("codex52", "gpt-5.2-codex");
 		assert.strictEqual(result.matches, true);
 	});
+
+	// #13302: greedy alignment took o, p from "anthropic" and u from "claude", so Sonnet ranked above Opus.
+	it("aligns a word followed by a version at that word", () => {
+		const opus = "anthropic anthropic/claude-opus-5-5 anthropic claude-opus-5-5 Claude Opus 5.5";
+		const sonnet = "anthropic anthropic/claude-sonnet-5-5 anthropic claude-sonnet-5-5 Claude Sonnet 5.5";
+
+		for (const query of ["opus55", "opus5"]) {
+			assert.deepStrictEqual(
+				fuzzyFilter([sonnet, opus], query, (x) => x),
+				[opus, sonnet],
+				query,
+			);
+		}
+	});
+
+	it("uses the swapped query when it scores better even if the original query matches", () => {
+		const opus = "anthropic anthropic/claude-opus-5-5 anthropic claude-opus-5-5 Claude Opus 5.5";
+		const sonnet = "anthropic anthropic/claude-sonnet-5-5 anthropic claude-sonnet-5-5 Claude Sonnet 5.5";
+
+		assert.deepStrictEqual(
+			fuzzyFilter([sonnet, opus], "55opus", (x) => x),
+			[opus, sonnet],
+		);
+		assert.strictEqual(fuzzyMatch("55opus", opus).score, fuzzyMatch("opus55", opus).score + 5);
+	});
+
+	it("preserves exact word-version priority over a swapped match", () => {
+		assert.deepStrictEqual(
+			fuzzyFilter(["55opus", "opus55"], "opus55", (x) => x),
+			["opus55", "55opus"],
+		);
+	});
 });
 
 describe("fuzzyFilter", () => {

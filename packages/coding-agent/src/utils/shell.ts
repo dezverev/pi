@@ -137,6 +137,18 @@ export function getShellConfig(customShellPath?: string): ShellConfig {
 	return { shell: "sh", args: ["-c"] };
 }
 
+/** Avoid repeated synchronous `where` calls on Windows while the shell (including a Store alias) still exists. */
+export function cacheShellConfig(resolve: () => ShellConfig): () => ShellConfig {
+	if (process.platform !== "win32") return resolve;
+
+	let cached: ShellConfig | undefined;
+	return () => {
+		if (cached && !shellPathExists(cached.shell)) cached = undefined;
+		cached ??= resolve();
+		return cached;
+	};
+}
+
 export const POWERSHELL_ARGS = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"] as const;
 
 /** Resolve PowerShell on Windows, preferring PowerShell 7 when available. */

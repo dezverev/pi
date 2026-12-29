@@ -363,9 +363,15 @@ type OverlayFocusRestorePolicy = "clear" | "preserve";
 /** @internal Only these render implementations return stable arrays. Overrides may reuse mutable rows. */
 export const stableRenderers = new WeakSet<Component["render"]>();
 
-type ChildLines = {
+const RENDERED_CHILD_LINES = Symbol("renderedChildLines");
+
+/** @internal The geometry and joined rows from one render. Only parts may alias mutable child buffers. */
+export type ChildLines = {
 	width: number;
+	height: number;
 	children: Component[];
+	// A nested container will have replaced its own snapshot by the time a resize is laid out.
+	nested: (ChildLines | undefined)[] | undefined;
 	// Keep the last drawn heights separately: a child can resize its own array between draws.
 	heights: number[];
 	parts: string[][];
@@ -383,7 +389,9 @@ function matchesRows(part: string[], lines: string[], start: number): boolean {
 function childLayout(width: number, count: number, previous?: ChildLines, height = 0): ChildLines {
 	return {
 		width,
+		height,
 		children: previous?.children.slice() ?? new Array<Component>(count),
+		nested: previous?.nested?.slice(),
 		heights: previous?.heights.slice() ?? new Array<number>(count),
 		parts: previous?.parts.slice() ?? new Array<string[]>(count),
 		lines: previous?.lines.slice(0, height) ?? [],
@@ -405,6 +413,7 @@ export function renderChildLines(
 	for (; index < children.length; index++) {
 		const child = children[index]!;
 		const part = child.render(width);
+		const nested = child.render === containerRender ? getRenderedChildLines(child, width, part.length) : undefined;
 		if (layout === previous) {
 			// Extension components can update an array in place. Compare against the joined
 			// snapshot, not the previous part, which would alias those writes.
@@ -412,6 +421,7 @@ export function renderChildLines(
 			if (
 				child === layout.children[index] &&
 				part.length === layout.heights[index] &&
+				nested === layout.nested?.[index] &&
 				(stable || matchesRows(part, layout.lines, height))
 			) {
 				// A new but equal array becomes the candidate for the next identity check.
@@ -423,6 +433,10 @@ export function renderChildLines(
 		}
 		// Capture each changed part before a later child can reuse its buffer.
 		layout.children[index] = child;
+		if (nested || layout.nested) {
+			layout.nested ??= [];
+			layout.nested[index] = nested;
+		}
 		layout.heights[index] = part.length;
 		layout.parts[index] = part;
 		// A transcript often ends with one large chat container. Copy that tail in one allocation
@@ -436,9 +450,12 @@ export function renderChildLines(
 	if (index < layout.children.length) {
 		if (layout === previous) layout = childLayout(width, index, previous, height);
 		layout.children.length = layout.heights.length = layout.parts.length = index;
+		if (layout.nested) layout.nested.length = index;
 	}
 	// A render override may have appended rows without changing the original prefix.
 	if (layout === previous && layout.lines.length !== height) layout.lines = layout.lines.slice(0, height);
+	// Record the height before a render override can add or remove rows in place.
+	layout.height = layout.lines.length;
 	return layout;
 }
 
@@ -462,6 +479,10 @@ export function dispatchMouseToChildLines(
 export class Container implements Component {
 	children: Component[] = [];
 	private childLines?: ChildLines;
+
+	get [RENDERED_CHILD_LINES](): ChildLines | undefined {
+		return this.childLines;
+	}
 
 	addChild(component: Component): void {
 		this.children.push(component);
@@ -500,7 +521,14 @@ export class Container implements Component {
 	}
 }
 
-stableRenderers.add(Container.prototype.render);
+const containerRender = Container.prototype.render;
+stableRenderers.add(containerRender);
+
+/** @internal A wrapper may restyle rows, but adding or removing rows invalidates the geometry. */
+export function getRenderedChildLines(component: Component, width: number, height: number): ChildLines | undefined {
+	const layout = component instanceof Container ? component[RENDERED_CHILD_LINES] : undefined;
+	return layout?.width === width && layout.height === height && layout.lines.length === height ? layout : undefined;
+}
 
 /**
  * TUI - Main class for managing terminal UI with differential rendering

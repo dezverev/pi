@@ -841,6 +841,24 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	it("defaults markdown.showLinkUrls to off and persists changes without replacing sibling settings", async () => {
+		const markdown = { codeBlockIndent: "    ", mermaid: "final" };
+		const path = join(agentDir, "settings.json");
+		writeFileSync(path, JSON.stringify({ markdown, useVisualCritic: false }));
+		const manager = SettingsManager.create(projectDir, agentDir);
+		expect(manager.getShowLinkUrls()).toBe(false);
+
+		for (const showLinkUrls of [true, false]) {
+			manager.setShowLinkUrls(showLinkUrls);
+			await manager.flush();
+			expect(SettingsManager.create(projectDir, agentDir).getShowLinkUrls()).toBe(showLinkUrls);
+			expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({
+				markdown: { ...markdown, showLinkUrls },
+				useVisualCritic: false,
+			});
+		}
+	});
+
 	describe("markdown.mermaid", () => {
 		it("defaults to streaming and persists rendering modes", async () => {
 			const manager = SettingsManager.create(projectDir, agentDir);

@@ -1,9 +1,11 @@
-import type { Usage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, type Usage } from "@earendil-works/pi-ai";
 import { Container } from "@earendil-works/pi-tui";
 import { describe, expect, test, vi } from "vitest";
-import type { SessionEntry } from "../src/core/session-manager.ts";
+import type { AgentSessionEvent } from "../src/core/agent-session.ts";
+import type { CompactionEntry, SessionEntry } from "../src/core/session-manager.ts";
+import { CompactedHistoryNoticeComponent } from "../src/modes/interactive/components/compacted-history-notice.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
-import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 describe("InteractiveMode compaction events", () => {
@@ -160,7 +162,7 @@ describe("InteractiveMode compaction events", () => {
 			statusContainer: { clear: vi.fn() },
 			chatContainer: { clear: vi.fn() },
 			sessionManager: { buildContextEntries: vi.fn().mockReturnValue([latestCompaction, previousCompaction]) },
-			renderSessionEntries: vi.fn(),
+			renderKeptEntriesBelowNotice: vi.fn(),
 			addMessageToChat: vi.fn(),
 			addCompactionCostNotice: vi.fn(),
 			showError: vi.fn(),
@@ -196,7 +198,7 @@ describe("InteractiveMode compaction events", () => {
 		});
 
 		expect(fakeThis.chatContainer.clear).toHaveBeenCalledTimes(1);
-		expect(fakeThis.renderSessionEntries).toHaveBeenCalledWith([previousCompaction]);
+		expect(fakeThis.renderKeptEntriesBelowNotice).toHaveBeenCalledWith([previousCompaction], 123);
 		expect(fakeThis.addMessageToChat).toHaveBeenCalledTimes(1);
 		expect(fakeThis.addMessageToChat).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -211,6 +213,166 @@ describe("InteractiveMode compaction events", () => {
 			usage,
 		});
 		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
+	});
+
+	// Regression for #13381: only live redraws put the summary below the retained messages.
+	describe("compacted history notice", () => {
+		const kept = {
+			type: "message",
+			id: "kept",
+			parentId: null,
+			timestamp: "2025-01-01T00:00:00Z",
+			message: { role: "user", content: "Retained question", timestamp: 0 },
+		} satisfies SessionEntry;
+		const compaction: CompactionEntry = {
+			type: "compaction",
+			id: "latest",
+			parentId: kept.id,
+			timestamp: "2025-01-02T00:00:00Z",
+			summary: "Earlier work",
+			firstKeptEntryId: kept.id,
+			tokensBefore: 987_637,
+			usage: {
+				input: 10,
+				output: 20,
+				cacheRead: 30,
+				cacheWrite: 40,
+				totalTokens: 100,
+				cost: { input: 0.01, output: 0.02, cacheRead: 0.03, cacheWrite: 0.065, total: 0.125 },
+			},
+		};
+		const completed = {
+			type: "compaction_end",
+			reason: "manual",
+			result: compaction,
+			aborted: false,
+			willRetry: false,
+		} satisfies AgentSessionEvent;
+
+		function createChat(retained: SessionEntry[], after: SessionEntry[] = []) {
+			initTheme("dark");
+			const chatContainer = new Container();
+			const sessionManager = {
+				buildContextEntries: () => [compaction, ...retained, ...after],
+				getBranch: () => [...retained, compaction, ...after],
+				getEntries: () => [...retained, compaction, ...after],
+			};
+			const settingsManager = {
+				getShowTerminalProgress: () => false,
+				getShowCacheMissNotices: () => true,
+				isProjectTrusted: () => true,
+			};
+			// Exercise the real event and transcript renderers without starting a terminal.
+			const mode = Object.assign(
+				Object.create(InteractiveMode.prototype) as {
+					handleEvent(event: AgentSessionEvent): Promise<void>;
+					renderInitialMessages(): void;
+					rebuildChatFromMessages(): void;
+				},
+				{
+					isInitialized: true,
+					runtimeHost: { session: { sessionManager, settingsManager } },
+					chatContainer,
+					outputPad: 3,
+					toolOutputExpanded: true,
+					pendingTools: new Map(),
+					entriesRenderedByBoundaryCompaction: new Set<string>(),
+					getMarkdownThemeWithSettings: getMarkdownTheme,
+					getMarkdownTransformers: () => [],
+					clearStatusIndicator: vi.fn(),
+					flushCompactionQueue: vi.fn(),
+					updateEditorBorderColor: vi.fn(),
+					editor: { addToHistory: vi.fn() },
+					footer: { invalidate: vi.fn() },
+					programStatus: { handleEvent: vi.fn() },
+					ui: { requestRender: vi.fn() },
+				},
+			);
+			const output = () => stripAnsi(chatContainer.render(200).join("\n"));
+			return { mode, output };
+		}
+
+		test("shows the padded notice before retained messages and keeps the summary and cost below", async () => {
+			const { mode, output } = createChat([kept]);
+			await mode.handleEvent(completed);
+			const text = output();
+			expect(text).toMatch(/^ {3}\[earlier messages compacted\]/m);
+			expect(text).toContain(
+				`Earlier messages are summarized below. Context before compaction: ${compaction.tokensBefore.toLocaleString()} tokens. /tree shows the full history.`,
+			);
+			expect(text).toMatch(/\/tree.*Retained question.*\[compaction\].*Earlier work.*100 tokens billed/s);
+			const notice = mode.chatContainer.children.find((child) => child instanceof CompactedHistoryNoticeComponent);
+			notice?.setOutputPad(0);
+			expect(output()).toMatch(/^\[earlier messages compacted\]/m);
+		});
+
+		test("marks only retained history at a turn boundary, not entries appended afterwards", async () => {
+			const after: SessionEntry = {
+				...kept,
+				id: "after",
+				parentId: compaction.id,
+				message: { role: "user", content: "Next question", timestamp: 1 },
+			};
+			for (const retained of [[kept], []]) {
+				const { mode, output } = createChat(retained, [after]);
+				await mode.handleEvent({ type: "entry_appended", entry: compaction });
+				const text = output();
+				expect(text.match(/\[earlier messages compacted\]/g) ?? []).toHaveLength(retained.length);
+				if (retained.length) expect(text).toMatch(/\/tree.*Retained question.*\[compaction\]/s);
+				expect(text).toMatch(/\[compaction\].*100 tokens billed.*Next question/s);
+				expect(mode.entriesRenderedByBoundaryCompaction.has(after.id)).toBe(true);
+			}
+		});
+
+		test("does not mark an empty assistant or post-compaction messages as retained history", async () => {
+			const empty: SessionEntry = { ...kept, message: fauxAssistantMessage([]) };
+			const after: SessionEntry = { ...kept, id: "after", parentId: compaction.id };
+			const { mode, output } = createChat([empty], [after]);
+			await mode.handleEvent(completed);
+			expect(output()).not.toContain("[earlier messages compacted]");
+			expect(output()).toMatch(/\[compaction\].*100 tokens billed.*Retained question/s);
+		});
+
+		test("leaves only the summary and cost when no retained entries are visible", async () => {
+			const edit: SessionEntry = {
+				type: "context_edit",
+				id: "edit",
+				parentId: kept.id,
+				timestamp: kept.timestamp,
+				targetId: kept.id,
+				replacement: null,
+			};
+			for (const retained of [[], [edit]]) {
+				const { mode, output } = createChat(retained);
+				await mode.handleEvent(completed);
+				expect(output().trim()).toMatch(/^\[compaction\].*Earlier work.*100 tokens billed/s);
+				expect(mode.chatContainer.children).toHaveLength(4); // Two blocks with one spacer each.
+			}
+		});
+
+		test("starts with the summary on reopen and rebuild, without a second notice", async () => {
+			const { mode, output } = createChat([kept]);
+			mode.renderInitialMessages();
+			expect(output().trim()).toMatch(/^\[compaction\].*100 tokens billed.*Retained question/s);
+			expect(output()).not.toContain("[earlier messages compacted]");
+			expect(mode.editor.addToHistory).toHaveBeenCalledWith("Retained question");
+			await mode.handleEvent(completed);
+			mode.rebuildChatFromMessages();
+			expect(output().trim()).toMatch(/^\[compaction\].*100 tokens billed.*Retained question/s);
+			expect(output()).not.toContain("[earlier messages compacted]");
+			expect(mode.editor.addToHistory).toHaveBeenCalledOnce();
+		});
+
+		test("keeps the existing transcript and flushes the queue on cancellation", async () => {
+			const { mode, output } = createChat([kept]);
+			mode.renderInitialMessages();
+			const original = output();
+			await mode.handleEvent({ ...completed, result: undefined, aborted: true });
+			expect(output()).toContain(original);
+			expect(output()).toContain("Compaction cancelled");
+			expect(output()).not.toContain("[earlier messages compacted]");
+			expect(mode.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
+		});
 	});
 
 	test("updates the working state when the same agent run resumes after compaction", async () => {

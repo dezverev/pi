@@ -378,6 +378,10 @@ export interface MarkdownTheme {
 	highlightCode?: (code: string, lang?: string) => string[];
 	/** Prefix applied to each rendered code block line (default: "  ") */
 	codeBlockIndent?: string;
+	/** Resolve an href to a terminal URL, or return undefined for plain text. Defaults to http, https, mailto and file. */
+	resolveLink?: (href: string) => string | undefined;
+	/** Print distinct link targets even when the terminal makes links clickable (default: false). */
+	showLinkUrls?: boolean;
 }
 
 export interface MarkdownOptions {
@@ -940,24 +944,26 @@ export class Markdown implements Component {
 
 				case "link": {
 					const linkText = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
-					const styledLink = this.theme.link(this.theme.underline(linkText));
-					if (getCapabilities().hyperlinks && fitsHyperlinkLimit(token.href)) {
-						// OSC 8: render as a clickable hyperlink. The URL is not printed inline,
-						// so we always show only the link text regardless of whether it matches href.
-						result += hyperlink(styledLink, token.href) + stylePrefix;
-					} else {
-						// Fallback: print URL in parentheses when text differs from href.
-						// Compare raw token.text (not styled) against href for the equality check.
-						// For mailto: links strip the prefix (autolinked emails use text="foo@bar.com"
-						// but href="mailto:foo@bar.com").
-						const hrefForComparison = token.href.startsWith("mailto:") ? token.href.slice(7) : token.href;
-						// Bare www links already show the destination even though Marked adds http:// to href.
-						if (token.raw === token.text || token.text === token.href || token.text === hrefForComparison) {
-							result += styledLink + stylePrefix;
-						} else {
-							result += styledLink + this.theme.linkUrl(` (${token.href})`) + stylePrefix;
-						}
+					const url = this.theme.resolveLink
+						? this.theme.resolveLink(token.href)
+						: /^(https?|mailto|file):/i.test(token.href)
+							? token.href
+							: undefined;
+					const clickable = url !== undefined && getCapabilities().hyperlinks && fitsHyperlinkLimit(url);
+					// Compare the original href, not the resolved URL. Marked adds http:// to bare www links
+					// and mailto: to autolinked emails even when the text already shows the destination.
+					const showTarget =
+						(!clickable || this.theme.showLinkUrls) &&
+						token.raw !== token.text &&
+						token.text !== token.href &&
+						`mailto:${token.text}` !== token.href;
+					const target = showTarget ? this.theme.linkUrl(` (${token.href})`) : "";
+					if (url === undefined) {
+						result += linkText + target + stylePrefix;
+						break;
 					}
+					const styledLink = this.theme.link(this.theme.underline(linkText));
+					result += (clickable ? hyperlink(styledLink, url) : styledLink) + target + stylePrefix;
 					break;
 				}
 

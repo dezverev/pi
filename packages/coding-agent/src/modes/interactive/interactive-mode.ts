@@ -136,7 +136,7 @@ import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../.
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 import { ensureImageCodecs } from "../../utils/image-convert.ts";
-import { getCwdRelativePath, pathsEqual, shortenHomePath } from "../../utils/paths.ts";
+import { getCwdRelativePath, pathsEqual, resolveLinkUrl, shortenHomePath } from "../../utils/paths.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
 import { stripBom } from "../../utils/text.ts";
@@ -147,6 +147,7 @@ import { createChatViewport } from "./chat-viewport.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
+import { CompactedHistoryNoticeComponent } from "./components/compacted-history-notice.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
 import { CustomEntryComponent } from "./components/custom-entry.ts";
@@ -290,6 +291,13 @@ type CompactionCostNotice = {
 };
 
 type RenderSessionItem = AgentMessage | Extract<SessionEntry, { type: "custom" | "usage" }> | CompactionCostNotice;
+
+/** buildContextEntries prepends the summary; its first direct child starts the newer part of this branch. */
+function splitCompactedHistory(entries: SessionEntry[]): { kept: SessionEntry[]; newer: SessionEntry[] } {
+	const boundary = entries.findIndex((entry) => entry.parentId === entries[0]!.id);
+	const start = boundary < 0 ? entries.length : boundary;
+	return { kept: entries.slice(1, start), newer: entries.slice(start) };
+}
 
 function isCustomSessionEntry(item: RenderSessionItem): item is Extract<SessionEntry, { type: "custom" }> {
 	return "type" in item && item.type === "custom";
@@ -1585,9 +1593,14 @@ export class InteractiveMode {
 	}
 
 	private getMarkdownThemeWithSettings(): MarkdownTheme {
+		const settings = this.settingsManager;
 		return {
 			...getMarkdownTheme(),
-			codeBlockIndent: this.settingsManager.getCodeBlockIndent(),
+			codeBlockIndent: settings.getCodeBlockIndent(),
+			resolveLink: (href) => resolveLinkUrl(href, this.sessionManager.getCwd()),
+			get showLinkUrls() {
+				return settings.getShowLinkUrls();
+			},
 		};
 	}
 
@@ -3928,11 +3941,8 @@ export class InteractiveMode {
 					const entries = this.sessionManager.buildContextEntries();
 					if (entries[0]?.id !== event.entry.id) break;
 					this.chatContainer.clear();
-					const branch = this.sessionManager.getBranch();
-					const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
-					const entriesAfterCompaction = new Set(branch.slice(compactionIndex + 1).map((entry) => entry.id));
-					const retainedEntries = entries.slice(1);
-					this.renderSessionEntries(retainedEntries.filter((entry) => !entriesAfterCompaction.has(entry.id)));
+					const { kept, newer } = splitCompactedHistory(entries);
+					this.renderKeptEntriesBelowNotice(kept, event.entry.tokensBefore);
 					this.addMessageToChat(
 						createCompactionSummaryMessage(event.entry.summary, event.entry.tokensBefore, event.entry.timestamp),
 					);
@@ -3943,8 +3953,8 @@ export class InteractiveMode {
 							usage: event.entry.usage,
 						});
 					}
-					this.renderSessionEntries(retainedEntries.filter((entry) => entriesAfterCompaction.has(entry.id)));
-					for (const entryId of entriesAfterCompaction) this.entriesRenderedByBoundaryCompaction.add(entryId);
+					if (newer.length) this.renderSessionEntries(newer);
+					for (const entry of newer) this.entriesRenderedByBoundaryCompaction.add(entry.id);
 					this.footer.invalidate();
 					this.ui.requestRender();
 				}
@@ -4190,7 +4200,8 @@ export class InteractiveMode {
 					}
 					this.chatContainer.clear();
 					// The latest compaction is prepended for model context; append it below at its chronological position.
-					this.renderSessionEntries(entries.slice(1));
+					const { kept, newer } = splitCompactedHistory(entries);
+					this.renderKeptEntriesBelowNotice(kept, event.result.tokensBefore);
 					this.addMessageToChat(
 						createCompactionSummaryMessage(
 							event.result.summary,
@@ -4205,6 +4216,7 @@ export class InteractiveMode {
 							usage: event.result.usage,
 						});
 					}
+					if (newer.length) this.renderSessionEntries(newer);
 					this.footer.invalidate();
 				} else if (event.errorMessage) {
 					if (event.reason === "manual") {
@@ -4654,6 +4666,21 @@ export class InteractiveMode {
 			return messages;
 		});
 		this.renderSessionItems(items, messageMeta, options);
+	}
+
+	/** Only live compactions draw the summary below the retained messages. Full renders start with it. */
+	private renderKeptEntriesBelowNotice(entries: SessionEntry[], tokensBefore: number): void {
+		const spacer = new Spacer(1);
+		const notice = new CompactedHistoryNoticeComponent(tokensBefore, this.outputPad);
+		this.chatContainer.addChild(spacer);
+		this.chatContainer.addChild(notice);
+		this.renderSessionEntries(entries);
+		// Even a nonempty set of entries (e.g. only context edits) can leave the summary at the top.
+		const retained = this.chatContainer.children.slice(this.chatContainer.children.indexOf(notice) + 1);
+		if (!retained.some((child) => !(child instanceof AssistantMessageComponent) || child.hasContent())) {
+			this.chatContainer.removeChild(spacer);
+			this.chatContainer.removeChild(notice);
+		}
 	}
 
 	private addCacheWarmingUsage(entry: UsageEntry): void {
@@ -5602,6 +5629,7 @@ export class InteractiveMode {
 					availableThemes: getAvailableThemes(),
 					hideThinkingBlock: this.hideThinkingBlock,
 					mermaidRenderingMode: this.settingsManager.getMermaidRenderingMode(),
+					showLinkUrls: this.settingsManager.getShowLinkUrls(),
 					collapseChangelog: this.settingsManager.getCollapseChangelog(),
 					enableInstallTelemetry: this.settingsManager.getEnableInstallTelemetry(),
 					doubleEscapeAction: this.settingsManager.getDoubleEscapeAction(),
@@ -5728,6 +5756,12 @@ export class InteractiveMode {
 					},
 					onMermaidRenderingModeChange: (mode) => {
 						this.settingsManager.setMermaidRenderingMode(mode);
+						this.chatContainer.invalidate();
+						this.ui.requestRender();
+					},
+					onShowLinkUrlsChange: (show) => {
+						this.settingsManager.setShowLinkUrls(show);
+						// Replaying persisted history would discard streaming replies and transient tool rows.
 						this.chatContainer.invalidate();
 						this.ui.requestRender();
 					},

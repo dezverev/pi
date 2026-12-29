@@ -450,6 +450,7 @@ describe("InteractiveMode live retries", () => {
 				getShowTerminalProgress: () => false,
 				getShowCacheMissNotices: () => false,
 				getCodeBlockIndent: () => "  ",
+				getShowLinkUrls: () => false,
 			},
 		};
 		const pendingTools = new Map<string, { updateResult: (result: unknown) => void }>();

@@ -5,6 +5,7 @@ import { spawn } from "child_process";
 import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
+	cacheShellConfig,
 	getShellConfig,
 	getShellEnv,
 	killProcessTree,
@@ -134,12 +135,13 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 				stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
 				windowsHide: true,
 			});
+			// The shell is already running during stdin setup and PID tracking. Count both toward the deadline.
+			const startedAt = performance.now();
 			if (commandFromStdin) {
 				child.stdin?.on("error", () => {});
 				child.stdin?.end(command);
 			}
 			if (child.pid) trackDetachedChildPid(child.pid);
-			const startedAt = performance.now();
 			let shellExitedAfterMs: number | undefined;
 			child.once("exit", () => {
 				shellExitedAfterMs = performance.now() - startedAt;
@@ -154,13 +156,14 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 			try {
 				// Set timeout if provided.
 				if (timeoutMs !== undefined) {
+					const remainingMs = Math.max(0, timeoutMs - (performance.now() - startedAt));
 					timeoutHandle = setTimeout(() => {
 						timedOut = true;
 						exitedBeforeDeadlineAfterMs = shellExitedAfterMs;
 						// Also when the shell already exited: on Unix the group kill still reaches background
 						// processes holding the pipes. Windows cannot find them once the shell pid is gone.
 						if (child.pid) killProcessTree(child.pid);
-					}, timeoutMs);
+					}, remainingMs);
 				}
 				// Stream stdout and stderr.
 				child.stdout?.on("data", onData);
@@ -205,7 +208,10 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
  * standard local shell behavior while wrapping or rewriting commands.
  */
 export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
-	return createLocalShellOperations("bash", () => getShellConfig(options?.shellPath));
+	const discoverShell = cacheShellConfig(getShellConfig);
+	return createLocalShellOperations("bash", () =>
+		options?.shellPath ? getShellConfig(options.shellPath) : discoverShell(),
+	);
 }
 
 export interface BashSpawnContext {

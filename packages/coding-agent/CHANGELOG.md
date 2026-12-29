@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Markdown links to existing files open relative to the session directory. Enable **Show link URLs** in `/settings` to also display targets beside clickable text.
+- Live compaction marks the start of retained messages and points to `/tree` for the full history.
+
+### Fixed
+
+- Count shell setup after spawn toward the Bash timeout and reported runtime.
+- Reuse discovered Bash and PowerShell executables on Windows until they disappear.
+- Updated `semver` to 7.8.6 for [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6).
+
 ## [1.13.1] - 2026-12-28
 
 ### New Features

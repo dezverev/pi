@@ -2,15 +2,273 @@ import assert from "node:assert";
 import { describe, it } from "node:test";
 import { HStack } from "../src/components/h-stack.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
+import { Spacer } from "../src/components/spacer.ts";
 import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
 import { encodeKitty, registerKittyImageMetadata } from "../src/terminal-image.ts";
+import { type Component, Container } from "../src/tui.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
 
 function visibleLines(lines: string[]): string[] {
 	return lines.map((line) => stripTerminalSequences(line).trimEnd());
 }
+
+const WORDS = "one two three four five six seven eight nine ten";
+
+function topLine(scrollView: ScrollView, width: number): string | undefined {
+	return visibleLines(renderLayoutFrame(scrollView, width, 4, () => {}).lines)[0];
+}
+
+function rowOf(components: readonly Component[], width: number, index: number): number {
+	return components.slice(0, index).reduce((rows, component) => rows + component.render(width).length, 0);
+}
+
+function transcript(count: number): Container {
+	const document = new Container();
+	for (let i = 0; i < count; i++) document.addChild(new Text(`message ${i + 1} ${WORDS}`, 0, 0));
+	return document;
+}
+
+// #13255: rewrapping content above the viewport must not move the reader to another message.
+describe("fullscreen resize anchors", () => {
+	it("keeps the top message inside a nested container when narrowing and widening", () => {
+		const document = transcript(10);
+		const messages = document.children.slice();
+		const nested = new Container();
+		nested.children = document.children.splice(2);
+		document.addChild(nested);
+		const view = new ScrollView(document, { follow: "end", primary: true });
+
+		topLine(view, 30);
+		view.scrollTo(rowOf(messages, 30, 3));
+		assert.strictEqual(topLine(view, 30), "message 4 one two three four");
+		assert.strictEqual(topLine(view, 15), "message 4 one");
+		assert.strictEqual(topLine(view, 60), `message 4 ${WORDS}`);
+		assert.strictEqual(view.isFollowingEnd, false);
+
+		topLine(view, 15);
+		view.scrollTo(rowOf(messages, 15, 2) + 2);
+		assert.strictEqual(topLine(view, 15), "five six seven");
+		assert.strictEqual(topLine(view, 30), "five six seven eight nine ten");
+		assert.strictEqual(topLine(view, 15), "five six seven");
+	});
+
+	it("keeps the text offset across a round trip until the user scrolls", () => {
+		const document = transcript(7);
+		const long = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike";
+		document.children[0] = new Text(`a\nb\nc\n${long}`, 0, 0);
+		const view = new ScrollView(document, { follow: "end", primary: true });
+		topLine(view, 30);
+		view.scrollTo(4);
+		assert.strictEqual(topLine(view, 30), "foxtrot golf hotel india");
+		// A fraction of the message's rows would show "golf hotel".
+		assert.strictEqual(topLine(view, 15), "echo foxtrot");
+		assert.strictEqual(topLine(view, 15), "echo foxtrot");
+		assert.strictEqual(topLine(view, 30), "foxtrot golf hotel india");
+
+		assert.strictEqual(topLine(view, 15), "echo foxtrot");
+		view.scrollBy(1);
+		view.scrollBy(-1);
+		assert.strictEqual(topLine(view, 30), "alpha bravo charlie delta echo");
+		assert.strictEqual(topLine(view, 15), "echo foxtrot");
+		view.scrollBy(3);
+		assert.strictEqual(topLine(view, 15), "kilo lima mike");
+		assert.strictEqual(topLine(view, 30), "juliet kilo lima mike");
+	});
+
+	it("ignores ANSI, padding and box-drawing decorations", () => {
+		const document = transcript(7);
+		const body = new Text(WORDS, 0, 0);
+		document.children[0] = {
+			render: (width) => ["─".repeat(width), ...body.render(width).map((line) => `\x1b[38;5;123m${line}\x1b[39m`)],
+			invalidate: () => {},
+		};
+		const view = new ScrollView(document, { follow: "end" });
+		topLine(view, 15);
+		view.scrollTo(2);
+		assert.strictEqual(topLine(view, 15), "four five six");
+		assert.strictEqual(topLine(view, 30), "one two three four five six");
+	});
+
+	it("keeps the place among blank rows", () => {
+		const document = transcript(8);
+		document.children.splice(3, 0, new Spacer(3));
+		const view = new ScrollView(document, { follow: "end" });
+		topLine(view, 30);
+		view.scrollTo(rowOf(document.children, 30, 3) + 1);
+		topLine(view, 30);
+		topLine(view, 15);
+		assert.strictEqual(view.scrollTop, rowOf(document.children, 15, 3) + 1);
+	});
+
+	it("does not follow the end after a resize reaches it", () => {
+		const document = transcript(4);
+		const view = new ScrollView(document, { follow: "end" });
+		topLine(view, 15);
+		view.scrollTo(rowOf(document.children, 15, 2));
+		assert.strictEqual(topLine(view, 15), "message 3 one");
+		topLine(view, 60);
+		assert.strictEqual(view.isFollowingEnd, false);
+		assert.strictEqual(topLine(view, 15), "message 3 one");
+
+		topLine(view, 60);
+		const tail = new Text("message 5", 0, 0);
+		document.addChild(tail);
+		assert.strictEqual(topLine(view, 60), `message 1 ${WORDS}`);
+		assert.strictEqual(view.isFollowingEnd, false);
+		tail.setText("message 5 streaming update");
+		topLine(view, 60);
+		assert.strictEqual(topLine(view, 15), "message 3 one");
+		view.scrollToEnd();
+		topLine(view, 15);
+		assert.strictEqual(view.isFollowingEnd, true);
+		assert.strictEqual(view.scrollTop, document.render(15).length - 4);
+	});
+
+	it("anchors a repeated component instance at its own place", () => {
+		const document = transcript(8);
+		const separator = new Text("---", 0, 0);
+		document.children = document.children.flatMap((message) => [separator, message]);
+		const view = new ScrollView(document, { follow: "end" });
+		topLine(view, 30);
+		view.scrollTo(rowOf(document.children, 30, 6));
+		const at = (width: number): string[] =>
+			visibleLines(renderLayoutFrame(view, width, 4, () => {}).lines).slice(0, 2);
+		assert.deepStrictEqual(at(30), ["---", "message 4 one two three four"]);
+		assert.deepStrictEqual(at(15), ["---", "message 4 one"]);
+	});
+
+	it("anchors through wrappers of render() and updateLayout()", () => {
+		const document = transcript(10);
+		const render = document.render;
+		document.render = (width) => render.call(document, width).map((line) => `\x1b[1m${line}\x1b[22m`);
+		const view = new ScrollView(document, { follow: "end" });
+		const updateLayout = view.updateLayout;
+		view.updateLayout = (contentHeight, viewportHeight, requestRender) =>
+			updateLayout.call(view, contentHeight, viewportHeight, requestRender);
+		topLine(view, 30);
+		view.scrollTo(rowOf(document.children, 30, 3));
+		assert.strictEqual(topLine(view, 30), "message 4 one two three four");
+		assert.strictEqual(topLine(view, 15), "message 4 one");
+	});
+
+	it("keeps the row index when the content's rows differ from its child lines", () => {
+		for (const inPlace of [false, true]) {
+			const document = transcript(10);
+			const render = document.render;
+			document.render = (width) => {
+				const rows = render.call(document, width);
+				if (!inPlace) return ["header", ...rows];
+				rows.push("footer");
+				return rows;
+			};
+			const view = new ScrollView(document, { follow: "end" });
+			topLine(view, 30);
+			view.scrollTo(5);
+			topLine(view, 30);
+			topLine(view, 15);
+			assert.strictEqual(view.scrollTop, 5);
+		}
+	});
+
+	it("falls back to the old row when a nested leaf is replaced or no longer renders rows", () => {
+		for (const replace of [true, false]) {
+			const document = new Container();
+			const nested = transcript(8);
+			const message = new Text(`message 4 ${WORDS}`, 0, 0);
+			nested.children[3] = message;
+			document.addChild(nested);
+			const view = new ScrollView(document, { follow: "end" });
+			topLine(view, 30);
+			const row = rowOf(nested.children, 30, 3);
+			view.scrollTo(row);
+			assert.strictEqual(topLine(view, 30), "message 4 one two three four");
+			if (replace) nested.children[3] = new Text(`replaced ${WORDS}`, 0, 0);
+			else message.setText("");
+			topLine(view, 15);
+			assert.strictEqual(view.scrollTop, row);
+		}
+	});
+
+	it("anchors a direct Text child and resets after content changes at the same width", () => {
+		const text = new Text(`${WORDS}\n${WORDS}\n${WORDS}`, 0, 0);
+		const view = new ScrollView(text);
+		topLine(view, 15);
+		view.scrollTo(1);
+		assert.strictEqual(topLine(view, 15), "four five six");
+		assert.strictEqual(topLine(view, 30), "one two three four five six");
+		text.setText(`first\n${WORDS}\n${WORDS}\n${WORDS}`);
+		assert.strictEqual(topLine(view, 30), "first");
+		assert.strictEqual(topLine(view, 15), "first");
+	});
+
+	it("does not read offscreen joined rows to anchor stable frames", () => {
+		const document = new Container();
+		document.addChild(transcript(100));
+		const view = new ScrollView(document);
+		const frame = renderLayoutFrame(view, 30, 4, () => {});
+		const rows = frame.root.scrollContentLines!;
+		const first = rows[0];
+		let reads = 0;
+		Object.defineProperty(rows, 0, {
+			get() {
+				reads++;
+				return first;
+			},
+		});
+		view.scrollTo(100);
+		const next = renderLayoutFrame(view, 30, 4, () => {});
+		assert.strictEqual(next.root.scrollContentLines, rows);
+		assert.strictEqual(reads, 0);
+	});
+
+	it("uses joined rows and saved geometry when a renderer mutates its output on resize", () => {
+		const rows: string[] = [];
+		const document = new Container();
+		const nested = new Container();
+		let renders = 0;
+		nested.addChild({
+			render(width) {
+				renders++;
+				rows.length = 0;
+				if (width === 10) rows.push("abcdefghij", "klmnop");
+				else rows.push("abcde", "fghij", "klmno", "p");
+				return rows;
+			},
+			invalidate() {},
+			handleMouse: () => ({ handled: true }),
+		});
+		document.addChild(nested);
+		document.addChild(new Spacer(5));
+		const view = new ScrollView(document);
+		topLine(view, 10);
+		view.scrollTo(1);
+		assert.strictEqual(topLine(view, 10), "klmnop");
+		rows.length = 0;
+		const frame = renderLayoutFrame(view, 5, 4, () => {});
+		assert.strictEqual(visibleLines(frame.lines)[0], "klmno");
+		assert.strictEqual(renders, 3);
+		const box = frame.root.children[0]!;
+		assert.strictEqual(box.rect.y, -2);
+		const hit = document.handleMouse({
+			type: "press",
+			button: "left",
+			x: 0,
+			y: -box.rect.y,
+			screenX: 0,
+			screenY: 0,
+			width: box.rect.width,
+			height: box.rect.height,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.strictEqual(hit?.target.height, 4);
+		assert.strictEqual(hit?.target.originY, -2);
+		assert.strictEqual(renders, 3);
+	});
+});
 
 describe("viewport layout", () => {
 	it("allocates vertical grow space deterministically", () => {
