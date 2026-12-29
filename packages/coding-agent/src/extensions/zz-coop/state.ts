@@ -19,6 +19,41 @@ export interface Outcome {
 	result: string;
 }
 
+export interface JobActivity {
+	phase: "waiting" | "model" | "tool";
+	turns: number;
+	toolCalls: number;
+	activeTools: number;
+	events: number;
+	lastTool?: string;
+}
+
+export interface ProgressUpdate {
+	jobId: string;
+	activity: JobActivity;
+}
+
+export function initialActivity(): JobActivity {
+	return { phase: "waiting", turns: 0, toolCalls: 0, activeTools: 0, events: 0 };
+}
+
+export const TOOL_IDENTIFIER = /^[A-Za-z0-9_.-]{1,64}$/;
+
+function counter(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function validActivity(value: unknown): value is JobActivity {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const { phase, turns, toolCalls, activeTools, events, lastTool } = value as Record<string, unknown>;
+	if (!counter(turns) || !counter(toolCalls) || !counter(activeTools) || !counter(events)) return false;
+	if (lastTool !== undefined && (!toolCalls || typeof lastTool !== "string" || !TOOL_IDENTIFIER.test(lastTool)))
+		return false;
+	if (phase === "waiting") return turns === 0 && toolCalls === 0 && activeTools === 0 && events === 0;
+	if (!events || activeTools > toolCalls) return false;
+	return phase === (activeTools > 0 ? "tool" : "model");
+}
+
 export interface Job {
 	id: string;
 	memberId: string;
@@ -28,6 +63,7 @@ export interface Job {
 	requestedAt: number;
 	updatedAt: number;
 	result?: string;
+	progress?: JobActivity & { lastActivityAt: number };
 }
 
 export interface WorkerView {
@@ -109,9 +145,25 @@ export class CoopState {
 		this.authenticate(token);
 	}
 
-	poll(token: string): { jobs: Job[]; reports: Array<{ text: string; at: number }> } {
+	poll(token: string, progress?: unknown): { jobs: Job[]; reports: Array<{ text: string; at: number }> } {
 		const worker = this.authenticate(token);
-		worker.lastSeen = this.now();
+		const at = this.now();
+		if (progress !== undefined) {
+			if (typeof progress !== "object" || progress === null || Array.isArray(progress)) {
+				throw new CoopError(400, "progress is invalid");
+			}
+			const { jobId, activity } = progress as Partial<ProgressUpdate>;
+			if (typeof jobId !== "string" || !validActivity(activity)) throw new CoopError(400, "progress is invalid");
+			const job = this.ownedJob(worker, jobId);
+			if (job.status !== "running" || !job.progress) throw new CoopError(409, "job is not running");
+			job.updatedAt = Math.max(job.updatedAt, at);
+			if (activity.events > job.progress.events) {
+				const { phase, turns, toolCalls, activeTools, events, lastTool } = activity;
+				job.progress = { phase, turns, toolCalls, activeTools, events, lastActivityAt: job.updatedAt };
+				if (lastTool !== undefined) job.progress.lastTool = lastTool;
+			}
+		}
+		worker.lastSeen = at;
 		return {
 			jobs: [...this.jobs.values()]
 				.filter((job) => job.memberId === worker.id && (job.status === "queued" || job.status === "running"))
@@ -127,6 +179,7 @@ export class CoopState {
 			if (job.memberId === worker.id && (job.status === "queued" || job.status === "running")) {
 				job.status = "cancelled";
 				job.result = undefined;
+				delete job.progress;
 				job.updatedAt = at;
 			}
 		}
@@ -189,6 +242,7 @@ export class CoopState {
 		}
 		job.status = "running";
 		job.updatedAt = this.now();
+		job.progress = { ...initialActivity(), lastActivityAt: job.updatedAt };
 		return this.copyJob(job);
 	}
 
@@ -212,6 +266,7 @@ export class CoopState {
 		}
 		if (job.status !== "running") throw new CoopError(409, "only running jobs can finish");
 		job.status = cleanOutcome.status;
+		delete job.progress;
 		job.result = cleanOutcome.result;
 		job.updatedAt = this.now();
 		return this.copyJob(job);
@@ -300,7 +355,7 @@ export class CoopState {
 	}
 
 	private copyJob(job: Job): Job {
-		return { ...job };
+		return job.progress ? { ...job, progress: { ...job.progress } } : { ...job };
 	}
 
 	private now(): number {

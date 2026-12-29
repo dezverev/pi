@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Live worker progress](docs/zz-coop.md):** Hosts can now monitor delegated jobs in real time, including worker activity, current phase, turn counts, tool usage, and last activity timestamps.
+
+### Added
+
+- `zz_coop` now reports live worker activity in `jobs` and `get`, including the current phase, turn and tool counts, and last activity time.
+
 ## [1.13.1] - 2026-12-28
 
 ### New Features

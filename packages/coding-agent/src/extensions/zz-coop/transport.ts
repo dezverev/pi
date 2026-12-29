@@ -9,7 +9,16 @@ import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import { checkServerIdentity, connect as connectTls } from "node:tls";
 import { promisify } from "node:util";
-import { CoopError, CoopState, type Job, LIMITS, type Outcome, type Snapshot } from "./state.ts";
+import {
+	CoopError,
+	CoopState,
+	type Job,
+	LIMITS,
+	type Outcome,
+	type ProgressUpdate,
+	type Snapshot,
+	validActivity,
+} from "./state.ts";
 
 const execFileAsync = promisify(execFile);
 const REQUEST_LIMIT = 128 * 1024;
@@ -25,7 +34,7 @@ export interface CoopClient {
 	id: string;
 	name: string;
 	hostLabel: string;
-	poll(signal?: AbortSignal): Promise<{ jobs: Job[]; reports: Array<{ text: string; at: number }> }>;
+	poll(signal?: AbortSignal, progress?: ProgressUpdate): Promise<Pick<Snapshot, "jobs" | "reports">>;
 	start(jobId: string, signal?: AbortSignal): Promise<Job>;
 	reject(jobId: string, signal?: AbortSignal): Promise<Job>;
 	finish(jobId: string, outcome: Outcome, signal?: AbortSignal): Promise<Job>;
@@ -338,7 +347,7 @@ async function serveApi(request: IncomingMessage, response: ServerResponse, stat
 	state.assertWorker(token);
 	const body = await readBody(request);
 	if (path === "/api/poll") {
-		sendJson(response, 200, state.poll(token));
+		sendJson(response, 200, state.poll(token, body.progress));
 	} else if (path === "/api/start") {
 		sendJson(response, 200, state.start(token, body.jobId as string));
 	} else if (path === "/api/reject") {
@@ -677,6 +686,14 @@ function validJob(value: unknown, workerId: string, expected?: string): value is
 		timestamp(value.updatedAt) &&
 		typeof value.status === "string" &&
 		["queued", "running", "completed", "failed", "rejected", "cancelled"].includes(value.status) &&
+		(value.progress === undefined ||
+			(value.status === "running" &&
+				record(value.progress) &&
+				timestamp(value.progress.lastActivityAt) &&
+				validActivity(value.progress) &&
+				Object.keys(value.progress).every((key) =>
+					["phase", "turns", "toolCalls", "activeTools", "events", "lastTool", "lastActivityAt"].includes(key),
+				))) &&
 		(value.result === undefined || remoteText(value.result, LIMITS.result))
 	);
 }
@@ -748,8 +765,8 @@ function workerClient(credentials: Credentials, { id: workerId, name, token }: J
 		id: workerId,
 		name,
 		hostLabel,
-		async poll(nextSignal) {
-			return validatePoll(await apiCall(credentials, "/api/poll", token, {}, nextSignal), workerId);
+		async poll(nextSignal, progress) {
+			return validatePoll(await apiCall(credentials, "/api/poll", token, { progress }, nextSignal), workerId);
 		},
 		start: (jobId, nextSignal) => jobCall("/api/start", jobId, {}, nextSignal),
 		reject: (jobId, nextSignal) => jobCall("/api/reject", jobId, {}, nextSignal),

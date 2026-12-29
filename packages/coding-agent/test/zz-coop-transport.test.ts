@@ -354,6 +354,25 @@ test("client lifecycle scopes jobs, shares reports, rejects other workers and re
 	expect(host.state.snapshot().members.some((member) => member.id === alice.id)).toBe(false);
 });
 
+test("poll updates running progress only for the owner and preserves it on plain polls", async () => {
+	const host = await start();
+	const owner = await joinHost(host.address, "owner", "runner");
+	const other = await joinHost(host.address, "other", "runner");
+	const job = host.state.delegate(owner.id, "task");
+	await owner.start(job.id);
+	const activity = { phase: "tool", turns: 1, toolCalls: 1, activeTools: 1, events: 3, lastTool: "read" } as const;
+	const update = { jobId: job.id, activity };
+	const { jobs } = await owner.poll(undefined, update);
+	expect(jobs[0].progress).toEqual({ ...activity, lastActivityAt: jobs[0].updatedAt });
+	expect(host.state.getJob(job.id)).toEqual(jobs[0]);
+
+	await expect(other.poll(undefined, update)).rejects.toMatchObject({ status: 404 });
+	const malformed = { jobId: job.id, activity: { ...activity, events: -1 } };
+	await expect(owner.poll(undefined, malformed)).rejects.toMatchObject({ status: 400 });
+	expect((await owner.poll()).jobs).toEqual(jobs);
+	expect((await other.poll()).jobs).toEqual([]);
+});
+
 test("client accepts maximum multibyte results and large valid polls", async () => {
 	const resultHost = await start();
 	const resultClient = await joinHost(resultHost.address, "result-worker", "runner");
@@ -394,6 +413,22 @@ test("poll rejects malformed jobs and reports without retaining invalid state", 
 		/invalid response/,
 	);
 	expect(validatePoll({ jobs: [job], reports: [] }, TEST_WORKER_ID)).toEqual({ jobs: [job], reports: [] });
+
+	const running = { ...job, status: "running" };
+	const activity = { phase: "model", turns: 1, toolCalls: 0, activeTools: 0, events: 1 };
+	const progress = { ...activity, lastActivityAt: 5 };
+	expect(validatePoll({ jobs: [running], reports: [] }, TEST_WORKER_ID).jobs).toEqual([running]);
+	for (const invalid of [
+		{ ...job, progress },
+		{ ...running, progress: null },
+		{ ...running, progress: activity },
+		{ ...running, progress: { ...progress, lastActivityAt: 1e18 } },
+		{ ...running, progress: { ...progress, turns: -1 } },
+		{ ...running, progress: { ...progress, toolCalls: 1, lastTool: "private/path" } },
+		{ ...running, progress: { ...progress, output: "unexpected" } },
+	]) {
+		expect(() => validatePoll({ jobs: [invalid], reports: [] }, TEST_WORKER_ID)).toThrow(/invalid response/);
+	}
 });
 
 test("client abort closes an in-flight socket without hanging", async () => {
