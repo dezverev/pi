@@ -1,4 +1,4 @@
-# How to not be a retard by rewriting working plugins
+# How to not rewrite working plugins
 
 ## What went wrong
 

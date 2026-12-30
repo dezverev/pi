@@ -1,4 +1,4 @@
-# How to not be a retard by dropping working functionality
+# How to not drop working functionality
 
 ## The failure
 
