@@ -4,13 +4,13 @@
 
 ### New Features
 
-- **[Smarter stall detection](docs/settings.md#network-and-retries):** zzpi recognizes reasoning and provider-side tool activity instead of interrupting responses after three minutes of silence.
-- **[Automatic recovery](docs/settings.md#network-and-retries):** Stalled responses retry automatically without losing completed work or replaying earlier tools.
+- **[Smarter stall detection](https://github.com/dezverev/pi/blob/v1.13.4/packages/coding-agent/docs/settings.md#network-and-retries):** zzpi recognizes reasoning and provider-side tool activity instead of interrupting responses after three minutes of silence.
+- **[Automatic recovery](https://github.com/dezverev/pi/blob/v1.13.4/packages/coding-agent/docs/settings.md#network-and-retries):** Stalled responses retry automatically without losing completed work or replaying earlier tools.
 - **[Streamlined standalone releases](https://github.com/dezverev/pi#getting-started):** Verified binaries for Windows, Linux and macOS are built from independent, checked-in model catalogs.
 
 ### Changed
 
-- After three minutes without model progress, zzpi shows a waiting notice instead of interrupting the response. Reasoning and recognized provider-side tool activity reset the timer; keepalives alone do not. [Network timeouts](docs/settings.md#network-and-retries) remain independent.
+- After three minutes without model progress, zzpi shows a waiting notice instead of interrupting the response. Reasoning and recognized provider-side tool activity reset the timer; keepalives alone do not. [Network timeouts](https://github.com/dezverev/pi/blob/v1.13.4/packages/coding-agent/docs/settings.md#network-and-retries) remain independent.
 - Builds use verified local model snapshots instead of downloading catalogs. Bundled model definitions and runtime refresh behavior are unchanged.
 - Releases now provide six standalone archives for macOS, Linux and Windows on x64 and ARM64, plus `SHA256SUMS`. The Nix `stable` branch no longer receives updates. Nix users should switch to the [standalone installer](https://github.com/dezverev/pi#getting-started).
 
