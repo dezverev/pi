@@ -362,6 +362,87 @@ describe("createAgentSession stream options", () => {
 		expect(options?.maxRetryDelayMs).toBe(3000);
 	});
 
+	// #20: hosted tool progress can be visible only on the raw provider stream.
+	it.each(["normal", "inherited", "explicit", "direct"])("observes raw progress on %s requests", async (path) => {
+		const model = createModel("openai-responses");
+		const auth = AuthStorage.create(join(agentDir, "auth.json"));
+		await auth.modify(model.provider, async () => ({ type: "api_key", key: "test-api-key" }));
+		const registry = await createModelRegistry(auth, join(agentDir, "models.json"));
+		const source = createAssistantMessageEventStream();
+		const started = Promise.withResolvers<void>();
+		const dispatch = vi.fn((_model: Model<Api>, _context: unknown, _options?: SimpleStreamOptions) => {
+			started.resolve();
+			return source;
+		});
+		const worker = path === "inherited" || path === "explicit";
+		const provider = vi.fn((...args: Parameters<typeof dispatch>) => dispatch(...args));
+		registry.registerProvider(model.provider, { api: model.api, streamSimple: provider });
+		const sessionManager = SessionManager.inMemory(cwd);
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model,
+			modelRuntime: getModelRuntime(registry),
+			settingsManager: SettingsManager.inMemory(),
+			sessionManager,
+			tools: [],
+			subagentHost: worker ? "worker" : "sdk",
+			sidetaskWorker: path === "inherited",
+			inheritedStream: path === "inherited" ? dispatch : undefined,
+			explicitWorker: path === "explicit" ? { stream: dispatch, beforeTool: vi.fn() } : undefined,
+		});
+		vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+		try {
+			const events: string[] = [];
+			session.subscribe((event) => {
+				if (event.type === "response_waiting") throw new Error("broken observer");
+			});
+			session.subscribe((event) => {
+				if (event.type === "response_waiting") events.push(event.waiting ? "waiting" : "resumed");
+				if (event.type === "auto_retry_start") events.push("retry");
+			});
+			const result = Promise.resolve();
+			const callback = vi.fn((_data: unknown, _model: Model<Api>) => {
+				events.push("callback");
+				return result;
+			});
+			session.agent.onProviderStreamEvent = callback;
+			const direct = path === "direct";
+			const request = { sessionId: sessionManager.getSessionId(), onProviderStreamEvent: callback };
+			const completion = direct
+				? (await session.agent.streamFunction(model, normalizeContext({ messages: [] }), request)).result()
+				: session.prompt("test");
+			await started.promise;
+			const messageCount = session.messages.length;
+			const [requested, , options] = dispatch.mock.calls[0];
+			await vi.advanceTimersByTimeAsync(180_000);
+			expect(events).toEqual(direct ? [] : ["waiting"]);
+			expect(options?.signal?.aborted).toBe(false);
+			const raw = { type: "response.web_search_call.searching", item_id: "ws_1", output_index: 0 };
+			expect(options?.onProviderStreamEvent?.(raw, requested)).toBe(result);
+			expect(callback).toHaveBeenCalledExactlyOnceWith(raw, requested);
+			expect(events).toEqual(direct ? ["callback"] : ["waiting", "resumed", "callback"]);
+			expect(request.onProviderStreamEvent).toBe(callback);
+			expect(session.agent.onProviderStreamEvent).toBe(callback);
+
+			// Past the original hard deadline, the same request must still be live.
+			await vi.advanceTimersByTimeAsync(421_000);
+			expect(options?.signal?.aborted).toBe(false);
+			source.end(createDoneMessage(model.api));
+			await completion;
+			expect(dispatch).toHaveBeenCalledOnce();
+			expect(provider).toHaveBeenCalledTimes(worker ? 0 : 1);
+			expect(events).toEqual(direct ? ["callback"] : ["waiting", "resumed", "callback", "waiting", "resumed"]);
+			expect(session.messages.slice(messageCount)).toMatchObject(
+				direct ? [] : [{ role: "assistant", stopReason: "stop" }],
+			);
+		} finally {
+			vi.useRealTimers();
+			session.dispose();
+			registry.unregisterProvider(model.provider);
+		}
+	});
+
 	// Regression test for #9784.
 	it("forwards provider stream events to extensions", async () => {
 		const providerEvent = { openrouter_metadata: { strategy: "direct" } };

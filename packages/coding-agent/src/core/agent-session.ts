@@ -146,7 +146,12 @@ import { NestedToolCallRunner } from "./nested-tool-calls.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import { NativeResultOrigins, RequestProvenance } from "./request-provenance.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
-import { describeResponseStop, managedStopGuidance, responseStopFor } from "./response-watchdog.ts";
+import {
+	describeResponseStop,
+	isDiscardedIdleResponse,
+	managedStopGuidance,
+	responseStopFor,
+} from "./response-watchdog.ts";
 import { exportSessionToJsonl } from "./session-export.ts";
 import {
 	type BranchSummaryEntry,
@@ -333,6 +338,7 @@ export type AgentSessionEvent =
 	  }
 	| ReturnType<TaskTools["outcome"]>
 	| { type: "agent_settled"; aborted: boolean }
+	| { type: "response_waiting"; waiting: boolean }
 	| {
 			type: "queue_update";
 			steering: readonly string[];
@@ -1298,11 +1304,27 @@ export class AgentSession {
 		return { summaries: [], diagnostics: [] };
 	}
 
-	private _projectionChanged = () => {
+	private _projectionChanged = (edit?: ContextEditEntry) => {
 		this.#clearRecall();
 		this.#forgetLearning();
 		this.#wrapCandidate = undefined;
-		this._requestProvenance?.invalidate(true);
+		// Omitting the just-stalled response cannot change any earlier worker's inherited prefix.
+		// Check the live watchdog identity, not just the persisted display marker.
+		let source =
+			this.isRetrying && edit?.retry === "no_response_progress" && edit.replacement === null && edit.parentId
+				? this.sessionManager.getEntry(edit.parentId)
+				: undefined;
+		// An extension may have appended audit metadata after the last model-visible message.
+		while (source?.type === "custom" || source?.type === "usage") {
+			source = source.parentId ? this.sessionManager.getEntry(source.parentId) : undefined;
+		}
+		const idleOmission =
+			source?.type === "message" &&
+			source.id === edit?.targetId &&
+			source.message.role === "assistant" &&
+			source.message === this.agent.state.messages.at(-1) &&
+			isDiscardedIdleResponse(source.message);
+		if (!idleOmission) this._requestProvenance?.invalidate(true);
 		if (this._taskTools?.trackingEvidence) this._taskTools.project(this.sessionManager.buildSessionProjection());
 	};
 
@@ -2080,7 +2102,7 @@ export class AgentSession {
 						messages: [message],
 					});
 				}
-				let delivery = deliveryRequest && this._taskTools?.watch(projection, deliveryRequest);
+				let delivery = deliveryRequest && this._taskTools?.watch(projection, deliveryRequest, failed);
 				if (this._foreground && this._taskManager) {
 					delivery = this._taskManager.watchImplementationReview(
 						this._foreground.currentRunId,
@@ -2525,6 +2547,11 @@ export class AgentSession {
 		}
 	}
 
+	/** @internal Transient watchdog state for the current model request. */
+	_emitResponseWaiting(waiting: boolean): void {
+		this._emit({ type: "response_waiting", waiting }, true);
+	}
+
 	private _emitQueueUpdate(): void {
 		this._emit({
 			type: "queue_update",
@@ -2681,7 +2708,9 @@ export class AgentSession {
 
 				// Reset retry counter immediately on successful assistant response
 				// This prevents accumulation across multiple LLM calls within a turn
-				if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
+				if (assistantMsg.stopReason === "aborted" || this._agentRunAbortRequested) {
+					this._finishCancelledRetry();
+				} else if (assistantMsg.stopReason !== "error" && this._retryAttempt > 0) {
 					this._emit({
 						type: "auto_retry_end",
 						success: true,
@@ -2767,9 +2796,10 @@ export class AgentSession {
 		if (unresolvedProjectedTarget) {
 			throw new Error("Cannot persist recovery omission because a projected message has no source entry");
 		}
+		const retry = isDiscardedIdleResponse(message) ? "no_response_progress" : undefined;
 		for (const targetId of targetIds) {
 			if (!targetId) continue;
-			const editId = this.sessionManager.appendContextEdit(targetId, null);
+			const editId = this.sessionManager.appendContextEdit(targetId, null, retry);
 			const entry = this.sessionManager.getEntry(editId);
 			if (entry) this._emit({ type: "entry_appended", entry });
 		}
@@ -3648,12 +3678,13 @@ export class AgentSession {
 					this._lastAssistantMessage = undefined;
 					break;
 				}
-				if (await this._handlePostAgentRun()) {
-					if (this._agentRunAbortRequested) break;
+				const disposition = await this._handlePostAgentRun();
+				// Don't resume a cancelled generation ahead of a queued follow-up during settlement.
+				if (this._agentRunAbortRequested || disposition === "stop") break;
+				if (disposition === "continue") {
 					await this.agent.continue();
 					continue;
 				}
-				if (this._agentRunAbortRequested) break;
 				if (tasks?.notVerifiedReason) break;
 				if (tasks?.hasRequirements) {
 					if (tasks.liveRequired.length) await this._parkForSettlement(tasks, goal);
@@ -3829,24 +3860,29 @@ export class AgentSession {
 		return messages;
 	}
 
-	private async _handlePostAgentRun(): Promise<boolean> {
+	private async _handlePostAgentRun(): Promise<"continue" | "settle" | "stop"> {
 		const message = this._lastAssistantMessage;
 		this._lastAssistantMessage = undefined;
 		if (this._agentRunAbortRequested) {
 			this._finishCancelledRetry();
-			return false;
+			return "stop";
 		}
-		if (!message) return this.agent.hasQueuedMessages();
+		if (!message) return this.agent.hasQueuedMessages() ? "continue" : "settle";
 
-		const stopped = responseStopFor(message);
-		if (!stopped && this._isRetryableError(message) && (await this._prepareRetry(message))) {
-			if (this._agentRunAbortRequested) this._finishCancelledRetry();
-			this._failedResponse = message;
-			return !this._agentRunAbortRequested;
-		}
-		if (this._agentRunAbortRequested) {
-			this._finishCancelledRetry();
-			return false;
+		if (this._isRetryableError(message)) {
+			const retry = await this._prepareRetry(message);
+			if (this._agentRunAbortRequested) {
+				this._finishCancelledRetry();
+				return "stop";
+			}
+			if (retry === "cancelled") {
+				if (this._taskTools?.guarded) this._taskTools.notVerifiedReason ??= "response_stopped";
+				return "stop";
+			}
+			if (retry === "retry") {
+				this._failedResponse = message;
+				return "continue";
+			}
 		}
 
 		if (message.stopReason === "error" && this._retryAttempt > 0) {
@@ -3859,20 +3895,19 @@ export class AgentSession {
 			this._retryAttempt = 0;
 		}
 
+		const stopped = responseStopFor(message);
 		if (stopped) {
+			if (stopped.reason === "no_response_progress") this.workerTaskContext?.responseStopped?.(stopped);
 			// Stopping one response does not authorize cancelling other committed tasks.
 			if (this._taskTools?.guarded) this._taskTools.notVerifiedReason ??= "response_stopped";
-			return false;
+			return "stop";
 		}
 		if (this._taskTools?.guarded && message.stopReason === "error") this._taskTools.notVerifiedReason ??= "error";
-		if (this._taskTools?.notVerifiedReason) return this.agent.hasQueuedMessages();
-		if (await this._checkCompaction(message)) {
-			return !this._agentRunAbortRequested;
-		}
+		if (!this._taskTools?.notVerifiedReason && (await this._checkCompaction(message))) return "continue";
 
 		// The low-level loop drains both queues before agent_end. Messages queued by
 		// agent_end handlers require a fresh run before pre-settlement handlers fire.
-		return !this._agentRunAbortRequested && this.agent.hasQueuedMessages();
+		return this.agent.hasQueuedMessages() ? "continue" : "settle";
 	}
 
 	private _requireGoalAnalyzer(): ToolDefinition {
@@ -7865,6 +7900,7 @@ export class AgentSession {
 	 * Context overflow errors are NOT retryable (handled by compaction instead).
 	 */
 	private _isRetryableError(message: AssistantMessage): boolean {
+		if (responseStopFor(message)) return isDiscardedIdleResponse(message);
 		// Context overflow is handled by compaction, not retry.
 		if (isContextOverflow(message, this._effectiveContextWindow(this._modelForMessage(message) ?? this.model))) {
 			return false;
@@ -7915,50 +7951,52 @@ export class AgentSession {
 		});
 	}
 
-	/**
-	 * Prepare a retryable error for continuation with exponential backoff.
-	 * @returns true if the caller should continue the agent, false otherwise
-	 */
-	private async _prepareRetry(message: AssistantMessage): Promise<boolean> {
+	/** Distinguish user cancellation from an unavailable retry so queued input cannot restart it. */
+	private async _prepareRetry(message: AssistantMessage): Promise<"retry" | "cancelled" | "unavailable"> {
 		const settings = this.settingsManager.getRetrySettings();
-		if (!settings.enabled) {
-			return false;
-		}
-
+		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) return "unavailable";
 		this._retryAttempt++;
-
-		if (this._retryAttempt > settings.maxRetries) {
-			// Preserve the completed attempt count so post-run handling can emit the final failure.
-			this._retryAttempt--;
-			return false;
-		}
 
 		const delayMs = retryDelayMs(settings, this._retryAttempt);
 
-		this._emit({
-			type: "auto_retry_start",
-			attempt: this._retryAttempt,
-			maxAttempts: settings.maxRetries,
-			delayMs,
-			errorMessage: message.errorMessage || "Unknown error",
-		});
-
-		// Keep the failed attempt in raw history while durably omitting it from model projection.
-		this._omitRecoveryAttempt(message);
-
-		// Wait with exponential backoff (abortable)
+		const stopped = responseStopFor(message);
+		// A start listener can cancel synchronously, before sleep registers its abort handler.
 		this._retryAbortController = new AbortController();
 		try {
-			await sleep(delayMs, this._retryAbortController.signal);
-		} catch {
-			// Aborted during sleep - emit end event so UI can clean up
-			this._finishCancelledRetry();
-			return false;
+			this._emit({
+				type: "auto_retry_start",
+				attempt: this._retryAttempt,
+				maxAttempts: settings.maxRetries,
+				delayMs,
+				errorMessage: stopped ? describeResponseStop(stopped) : message.errorMessage || "Unknown error",
+			});
+
+			// Keep the failed attempt in raw history while durably omitting it from model projection.
+			this._omitRecoveryAttempt(message);
+			try {
+				await sleep(delayMs, this._retryAbortController.signal);
+				return "retry";
+			} catch {
+				this._finishCancelledRetry();
+				return "cancelled";
+			}
+		} catch (error) {
+			// A persistence failure must not leave the announced countdown or its Escape binding active.
+			const attempt = this._retryAttempt;
+			this._retryAttempt = 0;
+			this._emit(
+				{
+					type: "auto_retry_end",
+					success: false,
+					attempt,
+					finalError: error instanceof Error ? error.message : String(error),
+				},
+				true,
+			);
+			throw error;
 		} finally {
 			this._retryAbortController = undefined;
 		}
-
-		return true;
 	}
 
 	/**

@@ -159,6 +159,10 @@ See [Themes](themes.md) and [Terminal Setup](terminal-setup.md) for format and p
 | `retry.provider.maxRetries` | number | `0` | Provider-level retry attempts. |
 | `retry.provider.maxRetryDelayMs` | number | `60000` | Maximum server-requested delay in milliseconds. Set to `0` to disable the limit. |
 
+After **3 minutes** without model progress, Pi shows a waiting notice and keeps the request open. New text, reasoning, tool arguments or recognized provider-side tool activity clear the notice and restart the timer. Connection keepalives and repeated status updates do not count as progress. The timer does not run while Pi executes a local tool.
+
+After **10 minutes** without progress, Pi discards the incomplete response and, if retries are enabled, continues from the last completed step without replaying completed tools. Network timeouts are independent: a connection can fail earlier and enter backoff immediately. Stalls and other transient failures share the same retry limit (by default, three retries after 2, 4, and 8 seconds). Press Escape during the countdown to cancel. Repetitive tool arguments stop the response without retrying.
+
 Keep `retry.provider.maxRetries` at `0` unless provider-level retries are required. Provider retries can delay Pi from handling quota and usage-limit errors itself.
 
 ## Shell

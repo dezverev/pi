@@ -178,6 +178,8 @@ export interface ContextEditEntry extends SessionEntryBase {
 	targetId: string;
 	/** Null omits the target from model context. A value replaces only its content. */
 	replacement: { content: ContextEditableContent } | null;
+	/** Transcript display only; not proof that the original response stalled. */
+	retry?: "no_response_progress";
 }
 
 /** Session entry - has id/parentId for tree structure (returned by "read" methods in SessionManager) */
@@ -1026,10 +1028,10 @@ export class SessionManager {
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
 	#movementOwner?: symbol;
-	#invalidateProjection?: () => void;
+	#invalidateProjection?: (edit?: ContextEditEntry) => void;
 
 	/** Authorize individual synchronous operations, never an ambient callback or async scope. */
-	acquireMovementLease(invalidateProjection?: () => void): SessionMovementLease {
+	acquireMovementLease(invalidateProjection?: (edit?: ContextEditEntry) => void): SessionMovementLease {
 		this.#assertMovementOwner();
 		const owner = Symbol();
 		this.#movementOwner = owner;
@@ -1286,7 +1288,8 @@ export class SessionManager {
 			this.leafId = previousLeafId;
 			throw error;
 		}
-		if (entry.type === "context_edit" || entry.type === "compaction") this.#invalidateProjection?.();
+		if (entry.type === "context_edit") this.#invalidateProjection?.(entry);
+		else if (entry.type === "compaction") this.#invalidateProjection?.();
 	}
 
 	/** Append a message as child of current leaf, then advance leaf. Returns entry id.
@@ -1459,7 +1462,11 @@ export class SessionManager {
 	}
 
 	/** Append a branch-local edit to an earlier model-visible entry. */
-	appendContextEdit(targetId: string, replacement: ContextEditEntry["replacement"]): string {
+	appendContextEdit(
+		targetId: string,
+		replacement: ContextEditEntry["replacement"],
+		retry?: ContextEditEntry["retry"],
+	): string {
 		if (
 			replacement !== null &&
 			(typeof replacement !== "object" ||
@@ -1494,6 +1501,7 @@ export class SessionManager {
 			timestamp: new Date().toISOString(),
 			targetId,
 			replacement: normalizedReplacement,
+			...(retry && { retry }),
 		};
 		this._appendEntry(entry);
 		return entry.id;

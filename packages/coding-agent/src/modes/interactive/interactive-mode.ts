@@ -109,6 +109,7 @@ import { findMatchingProviders } from "../../core/provider-matching.ts";
 import { RADIUS_PROVIDER_ID } from "../../core/radius.ts";
 import { planRadiusMcpServer } from "../../core/radius-mcp.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
+import { isDiscardedIdleResponse } from "../../core/response-watchdog.ts";
 import {
 	formatMissingSessionCwdPrompt,
 	getMissingSessionCwdOptions,
@@ -530,6 +531,7 @@ export class InteractiveMode {
 	private activeWorkingIndicatorEmbedded = false;
 	private readonly idleStatus = new IdleStatus();
 	private workingMessage: string | undefined = undefined;
+	private responseWaiting = false;
 	private workingVisible = true;
 	private workingIndicatorOptions: WorkingIndicatorOptions | undefined = undefined;
 	private readonly defaultWorkingMessage = "Working";
@@ -555,6 +557,7 @@ export class InteractiveMode {
 	private streamingComponent: AssistantMessageComponent | undefined = undefined;
 	private readonly entriesRenderedByBoundaryCompaction = new Set<string>();
 	private streamingMessage: AssistantMessage | undefined = undefined;
+	private streamingToolPreviews: Set<string> | undefined;
 
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
@@ -2595,18 +2598,19 @@ export class InteractiveMode {
 		}
 	}
 
+	private get workingLabel(): string {
+		if (!this.responseWaiting) return this.workingMessage ?? this.defaultWorkingMessage;
+		const notice = "Still waiting for model progress (3 min)";
+		return this.workingMessage ? `${this.workingMessage} · ${notice}` : notice;
+	}
+
 	private showWorkingStatusIndicator(): void {
 		const colorFn = isEmbeddedStatus(this.editor)
 			? (text: string) =>
 					(this.editor.borderColor ?? theme.getThinkingBorderColor(this.session.thinkingLevel || "off"))(text)
 			: undefined;
 		this.showStatusIndicator(
-			new WorkingStatusIndicator(
-				this.ui,
-				this.workingMessage ?? this.defaultWorkingMessage,
-				this.workingIndicatorOptions,
-				colorFn,
-			),
+			new WorkingStatusIndicator(this.ui, this.workingLabel, this.workingIndicatorOptions, colorFn),
 		);
 	}
 
@@ -2724,6 +2728,7 @@ export class InteractiveMode {
 		this.defaultEditor.onExtensionShortcut = undefined;
 		this.updateTerminalTitle();
 		this.workingMessage = undefined;
+		this.responseWaiting = false;
 		this.workingVisible = true;
 		this.setWorkingIndicator();
 		if (this.activeStatusIndicator?.kind === "working") {
@@ -2908,7 +2913,7 @@ export class InteractiveMode {
 			setWorkingMessage: (message) => {
 				this.workingMessage = message;
 				if (this.activeStatusIndicator?.kind === "working") {
-					this.activeStatusIndicator.setMessage(message ?? this.defaultWorkingMessage);
+					this.activeStatusIndicator.setMessage(this.workingLabel);
 				}
 			},
 			setWorkingVisible: (visible) => this.setWorkingVisible(visible),
@@ -3898,6 +3903,13 @@ export class InteractiveMode {
 				}
 				break;
 
+			case "response_waiting":
+				this.responseWaiting = event.waiting;
+				if (this.activeStatusIndicator?.kind === "working") {
+					this.activeStatusIndicator.setMessage(this.workingLabel);
+				}
+				break;
+
 			case "turn_start":
 				if (this.settingsManager.getShowTerminalProgress()) {
 					this.ui.terminal.setProgress(true);
@@ -3990,6 +4002,7 @@ export class InteractiveMode {
 						this.getMarkdownTransformers(),
 					);
 					this.streamingComponent.deferError = true;
+					this.streamingToolPreviews = new Set();
 					this.streamingMessage = event.message;
 					this.chatContainer.addChild(this.streamingComponent);
 					this.streamingComponent.updateContent(this.streamingMessage, true);
@@ -4021,6 +4034,7 @@ export class InteractiveMode {
 								component.setExpanded(this.toolOutputExpanded);
 								this.chatContainer.addChild(component);
 								this.pendingTools.set(content.id, component);
+								this.streamingToolPreviews?.add(content.id);
 							} else {
 								const component = this.pendingTools.get(content.id);
 								if (component) {
@@ -4052,13 +4066,19 @@ export class InteractiveMode {
 						if (!errorMessage) {
 							errorMessage = this.streamingMessage.errorMessage || "Error";
 						}
-						for (const [, component] of this.pendingTools.entries()) {
-							component.updateResult({
-								content: [{ type: "text", text: errorMessage }],
-								isError: true,
-							});
+						const discardedIdleResponse = isDiscardedIdleResponse(this.streamingMessage);
+						for (const [id, component] of this.pendingTools) {
+							if (discardedIdleResponse) {
+								if (!this.streamingToolPreviews?.has(id)) continue;
+								this.chatContainer.removeChild(component);
+							} else {
+								component.updateResult({
+									content: [{ type: "text", text: errorMessage }],
+									isError: true,
+								});
+							}
+							this.pendingTools.delete(id);
 						}
-						this.pendingTools.clear();
 						if (
 							this.streamingMessage.stopReason === "error" &&
 							!this.streamingMessage.content.some((block) => block.type === "toolCall")
@@ -4077,6 +4097,7 @@ export class InteractiveMode {
 					}
 					this.streamingComponent = undefined;
 					this.streamingMessage = undefined;
+					this.streamingToolPreviews = undefined;
 					this.footer.invalidate();
 				}
 				this.ui.requestRender();
@@ -4108,6 +4129,7 @@ export class InteractiveMode {
 					this.chatContainer.addChild(component);
 					this.pendingTools.set(event.toolCallId, component);
 				}
+				this.streamingToolPreviews?.delete(event.toolCallId);
 				component.markExecutionStarted();
 				this.ui.requestRender();
 				break;
@@ -4134,6 +4156,7 @@ export class InteractiveMode {
 			}
 
 			case "agent_end":
+				this.responseWaiting = false;
 				// Exhaustion also reports willRetry=false, but auto_retry_end owns its final error.
 				if (!event.willRetry && !this.session.retryAttempt) this.resolvePendingFailure("show");
 				if (this.settingsManager.getShowTerminalProgress()) {
@@ -4641,10 +4664,11 @@ export class InteractiveMode {
 		// Selection coordinates point into the transcript being replaced (#9311).
 		if (this.renderer instanceof TuiAltScreen) this.renderer.resetTextSelection();
 		// Keep the raw transcript; only use the latest edit to identify omitted retry failures.
-		const omitted = new Set<string>();
+		const omitted = new Map<string, { idleRetry: boolean }>();
 		for (const entry of entries) {
 			if (entry.type !== "context_edit") continue;
-			if (entry.replacement === null) omitted.add(entry.targetId);
+			if (entry.replacement === null)
+				omitted.set(entry.targetId, { idleRetry: entry.retry === "no_response_progress" });
 			else omitted.delete(entry.targetId);
 		}
 		const messageMeta = new Map<AgentMessage, { id: string; timestamp: string; suppressError: boolean }>();
@@ -4657,7 +4681,13 @@ export class InteractiveMode {
 				messageMeta.set(msg, {
 					id: entry.id,
 					timestamp: entry.timestamp,
-					suppressError: omitted.has(entry.id) && msg.role === "assistant" && isRetryableAssistantError(msg),
+					suppressError:
+						msg.role === "assistant" &&
+						omitted.has(entry.id) &&
+						(isRetryableAssistantError(msg) ||
+							(omitted.get(entry.id)?.idleRetry === true &&
+								msg.stopReason === "error" &&
+								msg.content.length === 0)),
 				});
 			}
 			if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage && messages.length > 0) {

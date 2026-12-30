@@ -480,19 +480,44 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			// Keep the original turn signal for warm starts and provenance. Only transport gets the
 			// per-response abort signal; a stalled generation must not cancel another tool or task.
-			const watch = (start: (requestSignal: AbortSignal) => ReturnType<StreamFn>) =>
-				watchModelResponse(model, signal, start, (stop) => {
-					if (options?.sessionId === sessionManager.getSessionId()) cacheWarmer.cancel();
-					responseStopped?.(stop);
-				});
+			const watch = (
+				dispatch: ModelsSimpleStreamOptions,
+				start: (request: ModelsSimpleStreamOptions) => ReturnType<StreamFn>,
+			) => {
+				const { onProviderStreamEvent } = dispatch;
+				const turn =
+					signal && signal === session.agent.signal && dispatch.sessionId === sessionManager.getSessionId();
+				return watchModelResponse(
+					model,
+					signal,
+					(requestSignal, observeProviderEvent) =>
+						start({
+							...dispatch,
+							signal: requestSignal,
+							onProviderStreamEvent: (data, requestModel) => {
+								observeProviderEvent(data);
+								return onProviderStreamEvent?.(data, requestModel);
+							},
+						}),
+					(stop) => {
+						if (options?.sessionId === sessionManager.getSessionId()) {
+							cacheWarmer.cancel();
+							// AgentSession reports idle turn stops only after retry handling.
+							if (stop.reason === "no_response_progress") return;
+						}
+						responseStopped?.(stop);
+					},
+					turn ? (waiting) => session._emitResponseWaiting(waiting) : undefined,
+				);
+			};
 			if (explicit) {
 				if (options?.sessionId !== sessionManager.getSessionId()) throw new Error("Worker summaries are disabled");
-				return watch((signal) => explicit.stream(model, context, { ...options, signal }));
+				return watch(options, (request) => explicit.stream(model, context, request));
 			}
 			if (inheritedStream) {
 				if (options?.sessionId !== sessionManager.getSessionId())
 					throw new Error("Inherited summaries are disabled");
-				return watch((signal) => inheritedStream(model, context, { ...options, signal }));
+				return watch(options, (request) => inheritedStream(model, context, request));
 			}
 			const issue =
 				options?.sessionId === sessionManager.getSessionId()
@@ -555,11 +580,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return transformProviderPayload(payload);
 			};
 			if (learning) dispatchOptions.onPayload = trackPayload;
-			const response = watch((requestSignal) =>
+			const response = watch(dispatchOptions, (request) =>
 				modelRuntime.streamSimple(
 					model,
 					context,
-					{ ...dispatchOptions, signal: requestSignal },
+					request,
 					pending
 						? (messages, prepared, dispatch) => {
 								if (

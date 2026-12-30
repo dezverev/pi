@@ -1,11 +1,14 @@
+import { createHash } from "node:crypto";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	createAssistantMessageEventStream,
 } from "@earendil-works/pi-ai";
+import { ProviderProgress } from "./provider-progress.ts";
 
-const idleMs = 180_000;
+const waitMs = 180_000;
+const idleMs = 600_000;
 const maxPeriod = 16;
 const repetitionLimit = 4096;
 const editGraceMs = 500;
@@ -20,9 +23,17 @@ export function responseStopFor(message: AssistantMessage): ResponseStop | undef
 	return stopped.get(message);
 }
 
+export function isDiscardedIdleResponse(message: AssistantMessage): boolean {
+	return (
+		message.stopReason === "error" &&
+		message.content.length === 0 &&
+		stopped.get(message)?.reason === "no_response_progress"
+	);
+}
+
 export function describeResponseStop(stop: ResponseStop): string {
 	const reason =
-		stop.reason === "repetitive_tool_arguments" ? "repetitive tool arguments" : "no model progress for 3 minutes";
+		stop.reason === "repetitive_tool_arguments" ? "repetitive tool arguments" : "no model progress for 10 minutes";
 	return `Model response stopped after ${stop.elapsedMs}ms: ${reason}. No tools from this response ran.`;
 }
 
@@ -40,6 +51,7 @@ class Progress {
 	private readonly window = new Uint16Array(maxPeriod);
 	private readonly matches = new Uint32Array(maxPeriod + 1);
 	private position = 0;
+	private lastChunk?: string;
 
 	append(delta: string, stopAtLimit = false): "repeat" | "progress" | "idle" {
 		let progress = false;
@@ -57,9 +69,14 @@ class Progress {
 			if (!periodic && code > 32) progress = true;
 			this.window[this.position++ % maxPeriod] = code;
 		}
-		// A whole repeated chunk is not progress, even at one chunk per minute.
 		if (periodic >= repetitionLimit) return "repeat";
-		return progress && periodic < delta.length * 2 ? "progress" : "idle";
+		// A newline between repeated lines is not new content and must not erase the fingerprint.
+		if (!progress || periodic >= delta.length * 2 || !/\S/.test(delta)) return "idle";
+		// The short-period window cannot recognize a repeated chunk longer than the window itself.
+		const chunk = delta.length > maxPeriod ? createHash("sha256").update(delta).digest("hex") : undefined;
+		const duplicate = chunk !== undefined && chunk === this.lastChunk;
+		this.lastChunk = chunk;
+		return duplicate ? "idle" : "progress";
 	}
 }
 
@@ -67,19 +84,44 @@ class Progress {
 export function watchModelResponse(
 	model: Parameters<StreamFn>[0],
 	parent: AbortSignal | undefined,
-	start: (signal: AbortSignal) => ReturnType<StreamFn>,
+	start: (signal: AbortSignal, observeProviderEvent: (data: unknown) => void) => ReturnType<StreamFn>,
 	onStop?: (stop: ResponseStop) => void,
+	onWaiting?: (waiting: boolean) => void,
 ) {
 	const output = createAssistantMessageEventStream();
 	const controller = new AbortController();
 	const timestamp = Date.now();
 	const started = performance.now();
 	const blocks = new Map<number, Progress>();
+	const completed = new Set<number>();
+	let provider: ProviderProgress | undefined = new ProviderProgress();
 	const grace = new Map<number, { deadline: number; timer: ReturnType<typeof setTimeout> }>();
 	let lastProgress = started;
 	let partial: AssistantMessage | undefined;
 	let finished = false;
-	let timer = setTimeout(checkIdle, idleMs);
+	let waiting = false;
+	let timer = setTimeout(checkIdle, waitMs);
+
+	function setWaiting(value: boolean) {
+		if (waiting === value) return;
+		waiting = value;
+		try {
+			onWaiting?.(value);
+		} catch {
+			// A failed status observer must not interrupt the request or disable the deadline.
+		}
+	}
+
+	function progress() {
+		lastProgress = performance.now();
+		// During normal streaming the current timer can wake early and check the remaining time.
+		// After a notice it targets the hard deadline instead, so re-arm the earlier soft check.
+		if (waiting) {
+			clearTimeout(timer);
+			timer = setTimeout(checkIdle, waitMs);
+			setWaiting(false);
+		}
+	}
 
 	function clearGrace(index: number) {
 		clearTimeout(grace.get(index)?.timer);
@@ -96,12 +138,38 @@ export function watchModelResponse(
 		parent?.removeEventListener("abort", cancel);
 		clearTimers();
 		blocks.clear();
+		completed.clear();
+		provider = undefined;
+		setWaiting(false);
+	}
+
+	// Buffered events can keep the microtask queue busy past a timer's deadline.
+	function active(): boolean {
+		if (finished || parent?.aborted) return false;
+		const now = performance.now();
+		if (now - lastProgress >= idleMs) {
+			interrupt("no_response_progress");
+			return false;
+		}
+		for (const { deadline } of grace.values()) {
+			if (now >= deadline) {
+				interrupt("repetitive_tool_arguments");
+				return false;
+			}
+		}
+		if (now - lastProgress >= waitMs) setWaiting(true);
+		return !finished && !parent?.aborted;
 	}
 
 	function checkIdle() {
-		const remaining = idleMs - (performance.now() - lastProgress);
-		if (remaining > 0) timer = setTimeout(checkIdle, remaining);
-		else interrupt("no_response_progress");
+		if (!active()) return;
+		const remaining = (waiting ? idleMs : waitMs) - (performance.now() - lastProgress);
+		clearTimeout(timer);
+		timer = setTimeout(checkIdle, Math.ceil(remaining));
+	}
+
+	function observeProviderEvent(data: unknown) {
+		if (active() && provider?.observe(data)) progress();
 	}
 
 	function cancel() {
@@ -110,6 +178,7 @@ export function watchModelResponse(
 		controller.abort(parent?.reason);
 		clearTimers();
 		timer = setTimeout(() => interrupt(), 250);
+		setWaiting(false);
 	}
 
 	function interrupt(reason?: ResponseStop["reason"], failure?: string) {
@@ -156,10 +225,19 @@ export function watchModelResponse(
 		partial = event.partial;
 		if (event.type === "start") return;
 		const index = event.contentIndex;
+		const thinking = partial.content[index]?.type === "thinking";
+		if (event.type === "thinking_start" && thinking && !blocks.has(index) && !completed.has(index)) {
+			blocks.set(index, new Progress());
+			progress();
+			return;
+		}
 		if (event.type === "toolcall_end" || event.type === "text_end" || event.type === "thinking_end") {
 			clearGrace(index);
 			blocks.delete(index);
-			if (event.type === "toolcall_end") lastProgress = performance.now();
+			if (!completed.has(index) && (event.type === "toolcall_end" || (event.type === "thinking_end" && thinking))) {
+				completed.add(index);
+				progress();
+			}
 			return;
 		}
 		if (!("delta" in event) || !event.delta) return;
@@ -169,8 +247,8 @@ export function watchModelResponse(
 		const edit = call?.type === "toolCall" && (call.name === "edit" || call.name === "write");
 		const result = block.append(event.delta, event.type === "toolcall_delta" && !edit);
 		if (result === "progress") {
-			lastProgress = performance.now();
 			clearGrace(index);
+			if (!completed.has(index)) progress();
 		} else if (event.type === "toolcall_delta" && result === "repeat") {
 			// An edit may contain a large repeated fixture. Allow a burst to finish or resume
 			// useful output, but don't extend the grace period with further repetition.
@@ -184,7 +262,7 @@ export function watchModelResponse(
 	}
 
 	async function forward() {
-		const source = await start(controller.signal);
+		const source = await start(controller.signal, observeProviderEvent);
 		if (finished) return;
 		for await (const event of source) {
 			if (finished) return;
@@ -192,12 +270,7 @@ export function watchModelResponse(
 				partial = event.type === "error" ? event.error : event.type === "done" ? event.message : event.partial;
 				return interrupt();
 			}
-			// A buffered stream can keep the microtask queue busy past a timer's deadline.
-			const now = performance.now();
-			if (now - lastProgress >= idleMs) return interrupt("no_response_progress");
-			for (const { deadline } of grace.values()) {
-				if (now >= deadline) return interrupt("repetitive_tool_arguments");
-			}
+			if (!active()) return;
 			// OpenAI Responses may supply initial or replacement arguments outside the deltas.
 			// Recheck the authoritative command once, without double-counting a live partial.
 			if (event.type === "toolcall_end") {
@@ -220,6 +293,7 @@ export function watchModelResponse(
 			partial = message;
 			return interrupt();
 		}
+		if (!active()) return;
 		finish();
 		output.end(message);
 	}

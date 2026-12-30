@@ -878,8 +878,10 @@ async function executeChild(
 			if (event.type === "message_end" && event.message.role === "assistant") {
 				final = event.message;
 				responseStop = responseStopFor(final);
-				if (responseStop && !environment.taskContext) environment.onLegacyStop?.(task.name, responseStop);
-				if (repeated(final)) {
+				if (responseStop && responseStop.reason !== "no_response_progress" && !environment.taskContext)
+					environment.onLegacyStop?.(task.name, responseStop);
+				// A discarded generation is not a logical turn and must not reset tool-cycle detection.
+				if (final.stopReason !== "error" && repeated(final)) {
 					interrupted = {
 						status: "loop_detected",
 						text: "Child repeated the same tool-calling turn or two-turn cycle three times.",
@@ -939,6 +941,11 @@ async function executeChild(
 				}, prompt);
 				ledgerOnlyFailure ??= trace?.failure() ?? (traceCoversExecution() ? undefined : "external_startup");
 			} else await prompt();
+			// A cancelled backoff can leave the discarded attempt as the last assistant message.
+			if (responseStop?.reason === "no_response_progress") {
+				if (signal.aborted) responseStop = undefined;
+				else if (!environment.taskContext) environment.onLegacyStop?.(task.name, responseStop);
+			}
 			if (cleanup && scout && traceCoversExecution())
 				cleanup.verifiedScout = () => !signal.aborted && scout.verified();
 			const details = {

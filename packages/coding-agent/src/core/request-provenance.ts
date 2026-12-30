@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AfterToolCallContext, AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai/compat";
+import { isDiscardedIdleResponse } from "./response-watchdog.ts";
 import type { SessionProjection } from "./session-manager.ts";
 import { subagentName } from "./subagents/names.ts";
 
@@ -18,7 +19,7 @@ export interface ProvenText extends Position {
 export type OuterProof = OuterResultPosition & { readonly sha256: string };
 export interface DeliveryWatch {
 	readonly targets: readonly OuterResultPosition[];
-	observe(proofs: readonly OuterProof[], successful: boolean): void;
+	observe(proofs: readonly OuterProof[], successful: boolean, stalled?: AssistantMessage): void;
 }
 export interface RequestSnapshot {
 	readonly history?: readonly ProvenText[];
@@ -423,7 +424,11 @@ export class RequestProvenance {
 				if (!this.snapshot) return this.invalidate();
 				this.active = undefined;
 				const successful = message.stopReason === "stop" || message.stopReason === "toolUse";
-				trace.delivery?.observe(this.snapshot.proofs, successful);
+				trace.delivery?.observe(
+					this.snapshot.proofs,
+					successful,
+					isDiscardedIdleResponse(message) ? message : undefined,
+				);
 				if (!successful) return this.clearCutoff();
 				this.issued = new WeakRef(message);
 				this.auditable = auditable;

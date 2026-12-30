@@ -570,26 +570,27 @@ export class TaskTools {
 		for (const [id, evidence] of this.visible) if (!survives(evidence)) this.visible.delete(id);
 	}
 
-	/** Re-project through routing/compaction, but never replay candidates on a different request. */
-	watch(projection: SessionProjection, request: object): DeliveryWatch | undefined {
-		if (this.pendingRequest && this.pendingRequest !== request) this.pending = [];
+	/** Re-project within one request or its immediate retry of the exact discarded response. */
+	watch(projection: SessionProjection, request: object, failed?: Assistant): DeliveryWatch | undefined {
+		if (this.pendingRequest && this.pendingRequest !== request && this.pendingRequest !== failed) this.pending = [];
 		this.project(projection);
-		if (!this.trackingEvidence) return;
-		this.pendingRequest = request;
+		this.pendingRequest = this.trackingEvidence ? request : undefined;
+		if (!this.pendingRequest) return;
 		const previous = [...this.visible.values()];
 		const { manager } = this.host;
 		return {
 			targets: [...previous, ...this.pending],
-			observe: (proofs, successful) => {
+			observe: (proofs, successful, stalled) => {
 				if (this.pendingRequest !== request) return;
 				const candidates = this.pending;
-				this.pending = [];
-				this.pendingRequest = undefined;
 				const byEntry = new Map(proofs.map((p) => [p.entryId, p]));
 				const proven = (d: Delivery) => {
 					const p = byEntry.get(d.entryId);
 					return p?.sha256 === d.sha256 && p.block === d.block && p.toolCallId === d.toolCallId;
 				};
+				// Keep only candidates, never the send proof. The retry must prove delivery again.
+				this.pending = !successful && stalled ? candidates.filter(proven) : [];
+				this.pendingRequest = this.pending.length ? stalled : undefined;
 				for (const d of previous)
 					if (!proven(d) || (!this.required.has(d.id) && !manager.status(d.id))) this.visible.delete(d.id);
 				if (!successful) return;

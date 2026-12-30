@@ -828,8 +828,8 @@ export class SubagentTaskManager {
 		const { responseSha256 } = review;
 		return {
 			targets: [...(delivery?.targets ?? []), { entryId, toolCallId: review.callId, block: 0 }],
-			observe(proofs, successful) {
-				delivery?.observe(proofs, successful);
+			observe(proofs, successful, stalled) {
+				delivery?.observe(proofs, successful, stalled);
 				review.visible =
 					successful &&
 					proofs.some(

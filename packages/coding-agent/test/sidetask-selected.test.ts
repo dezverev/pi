@@ -77,11 +77,17 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 	let child = false;
 	let redact = false;
 	let afterSend = () => {};
+	let stallNext: (() => void) | undefined;
 	let retrieve: string | undefined;
 	const server = createServer(async (req, res) => {
 		let body = "";
 		for await (const data of req) body += data;
 		captures.push(`${req.url} ${body}`);
+		if (stallNext) {
+			stallNext();
+			stallNext = undefined;
+			return; // Leave just this response open until the watchdog aborts it.
+		}
 		const historyRead = dispatch?.historyRead && captures.length === 1;
 		const launch = dispatch && !dispatch.manual && captures.length === (dispatch.historyRead ? 3 : 1);
 		const custom = dispatch?.custom && body.includes("Audit-role-sentinel");
@@ -398,6 +404,10 @@ async function fixture(contextWindow = 64000, maxRequestBytes = 100000, dispatch
 		retrieveNext: (id: string) => {
 			retrieve = id;
 		},
+		stallNextSend: () =>
+			new Promise<void>((resolve) => {
+				stallNext = resolve;
+			}),
 		onFirstSend: (callback: () => void) => {
 			afterSend = callback;
 		},
@@ -1511,6 +1521,60 @@ it("uses only the issuing request's last three proven turns on both worker sends
 		}
 		expect(f.captures[1]).toContain("read-result");
 		expect(readdirSync(f.root, { recursive: true }).some((file) => String(file).endsWith(".jsonl"))).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+// #20: omitting the parent's empty stalled response must not revoke an earlier worker binding.
+it.each([false, true])("keeps the bound selected snapshot after parent stall and retry (audit: %s)", async (audit) => {
+	const f = await fixture();
+	try {
+		await f.session.prompt("issued-sentinel");
+		const issued = f.session.getIssuedContext()!;
+		const bound = f.bind(issued);
+
+		vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+		try {
+			// Model the metadata written by an agent_end extension via pi.appendEntry().
+			let recorded = false;
+			if (audit)
+				f.session.subscribe((event) => {
+					if (event.type === "agent_end" && event.willRetry) {
+						f.session.sessionManager.appendCustomEntry("audit", { retrying: true });
+						recorded = true;
+					}
+				});
+			// Exercise the model watchdog rather than the independent five-minute HTTP timeout.
+			f.session.settingsManager.applyOverrides({ httpIdleTimeoutMs: 900_000 });
+			const stalled = f.stallNextSend();
+			const turn = f.session.prompt("stalled-sentinel");
+			await stalled;
+			await vi.advanceTimersByTimeAsync(600_000 + 2_000);
+			await turn;
+			expect(recorded).toBe(audit);
+		} finally {
+			vi.useRealTimers();
+		}
+		expect(f.captures).toHaveLength(3);
+		for (const body of f.captures.slice(1)) expect(body).toContain("stalled-sentinel");
+		expect(f.session.sessionManager.getBranch().filter((entry) => entry.type === "context_edit")).toMatchObject([
+			{ replacement: null, retry: "no_response_progress" },
+		]);
+		expect(f.session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		expect(issued.isCurrent(issued.snapshot)).toBe(true);
+
+		await f.session.prompt("later-sentinel");
+		expect(f.session.getIssuedContext()?.snapshot.history?.at(-1)?.text).toBe("later-sentinel");
+		expect(issued.isCurrent(issued.snapshot)).toBe(true);
+		const result = await f.run(bound);
+		expect(result.value.details).toMatchObject({ contextMode: "selected", selection: { turns: 1 } });
+		expect(f.captures).toHaveLength(2);
+		for (const body of f.captures) {
+			expect(body).toContain("issued-sentinel");
+			expect(body).not.toMatch(/hidden-sentinel|stalled-sentinel|later-sentinel/);
+		}
+		expect(f.captures[1]).toContain("read-result");
 	} finally {
 		await f.close();
 	}

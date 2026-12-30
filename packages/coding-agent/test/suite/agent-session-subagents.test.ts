@@ -2351,6 +2351,87 @@ describe("built-in subagents", () => {
 		},
 	);
 
+	// #20: the reminder is spent; only a fresh, proven retry can deliver the retrieved report.
+	test.each(["intact", "altered before stall", "altered on retry", "ordinary error"] as const)(
+		"required report delivery after a reminder and retry: %s",
+		async (kind) => {
+			let retrying = false;
+			const run = await taskSession([
+				(pi) => {
+					pi.on("context", async (event) => {
+						if (kind !== (retrying ? "altered on retry" : "altered before stall")) return;
+						for (const m of event.messages)
+							if (m.role === "toolResult" && m.toolName === "task_result" && m.content[0]?.type === "text")
+								m.content[0].text += "!";
+					});
+				},
+			]);
+			const { session } = run;
+			const manager = session.subagentTaskManager!;
+			const events = settlements(session);
+			const requests = parentRequests(session);
+			const acknowledge = vi.spyOn(manager, "acknowledge");
+			const prepare = session.agent.prepareNextTurnWithContext!;
+			session.agent.prepareNextTurnWithContext = async (...args) => {
+				await manager.drain();
+				return prepare(...args);
+			};
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let acknowledgedAtRetry: boolean | undefined;
+			run.setResponses([
+				fauxAssistantMessage([fauxToolCall("task_start", launch)], { stopReason: "toolUse" }),
+				fauxAssistantMessage("worker report"),
+				fauxAssistantMessage("too early"),
+				() =>
+					fauxAssistantMessage([fauxToolCall("task_result", { id: manager.list()[0].id })], {
+						stopReason: "toolUse",
+					}),
+				async () => {
+					retrying = true;
+					entered.resolve();
+					if (kind === "ordinary error")
+						return fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+					await release.promise;
+					return fauxAssistantMessage("late");
+				},
+				() => {
+					acknowledgedAtRetry = manager.list()[0].acknowledged;
+					return fauxAssistantMessage("finished");
+				},
+			]);
+			vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+			try {
+				const running = session.prompt("delegate");
+				await entered.promise;
+				await vi.advanceTimersByTimeAsync(kind === "ordinary error" ? 0 : 600_000);
+				expect(session.isRetrying).toBe(true);
+				expect(acknowledge).not.toHaveBeenCalled();
+				expect(events).toEqual([]);
+				await vi.advanceTimersByTimeAsync(1);
+				await running;
+				expect(requests).toHaveBeenCalledTimes(5);
+				expect(JSON.stringify(requests.mock.calls[2][1].messages)).toContain("Retrieve required reports");
+				const results = session.messages.filter((m) => m.role === "toolResult" && m.toolName === "task_result");
+				expect(results).toHaveLength(1);
+				expect(acknowledgedAtRetry).toBe(false);
+				const verified = kind === "intact";
+				expect(acknowledge).toHaveBeenCalledTimes(verified ? 1 : 0);
+				expect(manager.list()).toMatchObject([{ state: "completed", childCount: 1, acknowledged: verified }]);
+				expect(events).toEqual([
+					expect.objectContaining({
+						ids: [manager.list()[0].id],
+						outcome: verified ? "verified" : "not_verified",
+					}),
+					"settled",
+				]);
+			} finally {
+				release.resolve();
+				vi.useRealTimers();
+			}
+		},
+	);
+
 	test.each(["answer", "empty", "failed", "blocked", "cancelled", "redacted", "switched", "retry", "stale"] as const)(
 		"requires visible acknowledgment and answer before goal review: %s",
 		async (kind) => {
@@ -4021,6 +4102,79 @@ describe("built-in subagents", () => {
 		} finally {
 			lease?.release();
 		}
+	});
+
+	// #20: only a terminal idle failure should reach the parent, before worker cleanup.
+	describe.each(["legacy", "managed"] as const)("%s worker idle stops", (mode) => {
+		test.each(["recovered", "exhausted", "disabled", "cancelled"])("reports the %s outcome", async (outcome) => {
+			profile("readsubagent", "scout", { retry: { enabled: outcome !== "disabled", maxRetries: 1 } });
+			const { session } = await start({ mode, subagentHost: "interactive" });
+			const warning = vi.fn();
+			const notify = (message: string) => {
+				if (message.includes("no model progress")) warning(message);
+			};
+			await session.bindExtensions({ uiContext: createTestUiContext({ notify }) });
+			const activity = new TaskActivity(() => session, vi.fn(), notify);
+			const stops: string[] = [];
+			const unsubscribe = session.subscribe((event) => {
+				activity.handle(event);
+				if (event.type === "task_state" && event.responseStop) stops.push(event.state);
+			});
+			const tool = session.agent.state.tools.find((t) => t.name === "readsubagent")!;
+			const controller = new AbortController();
+			const entered = Promise.withResolvers<void>();
+			const first = createAssistantMessageEventStream();
+			const second = createAssistantMessageEventStream();
+			if (outcome === "recovered")
+				second.push({ type: "done", reason: "stop", message: fauxAssistantMessage("Found it.") });
+			const spy = vi
+				.spyOn(ModelRuntime.prototype, "streamSimple")
+				.mockImplementationOnce(() => {
+					entered.resolve();
+					return first;
+				})
+				.mockReturnValueOnce(second);
+			const dispose = vi.spyOn(AgentSession.prototype, "dispose");
+			vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+			try {
+				const run = tool.execute("foreground", { question: "Locate the docs" }, controller.signal);
+				await entered.promise;
+				await vi.advanceTimersByTimeAsync(600_000);
+				if (outcome !== "disabled") {
+					expect(warning).not.toHaveBeenCalled();
+					expect(stops).toEqual([]);
+					if (outcome === "cancelled") controller.abort();
+					else await vi.advanceTimersByTimeAsync(2_000 + (outcome === "exhausted" ? 600_000 : 0));
+				}
+				const result = await run;
+				expect(spy).toHaveBeenCalledTimes(outcome === "disabled" || outcome === "cancelled" ? 1 : 2);
+				expect(dispose).toHaveBeenCalledTimes(1);
+				if (outcome === "recovered" || outcome === "cancelled") {
+					expect(warning).not.toHaveBeenCalled();
+					expect(stops).toEqual([]);
+					expect(result.details).not.toHaveProperty("responseStop");
+					if (outcome === "recovered") expect(contentText(result.content)).toBe("Found it.");
+					else expect(result.details).toMatchObject({ status: "aborted" });
+				} else {
+					expect(warning).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("new prompt"));
+					expect(warning).toHaveBeenCalledBefore(dispose);
+					expect(stops).toEqual(mode === "managed" ? ["running"] : []);
+					expect(result.details).toMatchObject({
+						status: "failed",
+						responseStop: { reason: "no_response_progress" },
+					});
+				}
+			} finally {
+				controller.abort();
+				vi.useRealTimers();
+				spy.mockRestore();
+				dispose.mockRestore();
+				first.end(fauxAssistantMessage("late"));
+				second.end(fauxAssistantMessage("late"));
+				unsubscribe();
+				activity.reset();
+			}
+		});
 	});
 
 	// #18, #19: warn without background controls; only managed implementations get same-turn guidance.
@@ -7522,6 +7676,45 @@ describe("built-in subagents", () => {
 		const text = stripAnsi(card.render(160).join("\n"));
 		expect(text).toContain(`Validation reason: ${JSON.stringify(reason)}`);
 		expect(text).toContain(`Raw reply: ${JSON.stringify(reply)}`);
+	});
+
+	// #20: a discarded idle attempt must not reset a worker's tool-cycle guard.
+	test.each([
+		{ paths: [".", ".", "."], mixed: false },
+		{ paths: [".", ".", "."], mixed: true },
+		{ paths: [".", "agent", ".", "agent", ".", "agent"], mixed: false },
+	])("retains loop detection across a stalled response: $paths, mixed: $mixed", async ({ paths, mixed }) => {
+		profile("readsubagent", "scout", { retry: { enabled: true, maxRetries: 2 } });
+		const run = await start();
+		const stalled = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const calls = paths.map((path) =>
+			fauxAssistantMessage([fauxToolCall("ls", { path })], { stopReason: "toolUse" }),
+		);
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("readsubagent", { question: "Find it" })], { stopReason: "toolUse" }),
+			...calls.slice(0, -1),
+			async () => {
+				stalled.resolve();
+				await release.promise;
+				return fauxAssistantMessage("late");
+			},
+			...(mixed ? [fauxAssistantMessage([], { stopReason: "error", errorMessage: "overloaded_error" })] : []),
+			calls.at(-1)!,
+			fauxAssistantMessage("Parent recovered"),
+		]);
+		vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+		try {
+			const turn = run.session.prompt("use the scout");
+			await stalled.promise;
+			await vi.advanceTimersByTimeAsync(600_000 + 2_000 + (mixed ? 4_000 : 0));
+			await turn;
+			expect(getToolResult(run, "readsubagent")).toMatchObject({ details: { status: "loop_detected" } });
+			expect(run.session.getLastAssistantText()).toBe("Parent recovered");
+		} finally {
+			release.resolve();
+			vi.useRealTimers();
+		}
 	});
 
 	test.each([

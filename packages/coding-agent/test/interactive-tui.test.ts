@@ -1,11 +1,19 @@
 import { stripVTControlCharacters } from "node:util";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import {
+	type AssistantMessage,
+	createAssistantMessageEventStream,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+} from "@earendil-works/pi-ai";
 import type { Component, Terminal, TUI, WheelScrollLines } from "@earendil-works/pi-tui";
 import { Container, getKeybindings, isViewportTUI, ScrollView, setKeybindings, Text } from "@earendil-works/pi-tui";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import type { AgentSessionEvent } from "../src/core/agent-session.ts";
+import type { ExtensionUIContext } from "../src/core/extensions/types.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { describeResponseStop, responseStopFor, watchModelResponse } from "../src/core/response-watchdog.ts";
 import type { SessionEntry } from "../src/core/session-manager.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
 import {
@@ -435,12 +443,13 @@ describe("InteractiveMode live retries", () => {
 		return { ...base, type: "context_edit", id: `omit-${targetId}`, targetId, replacement: null };
 	}
 
-	function liveTranscript() {
+	function liveTranscript(workingVisible = false) {
 		initTheme("dark");
 		const chat = new Container();
 		const status = new Container();
 		const editor = { onEscape: () => {}, setWorkingStatusIndicator: vi.fn() };
 		const session = {
+			isStreaming: true,
 			retryAttempt: 0,
 			abortRetry: vi.fn(),
 			sessionManager: { getCwd: () => process.cwd() },
@@ -456,6 +465,8 @@ describe("InteractiveMode live retries", () => {
 		const pendingTools = new Map<string, { updateResult: (result: unknown) => void }>();
 		const mode = Object.assign(Object.create(InteractiveMode.prototype), {
 			isInitialized: true,
+			workingVisible,
+			defaultWorkingMessage: "Working",
 			runtimeHost: { session },
 			chatContainer: chat,
 			statusContainer: status,
@@ -471,6 +482,7 @@ describe("InteractiveMode live retries", () => {
 			getRegisteredToolDefinition: () => undefined,
 		}) as {
 			handleEvent(event: AgentSessionEvent): Promise<void>;
+			createExtensionUIContext(): ExtensionUIContext;
 			clearStatusIndicator(): void;
 			renderSessionEntries(entries: SessionEntry[]): void;
 		};
@@ -497,8 +509,63 @@ describe("InteractiveMode live retries", () => {
 			await send({ type: "auto_retry_start", attempt: 1, maxAttempts: 1, delayMs: 3000, errorMessage });
 			return status.render(120).join("\n");
 		};
-		return { send, fail, retry, chat, status, transcript, editor, session, pendingTools, rebuild };
+		return { mode, send, fail, retry, chat, status, transcript, editor, session, pendingTools, rebuild };
 	}
+
+	// #20: a soft wait is part of the existing working label, not a retry or transcript row.
+	it("clears temporary waits without losing extension updates or changing Escape", async () => {
+		const { mode, send, status, transcript, editor } = liveTranscript(true);
+		const ui = mode.createExtensionUIContext();
+		const originalEscape = editor.onEscape;
+		const label = () => stripVTControlCharacters(status.render(120).join("\n"));
+		await send({ type: "turn_start" });
+		const indicator = status.children[0];
+		expect(label()).toContain("Working");
+		await send({ type: "response_waiting", waiting: true });
+		expect(label()).toContain("Still waiting for model progress (3 min)");
+		expect(transcript()).toBe("");
+		expect(editor.onEscape).toBe(originalEscape);
+		await send({ type: "response_waiting", waiting: false });
+		expect(label()).toContain("Working");
+		expect(label()).not.toContain("Still waiting");
+
+		ui.setWorkingMessage("Searching");
+		await send({ type: "response_waiting", waiting: true });
+		expect(label()).toMatch(/Searching.*Still waiting/);
+		ui.setWorkingMessage("Reading results");
+		expect(label()).toMatch(/Reading results.*Still waiting/);
+		await send({ type: "response_waiting", waiting: false });
+		expect(label()).toContain("Reading results");
+		expect(label()).not.toContain("Still waiting");
+		expect(status.children[0]).toBe(indicator);
+		await send({ type: "response_waiting", waiting: true });
+		await send({ type: "agent_end", messages: [], willRetry: false });
+		expect(status.children).toHaveLength(0);
+		await send({ type: "turn_start" });
+		expect(label()).toContain("Reading results");
+		expect(label()).not.toContain("Still waiting");
+	});
+
+	// #20: wait notifications must not show a hidden indicator or take over retry controls.
+	it("leaves hidden working status and the retry countdown alone", async () => {
+		const { mode, send, status, editor, retry } = liveTranscript();
+		const ui = mode.createExtensionUIContext();
+		ui.setWorkingVisible(false);
+		await send({ type: "turn_start" });
+		await send({ type: "response_waiting", waiting: true });
+		expect(status.children).toHaveLength(0);
+		ui.setWorkingVisible(true);
+		expect(status.render(120).join("\n")).toContain("Still waiting");
+		await send({ type: "agent_end", messages: [], willRetry: true });
+		await retry();
+		const retryEscape = editor.onEscape;
+		const indicator = status.children[0];
+		await send({ type: "response_waiting", waiting: true });
+		await send({ type: "response_waiting", waiting: false });
+		expect(status.children[0]).toBe(indicator);
+		expect(status.render(120).join("\n")).toContain("Retrying");
+		expect(editor.onEscape).toBe(retryEscape);
+	});
 
 	it("restores raw partial text but only the last failure on exhaustion", () => {
 		const { rebuild, transcript } = liveTranscript();
@@ -508,6 +575,27 @@ describe("InteractiveMode live retries", () => {
 		rebuild(partial, omit("first"), entry("second", failure), omit("second"), entry("last", { ...failure }));
 		expect(transcript()).toContain("partial");
 		expect(transcript().match(/Error: Connection error\./g)).toHaveLength(1);
+	});
+
+	// #20: a persisted idle omission remains recognizable without the live watchdog identity.
+	it("hides only discarded idle attempts when restoring the transcript", () => {
+		const { rebuild, transcript } = liveTranscript();
+		const stalled = { ...failure, errorMessage: "Model response stopped: no model progress for 10 minutes." };
+		const discarded: SessionEntry = {
+			...base,
+			type: "context_edit",
+			id: "retry",
+			targetId: "idle",
+			replacement: null,
+			retry: "no_response_progress",
+		};
+		rebuild(entry("idle", stalled), discarded, entry("ok", fauxAssistantMessage("Recovered")));
+		expect(transcript()).toContain("Recovered");
+		expect(transcript()).not.toContain("Model response stopped");
+		rebuild(entry("idle", stalled), discarded, entry("last", { ...stalled }));
+		expect(transcript().match(/Model response stopped/g)).toHaveLength(1);
+		rebuild(entry("idle", stalled), omit("idle"));
+		expect(transcript()).toContain("Model response stopped");
 	});
 
 	it("ignores unrelated edits and honors the latest replacement without projecting its content", () => {
@@ -569,6 +657,73 @@ describe("InteractiveMode live retries", () => {
 		expect(transcript()).toContain("Error: Invalid credentials");
 		expect(transcript()).toContain(`Retry failed after 1 attempts: ${finalError}`);
 		expect(transcript().match(/Error:/g)).toHaveLength(2);
+	});
+
+	// #20: a stalled generation can leave tool previews that never reached execution.
+	it.each(["recover", "cancel", "untagged"])("handles stalled tool previews on %s", async (outcome) => {
+		vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+		onTestFinished(() => {
+			vi.useRealTimers();
+		});
+		const { send, retry, transcript, editor, session, status, pendingTools } = liveTranscript();
+		const originalEscape = editor.onEscape;
+		await send({ type: "tool_execution_start", toolCallId: "prior", toolName: "save", args: {} });
+		await send({
+			type: "tool_execution_end",
+			toolCallId: "prior",
+			toolName: "save",
+			result: { content: [{ type: "text", text: "saved once" }] },
+			isError: false,
+		});
+		const before = transcript();
+		expect(before).toContain("saved once");
+
+		const source = createAssistantMessageEventStream();
+		const response = watchModelResponse(fauxProvider().getModel(), undefined, () => source);
+		const partial = fauxAssistantMessage([fauxToolCall("previewA", {}), fauxToolCall("previewB", {})]);
+		const start = { type: "start", partial } as const;
+		source.push(start);
+		await send({ type: "message_start", message: partial });
+		await send({ type: "message_update", message: partial, assistantMessageEvent: start });
+		expect(transcript()).toMatch(/previewA[\s\S]*previewB/);
+		await vi.advanceTimersByTimeAsync(600_000);
+		const stopped = await response.result();
+		// An identical provider error without the watchdog identity must still fail the rows.
+		const message = outcome === "untagged" ? { ...stopped } : stopped;
+		await send({ type: "message_end", message });
+		expect(pendingTools.size).toBe(0);
+		if (outcome === "untagged") {
+			expect(transcript()).toMatch(/previewA[\s\S]*Model response stopped[\s\S]*previewB/);
+			return;
+		}
+		expect(transcript()).toBe(before);
+		await send({ type: "agent_end", messages: [message], willRetry: true });
+		const stop = responseStopFor(stopped);
+		if (!stop) throw new Error("Missing watchdog stop");
+		const countdown = await retry(describeResponseStop(stop));
+		expect(countdown).toMatch(/Retrying \(1\/1\) in 3s.*to cancel/);
+		expect(countdown).not.toMatch(/Error:|new prompt/);
+		vi.advanceTimersByTime(1000);
+		expect(status.render(120).join("\n")).toContain("in 2s");
+		expect(transcript()).toBe(before);
+		if (outcome === "cancel") {
+			editor.onEscape();
+			expect(session.abortRetry).toHaveBeenCalledOnce();
+			await send({ type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" });
+			expect(transcript()).toContain("Retry cancelled");
+		} else {
+			await send({ type: "agent_start" });
+			await send({ type: "turn_start" });
+			const success = fauxAssistantMessage("recovered");
+			await send({ type: "message_start", message: success });
+			await send({ type: "message_end", message: success });
+			await send({ type: "auto_retry_end", success: true, attempt: 1 });
+			expect(transcript()).toMatch(/saved once[\s\S]*recovered/);
+			expect(transcript()).not.toContain("Error:");
+		}
+		expect(editor.onEscape).toBe(originalEscape);
+		expect(status.render(120)).toEqual([]);
+		expect(transcript()).not.toMatch(/preview|new prompt|Model response stopped/);
 	});
 
 	it("keeps partial text but never flashes or restores a recovered failure", async () => {
