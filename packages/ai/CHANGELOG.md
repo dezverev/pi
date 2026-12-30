@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Build bundled model data from [verified local snapshots](catalog/README.md) without downloading catalogs. Model definitions are unchanged.
+
 ## [1.13.3] - 2026-12-29
 
 ## [1.13.2] - 2026-12-29
