@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { DeliveryWatch, TaskDelivery } from "../request-provenance.ts";
+import type { DeliveryFailure, DeliveryWatch, TaskDelivery } from "../request-provenance.ts";
 import type { ResponseStop } from "../response-watchdog.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { UsageTotals } from "../usage-totals.ts";
@@ -19,13 +19,27 @@ const implementation = "implementationsubagent";
 const minute = 60_000;
 const slots = 32;
 
+type DeliveryIssue = DeliveryFailure | "candidate_dropped" | "proof_mismatch";
+export const deliveryGuidance: Readonly<Record<DeliveryIssue, string>> = {
+	candidate_dropped:
+		"The task_result receipt did not survive the batch, projection or request change. Retrieve it directly in a separate successful batch and keep it intact.",
+	provenance_unavailable:
+		"Request provenance is unavailable. Check the provider, dispatch and context hooks; restore an auditable request path before retrying. Repeated retrieval alone cannot fix this.",
+	proof_mismatch:
+		"The successful request lacked matching task_result proof. Check context hooks for removed or altered calls and reports; restore the intact native result before retrying.",
+	response_unsuccessful:
+		"The response was unsuccessful or interrupted. After recovery, retrieve task_result directly and allow a successful stop or toolUse response.",
+};
+
 /** Host-owned diagnostics only. Never include worker input, reports or exception text. */
 export class ImplementationAdmissionError extends Error {
 	readonly rejectedTaskId?: string;
+	readonly undeliveredTaskId?: string;
 
-	constructor(message: string, rejectedTaskId?: string) {
+	constructor(message: string, rejectedTaskId?: string, undeliveredTaskId?: string) {
 		super(message);
 		this.rejectedTaskId = rejectedTaskId;
+		this.undeliveredTaskId = undeliveredTaskId;
 	}
 }
 
@@ -104,6 +118,7 @@ export interface TaskStatus extends Omit<TaskIdentity, "cwd"> {
 	detached: boolean;
 	required: boolean;
 	acknowledged: boolean;
+	deliveryIssue?: DeliveryIssue;
 	reportLost?: true;
 	artifactsInspected?: true;
 	launchFailed?: true;
@@ -312,9 +327,11 @@ export interface TaskResult<T> {
 	evidencePaths?: string[];
 }
 
+function accepted(item: unknown): boolean {
+	return !!item && typeof item === "object" && "handoffAccepted" in item && item.handoffAccepted === true;
+}
+
 function positiveHandoff(value: unknown): boolean {
-	const accepted = (item: unknown) =>
-		!!item && typeof item === "object" && "handoffAccepted" in item && item.handoffAccepted === true;
 	return (
 		!!value &&
 		typeof value === "object" &&
@@ -385,6 +402,7 @@ function splitFailure(job: Live): SplitFailure | undefined {
 interface Retained {
 	status: TaskStatus;
 	json: string;
+	acceptedImplementation?: boolean;
 }
 
 interface RejectedImplementation {
@@ -621,11 +639,25 @@ export class SubagentTaskManager {
 		}
 	}
 
+	/** Only the native gates of a retained successful detached implementation permit poll recovery. */
+	deliveryRecovery(id: string, runId: string | undefined): DeliveryIssue | undefined {
+		const entry = this.results.get(id);
+		if (!entry?.acceptedImplementation || entry.status.runId !== runId || entry.status.acknowledged) return;
+		return entry.status.deliveryIssue;
+	}
+
+	/** Only the latest failed delivery of a retained, unacknowledged report matters. */
+	recordDeliveryIssue(id: string, issue: DeliveryIssue): void {
+		const status = this.results.get(id)?.status;
+		if (status && !status.acknowledged) status.deliveryIssue = issue;
+	}
+
 	/** Trusted delivery layer only; retrieval by itself never releases a fence. */
 	acknowledge(id: string): void {
 		const entry = this.results.get(id);
 		if (!entry) throw new Error("Terminal detached task required");
 		entry.status.acknowledged = true;
+		delete entry.status.deliveryIssue;
 	}
 
 	foreground<T>(request: TaskRequest<T>): { id: string; completion: Promise<TaskCompletion<T>> } {
@@ -828,8 +860,8 @@ export class SubagentTaskManager {
 		const { responseSha256 } = review;
 		return {
 			targets: [...(delivery?.targets ?? []), { entryId, toolCallId: review.callId, block: 0 }],
-			observe(proofs, successful, stalled) {
-				delivery?.observe(proofs, successful, stalled);
+			observe(proofs, successful, stalled, failure) {
+				delivery?.observe(proofs, successful, stalled, failure);
 				review.visible =
 					successful &&
 					proofs.some(
@@ -843,7 +875,7 @@ export class SubagentTaskManager {
 		};
 	}
 
-	private implementationActions(runId: string, reviewedRetryFor?: string): string[] {
+	private implementationActions(runId: string, reviewedRetryFor?: string) {
 		const actions: string[] = [];
 		const writer = [...this.live.values()].find((other) => other.lease)?.status;
 		if (writer) {
@@ -868,10 +900,12 @@ export class SubagentTaskManager {
 				`Task ${lost.id} is ${lost.state} with a lost report; inspect workspace files, diff and ledger, confirm failure and artifact inspection in idle /tasks, then start a fresh user prompt.`,
 			);
 		const delivery = retained.find((prior) => !prior.reportLost && !prior.acknowledged);
-		if (delivery)
-			actions.push(
-				`Task ${delivery.id} is ${delivery.state} with an undelivered report; call task_result for it and confirm successful delivery before retrying.`,
-			);
+		if (delivery) {
+			const action = delivery.deliveryIssue
+				? deliveryGuidance[delivery.deliveryIssue]
+				: "call task_result for it and confirm successful delivery before retrying.";
+			actions.push(`Task ${delivery.id} is ${delivery.state} with an undelivered report; ${action}`);
+		}
 		const rejected = this.rejectedTasks.get(runId);
 		if (rejected && rejected.taskId !== reviewedRetryFor) {
 			const rejectedState = this.lookup(rejected.taskId)?.state;
@@ -899,7 +933,7 @@ export class SubagentTaskManager {
 			actions.push(
 				`Recovery after the inspected loss in task ${this.inspectedLossTask} is user-only; start a fresh user prompt, then retry.`,
 			);
-		return actions;
+		return { actions, undeliveredTaskId: delivery?.id };
 	}
 
 	private reviewedRetry(request: Pick<TaskRequest<unknown>, "implementation" | "runId">): string | undefined {
@@ -923,7 +957,7 @@ export class SubagentTaskManager {
 	private checkImplementation(request: Pick<TaskRequest<unknown>, "implementation" | "runId">, required: boolean) {
 		if (!required) throw new Error("Implementation must be required");
 		const reviewedRetryFor = this.reviewedRetry(request);
-		const actions = this.implementationActions(request.runId, reviewedRetryFor);
+		const { actions, undeliveredTaskId } = this.implementationActions(request.runId, reviewedRetryFor);
 		if (request.implementation?.retry && !this.rejectedTasks.has(request.runId))
 			actions.push(
 				"There is no outstanding rejected task eligible for review in this run. Inspect the report, diff and ledger, preserve partial work and omit retry metadata for a corrected assignment under existing authority.",
@@ -932,6 +966,7 @@ export class SubagentTaskManager {
 			throw new ImplementationAdmissionError(
 				`Implementation busy or fenced: ${actions.join(" ")}`,
 				this.rejectedTasks.get(request.runId)?.taskId,
+				undeliveredTaskId,
 			);
 	}
 
@@ -1444,7 +1479,17 @@ export class SubagentTaskManager {
 						},
 					});
 				}
-				this.results.set(status.id, { status, json });
+				const value = report.value;
+				const acceptedImplementation =
+					status.role === implementation &&
+					status.required &&
+					status.state === "completed" &&
+					!status.reportLost &&
+					!!value &&
+					typeof value === "object" &&
+					"gates" in value &&
+					accepted(value.gates);
+				this.results.set(status.id, { status, json, acceptedImplementation });
 			} else {
 				// Foreground preflight exceptions also reach run(), but no worker report existed to lose.
 				if (result.reportLost && (job.implementationWorker || this.nestedImplementations.has(status)))

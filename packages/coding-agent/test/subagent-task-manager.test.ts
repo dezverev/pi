@@ -237,6 +237,27 @@ describe("generation and admission", () => {
 		}
 	});
 
+	// #22: only the retained native gate can allow a bounded delivery retry, never a report claim.
+	it.each([
+		["native", { gates: { handoffAccepted: true } }, true],
+		["claim", { handoffAccepted: true }, false],
+		["conflicting", { gates: { handoffAccepted: false }, structuredContent: { handoffAccepted: true } }, false],
+		["lost", { gates: { handoffAccepted: true } }, false],
+	] as const)("limits recovery to the accepted handoff's own run: %s", async (kind, value, eligible) => {
+		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
+		const id = launch({
+			role: impl,
+			execute: async () => ({ state: "completed", value, reportLost: kind === "lost" ? true : undefined }),
+		});
+		await manager.drain();
+		expect(manager.deliveryRecovery(id, "run")).toBeUndefined();
+		manager.recordDeliveryIssue(id, "proof_mismatch");
+		expect(manager.deliveryRecovery(id, "other")).toBeUndefined();
+		expect(manager.deliveryRecovery(id, "run")).toBe(eligible ? "proof_mismatch" : undefined);
+		manager.acknowledge(id);
+		expect(manager.deliveryRecovery(id, "run")).toBeUndefined();
+	});
+
 	// #19: delivery permits a corrected assignment, not acceptance of the earlier failed requirement.
 	it("admits same-run corrected work only after delivery and retains the rejection", async () => {
 		manager = new SubagentTaskManager("s", 1, 1, reserveImplementation);
@@ -379,6 +400,7 @@ describe("generation and admission", () => {
 					toolName: "task_result",
 					block: 0,
 					sha256: "proof",
+					batchDigest: "issued calls",
 				});
 			if (timing === "active") {
 				deliver();

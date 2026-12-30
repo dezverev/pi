@@ -613,10 +613,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					.catch(() => {});
 			if (pending)
 				void response.result().then((message) => {
-					if (signal?.aborted || extensionRunnerRef.current?.hasHandlers("before_provider_request"))
-						pending.failed();
+					if (extensionRunnerRef.current?.hasHandlers("before_provider_request")) pending.failed();
+					else if (signal?.aborted) pending.interrupted();
 					else pending.bind(message);
-				}, pending.failed);
+				}, pending.interrupted);
 			return response;
 		},
 		onPayload: transformProviderPayload,

@@ -1,12 +1,7 @@
-import { validateToolArguments } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, validateToolArguments } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
-import {
-	type Assistant,
-	type DetachedHooks,
-	type NativeTarget,
-	reserveTarget,
-} from "../src/core/subagents/detached.ts";
+import { type DetachedHooks, type NativeTarget, reserveTarget } from "../src/core/subagents/detached.ts";
 import { SubagentTaskManager } from "../src/core/subagents/task-manager.ts";
 import { TaskTools } from "../src/core/subagents/task-tools.ts";
 import type { ToolDef } from "../src/core/tools/index.ts";
@@ -15,7 +10,7 @@ const start = { role: "readsubagent", request: { question: "where?" } };
 const ctx = {} as Parameters<ToolDef["execute"]>[4];
 function fixture() {
 	const manager = new SubagentTaskManager("session", 0, 1);
-	const assistant = {} as Assistant;
+	const assistant = fauxAssistantMessage([], { stopReason: "toolUse" });
 	const denied = new Set<string>();
 	let run = "parent";
 	let serial = 0;

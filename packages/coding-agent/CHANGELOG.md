@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed detached implementation reports staying locked when a context hook copied the result wrapper. The parent can recover a failed delivery in the same run, and task status explains why a report remains unacknowledged ([#22](https://github.com/dezverev/pi/issues/22)).
+
 ## [1.13.4] - 2026-12-30
 
 ### New Features

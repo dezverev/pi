@@ -4,7 +4,12 @@ import type { AgentTool, AgentTurnContext, BeforeToolCallContext } from "@earend
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
-import { type TaskDelivery as Delivery, type DeliveryWatch, projectedTaskResults } from "../request-provenance.ts";
+import {
+	callDigest,
+	type TaskDelivery as Delivery,
+	type DeliveryWatch,
+	projectedTaskResults,
+} from "../request-provenance.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { ToolDef } from "../tools/index.ts";
 import { validateCustomAgent } from "./custom-agent.ts";
@@ -13,6 +18,7 @@ import type { CustomStartScript, ForegroundDispatch } from "./foreground.ts";
 import type { ManualIssueFactory, ManualJob, ManualOutcome } from "./manual-group.ts";
 import { SUBAGENT_NAMES } from "./names.ts";
 import {
+	deliveryGuidance,
 	ImplementationAdmissionError,
 	type SubagentTaskManager,
 	statusSplitGuidance,
@@ -78,6 +84,8 @@ interface Operation extends TaskOperation {
 	statusIds?: string[];
 	nativeError?: string;
 	refusedTaskId?: string;
+	deliveryTaskId?: string;
+	firstRetrieval?: boolean;
 	terminalStatus?: string;
 	block?: { text: string; deliveryToken: string };
 	filtered?: boolean;
@@ -106,6 +114,7 @@ interface GuardStop {
 }
 
 interface BatchCall {
+	deliveryBatchDigest?: string;
 	persisted?: { entryId: string; message: ToolResultMessage };
 	assistant: Assistant;
 	runId: string;
@@ -149,6 +158,9 @@ function status(s: TaskStatus, projectVisible: boolean) {
 		agent: visibleAgent(s, projectVisible),
 		detached: s.detached,
 		resultAvailable: s.detached && s.endedAt !== undefined,
+		acknowledged: s.detached ? s.acknowledged : undefined,
+		deliveryIssue: s.deliveryIssue,
+		deliveryGuidance: s.deliveryIssue && deliveryGuidance[s.deliveryIssue],
 		state,
 		required,
 		elapsedMs: Math.max(0, (s.endedAt ?? Date.now()) - s.createdAt),
@@ -196,7 +208,7 @@ export class TaskTools {
 	readonly definitions: ToolDef[];
 	private readonly host: TaskToolHost;
 	private readonly calls = new WeakMap<object, BatchCall>();
-	private readonly failedFilters = new WeakMap<object, TaskOperation[]>();
+	private readonly failedFilters = new WeakMap<object, BatchCall>();
 	private readonly scriptEvidence = new WeakMap<object, Set<string>>();
 	private readonly issues = new WeakMap<
 		object,
@@ -208,13 +220,20 @@ export class TaskTools {
 	// Retention can evict acknowledged reports before the parent run finishes.
 	private readonly required = new Map<
 		string,
-		{ reminded: boolean; terminal?: Pick<TaskStatus, "state" | "reason"> }
+		{
+			reminded: boolean;
+			terminal?: Pick<TaskStatus, "state" | "reason">;
+			deliveryDiagnosticUsed?: boolean;
+			deliveryRetryUsed?: boolean;
+		}
 	>();
 	/** Latest task batch only. Delivery candidates do not acknowledge reports. */
 	lastBatch?: TaskBatchSummary;
 	private pending: Delivery[] = [];
 	private pendingRequest?: object;
 	private readonly visible = new Map<string, Delivery>();
+	// Preserve the first surviving proof per task plus two full batches of alternate entry positions.
+	private readonly rereads = new Map<string, Delivery>();
 	private progress = 0;
 	private seenProgress = 0;
 	private empty = false;
@@ -240,6 +259,7 @@ export class TaskTools {
 	private readonly controlEntries = new Set<string>();
 
 	beginRun(runId: string) {
+		if (this.run !== runId) this.dropPending();
 		this.goalRequests.clear();
 		this.controlEntries.clear();
 		this.run = runId;
@@ -418,6 +438,24 @@ export class TaskTools {
 		return "stop";
 	}
 
+	// Recovery is charged to this requirement, not the window cleared by resetPolls.
+	private takeDeliveryRecovery(summary: TaskBatchSummary, direct?: Operation) {
+		if (!direct?.deliveryTaskId || summary.mixed || summary.truncated) return;
+		const item = this.required.get(direct.deliveryTaskId);
+		const issue = this.host.manager.deliveryRecovery(direct.deliveryTaskId, this.run);
+		if (!item || !issue) return;
+		if (direct.name === "task_status" || direct.name === "task_start") {
+			if (item.deliveryDiagnosticUsed) return;
+			item.deliveryDiagnosticUsed = true;
+			return "diagnostic";
+		}
+		if (direct.name !== "task_result") return;
+		if (direct.firstRetrieval && issue === "candidate_dropped") return "dropped";
+		if (item.deliveryRetryUsed || summary.deliveries[0]?.id !== direct.deliveryTaskId) return;
+		item.deliveryRetryUsed = true;
+		return "retry";
+	}
+
 	/** A new export gets one chance to reach the provider, never credit before proof. */
 	poll(summary: TaskBatchSummary | undefined, independentEvidence: boolean): "stop" | "defer" | undefined {
 		// A delivery acknowledgment resets prior polls, not the status issued by the acknowledging turn.
@@ -438,9 +476,18 @@ export class TaskTools {
 		for (const { name } of summary.operations) this.pollCounts.set(name, (this.pollCounts.get(name) ?? 0) + 1);
 		this.pollLaunches += summary.launched.length;
 		this.pollTruncated ||= summary.truncated;
+		// #22: a dropped first receipt spends the normal delivery chance. Neither
+		// the diagnostic nor a fresh committed retry counts as progress.
+		const recovery = this.takeDeliveryRecovery(summary, direct);
+		if (recovery === "diagnostic") {
+			this.empty = true;
+			return "defer";
+		}
 		if (
-			!this.attemptedDelivery &&
-			summary.deliveries.some((d) => this.host.manager.status(d.id)?.acknowledged === false)
+			recovery === "retry" ||
+			(!this.attemptedDelivery &&
+				(recovery === "dropped" ||
+					summary.deliveries.some((d) => this.host.manager.status(d.id)?.acknowledged === false)))
 		) {
 			this.attemptedDelivery = true;
 			this.empty = true;
@@ -469,6 +516,7 @@ export class TaskTools {
 			refusedTaskId &&
 			!this.refusalDiagnosticUsed &&
 			direct?.terminalStatus &&
+			!direct.deliveryTaskId &&
 			direct.ids[0] === refusedTaskId &&
 			!this.needsDeliveryControls
 		) {
@@ -561,26 +609,56 @@ export class TaskTools {
 		return this.visible.size > 0 || this.pending.length > 0;
 	}
 
+	private recordDropped(ids: Iterable<string>) {
+		// Multiple retrievals can be in flight for one task. A surviving sibling can still deliver it.
+		for (const id of ids)
+			if (!this.pending.some((d) => d.id === id)) this.host.manager.recordDeliveryIssue(id, "candidate_dropped");
+	}
+
+	private dropPending() {
+		const candidates = this.pending;
+		this.pending = [];
+		this.pendingRequest = undefined;
+		this.recordDropped(candidates.map((d) => d.id));
+	}
+
+	private retainVisible(survives: (d: Delivery) => boolean) {
+		for (const [id, evidence] of this.visible) if (!survives(evidence)) this.visible.delete(id);
+		for (const [entryId, other] of this.rereads) {
+			if (!survives(other)) this.rereads.delete(entryId);
+			else if (!this.visible.has(other.id)) {
+				this.visible.set(other.id, other);
+				this.rereads.delete(entryId);
+			}
+		}
+	}
+
 	/** Recheck the active branch after edits, even when settlement needs no further request. */
 	project(projection: SessionProjection) {
 		if (!this.trackingEvidence) return;
 		const projected = projectedTaskResults(projection);
 		const survives = (d: Delivery) => projected(d) !== undefined;
-		this.pending = this.pending.filter(survives);
-		for (const [id, evidence] of this.visible) if (!survives(evidence)) this.visible.delete(id);
+		const candidates = this.pending;
+		this.pending = candidates.filter(survives);
+		if (candidates.length !== this.pending.length) this.recordDropped(candidates.map((d) => d.id));
+		this.retainVisible(survives);
 	}
 
 	/** Re-project within one request or its immediate retry of the exact discarded response. */
 	watch(projection: SessionProjection, request: object, failed?: Assistant): DeliveryWatch | undefined {
-		if (this.pendingRequest && this.pendingRequest !== request && this.pendingRequest !== failed) this.pending = [];
+		if (
+			this.notVerifiedReason === "repeated_empty_task_controls" ||
+			(this.pendingRequest && this.pendingRequest !== request && this.pendingRequest !== failed)
+		)
+			this.dropPending();
 		this.project(projection);
 		this.pendingRequest = this.trackingEvidence ? request : undefined;
 		if (!this.pendingRequest) return;
-		const previous = [...this.visible.values()];
+		const previous = [...this.visible.values(), ...this.rereads.values()];
 		const { manager } = this.host;
 		return {
 			targets: [...previous, ...this.pending],
-			observe: (proofs, successful, stalled) => {
+			observe: (proofs, successful, stalled, failure) => {
 				if (this.pendingRequest !== request) return;
 				const candidates = this.pending;
 				const byEntry = new Map(proofs.map((p) => [p.entryId, p]));
@@ -591,20 +669,35 @@ export class TaskTools {
 				// Keep only candidates, never the send proof. The retry must prove delivery again.
 				this.pending = !successful && stalled ? candidates.filter(proven) : [];
 				this.pendingRequest = this.pending.length ? stalled : undefined;
-				for (const d of previous)
-					if (!proven(d) || (!this.required.has(d.id) && !manager.status(d.id))) this.visible.delete(d.id);
-				if (!successful) return;
+				this.retainVisible((d) => proven(d) && (this.required.has(d.id) || !!manager.status(d.id)));
 				for (const d of candidates) {
+					if (!successful) {
+						manager.recordDeliveryIssue(d.id, failure ?? "provenance_unavailable");
+						continue;
+					}
+					if (this.host.currentRun() !== d.runId) {
+						manager.recordDeliveryIssue(d.id, "candidate_dropped");
+						continue;
+					}
+					if (!proven(d)) {
+						manager.recordDeliveryIssue(d.id, "proof_mismatch");
+						continue;
+					}
 					const status = manager.status(d.id);
-					if (!status || this.host.currentRun() !== d.runId || !proven(d)) continue;
+					if (!status) continue;
 					const item = this.required.get(d.id);
 					if (item) item.terminal = { state: status.state, reason: status.reason };
 					if (!status.acknowledged) {
 						manager.acknowledge(d.id);
 						this.progress++;
 					}
-					this.visible.set(d.id, d);
+					if (!this.visible.has(d.id)) this.visible.set(d.id, d);
+					else {
+						this.rereads.set(d.entryId, d);
+						if (this.rereads.size > 64) this.rereads.delete(this.rereads.keys().next().value!);
+					}
 				}
+				if (!successful) return;
 				// Includes earlier deliveries only if the same block survived this request's context hooks.
 				for (const d of this.visible.values())
 					if (d.runId === this.host.currentRun()) manager.observeImplementationDelivery(d);
@@ -613,7 +706,7 @@ export class TaskTools {
 	}
 
 	readonly guidance =
-		"Use task_start only for independent work. For immediate overlap, send task_start calls in a launch-only batch before foreground work. Specialist routing takes precedence: keep initial orientation with the scout, diagnosis with the debugger and review with the assigned reviewers. Only non-gating research may be optional. Do not poll in loops; use task_wait or await notices. Consume each required detached task_result before finishing. Retrieve it directly after a terminal notice, retrieval reminder or resultAvailable: true. Foreground reports return in the original role response, not task_result. Use task_cancel for unwanted work; cancellation does not undo edits or satisfy a requirement. During implementation avoid conflicting writes, Git mutations and dependent steps. Review the handoff, diff, ledger and validation before advancing; delivery is not acceptance.";
+		"Use task_start only for independent work. For immediate overlap, send task_start calls in a launch-only batch before foreground work. Specialist routing takes precedence: keep initial orientation with the scout, diagnosis with the debugger and review with the assigned reviewers. Only non-gating research may be optional. Do not poll in loops; use task_wait or await notices. Consume each required detached task_result before finishing. Retrieve it directly after a terminal notice, retrieval reminder or resultAvailable: true. Availability is not acknowledgment; delivery is acknowledged automatically. Follow deliveryGuidance if present instead of polling. Foreground reports return in the original role response, not task_result. Use task_cancel for unwanted work; cancellation does not undo edits or satisfy a requirement. During implementation avoid conflicting writes, Git mutations and dependent steps. Review the handoff, diff, ledger and validation before advancing; delivery is not acceptance.";
 
 	eligibleRoles(candidate: ReadonlySet<string>) {
 		return directRoles.filter((role) => this.host.callableNative(role, candidate));
@@ -713,6 +806,9 @@ export class TaskTools {
 			outer.operations.has(callId)
 		)
 			throw new Error("Invalid task call");
+		// Boundary edits can precede finish(). Bind the issued batch before any result hooks.
+		if (name === "task_result")
+			outer.deliveryBatchDigest = callDigest(assistantMessage.content.filter((b) => b.type === "toolCall"));
 		const operation: Operation = { name: name as Name, callId, ids: [] };
 		if (!("args" in context)) {
 			outer.operations.set(callId, operation);
@@ -810,8 +906,19 @@ export class TaskTools {
 		return dispatch.reserveManualSidetask(task, id, hooks, signal, contextMode);
 	}
 
-	private requireDelivery(outer: BatchCall) {
-		if (!this.host.canDeliver(outer.assistant)) throw new Error("Required tasks need an auditable delivery path");
+	private requireDelivery(outer: BatchCall, role: string, operation?: Operation) {
+		if (this.host.canDeliver(outer.assistant)) return;
+		const message = `Required tasks need an auditable delivery path. ${deliveryGuidance.provenance_unavailable}`;
+		if (role === "implementationsubagent") {
+			if (outer.nested) this.nestedImplementationBlock = message;
+			else if (operation) {
+				operation.deliveryTaskId = [...this.required.keys()].find((id) =>
+					this.host.manager.deliveryRecovery(id, this.run),
+				);
+				if (operation.deliveryTaskId) operation.nativeError = message;
+			}
+		}
+		throw new Error(message);
 	}
 
 	private authorize(outer: BatchCall, name: Name, role?: string) {
@@ -845,7 +952,7 @@ export class TaskTools {
 			const envelope = original as Static<typeof schemas.task_start>;
 			const { role, request, required = true } = envelope;
 			this.authorize(outer, name, role);
-			if (required) this.requireDelivery(outer);
+			if (required) this.requireDelivery(outer, role, operation);
 			if (!required && role === "implementationsubagent") throw new Error("Implementation must be required");
 			if (outer.nested && role === "implementationsubagent" && "retry" in request)
 				throw new Error("Reviewed retry requires a direct parent call");
@@ -887,8 +994,9 @@ export class TaskTools {
 				// Codemode redacts nested task errors. Preserve only trusted admission diagnostics.
 				if (role === "implementationsubagent" && error instanceof ImplementationAdmissionError) {
 					if (outer.nested) this.nestedImplementationBlock = error.message;
-					else if (error.rejectedTaskId && !("retry" in request)) {
+					else if (!("retry" in request) && (error.rejectedTaskId || error.undeliveredTaskId)) {
 						operation.refusedTaskId = error.rejectedTaskId;
+						operation.deliveryTaskId = error.undeliveredTaskId;
 						operation.nativeError = error.message;
 					}
 				}
@@ -952,13 +1060,16 @@ export class TaskTools {
 				if (current.runId === outer.runId && current.endedAt !== undefined) operation.nativeError = error;
 				throw new Error(error);
 			}
+			const report = manager.result(id);
+			operation.deliveryTaskId = id;
+			operation.firstRetrieval = !current.deliveryIssue;
 			return response(
 				{
 					id,
 					role: current.role,
 					agent: visibleAgent(current, visible),
 					required: current.required,
-					...manager.result(id),
+					...report,
 				},
 				operation,
 			);
@@ -969,7 +1080,10 @@ export class TaskTools {
 		}
 		operation.statusIds = [id];
 		const result = response(status(current, visible));
-		if (
+		if (current.deliveryIssue && current.role === "implementationsubagent" && current.runId === outer.runId) {
+			operation.deliveryTaskId = id;
+			operation.terminalStatus = result.content[0].text;
+		} else if (
 			id === this.refusedTaskId &&
 			current.runId === outer.runId &&
 			current.role === "implementationsubagent" &&
@@ -1070,26 +1184,30 @@ export class TaskTools {
 		if (turn.toolResults.length !== batch.size) summary.mixed = true;
 		this.lastBatch = summary;
 		this.directPoll = undefined;
+		const attempted = new Set(this.pending.map((d) => d.id));
 		this.pending = [];
 		this.pendingRequest = undefined;
 		const entries = new Map(projection?.entries.map((entry) => [entry.sourceEntry.id, entry.messages]));
 		const assistant = assistantEntryId ? entries.get(assistantEntryId)?.[0] : undefined;
 		for (const [outerId, key] of batch) {
-			const outer = this.calls.get(key);
-			const operations = outer?.operations.values() ?? this.failedFilters.get(key) ?? [];
-			for (const { name, callId, ids } of operations) {
+			const failed = this.failedFilters.get(key);
+			this.failedFilters.delete(key);
+			const outer = this.calls.get(key) ?? failed;
+			for (const { name, callId, ids, deliveryTaskId } of outer?.operations.values() ?? []) {
+				if (name === "task_result" && deliveryTaskId) attempted.add(deliveryTaskId);
 				if (summary.operations.length >= 64) {
 					summary.truncated = true;
 					break;
 				}
 				summary.operations.push({ name, callId, ids: [...ids], outerId });
 			}
-			if (!outer?.operations.size || this.scriptEvidence.has(key)) summary.mixed = true;
+			const operation = outer?.operations.get(outerId);
+			const retrieved = operation?.name === "task_result" && operation.deliveryTaskId;
+			if (!outer?.operations.size || this.scriptEvidence.has(key) || (failed && !retrieved)) summary.mixed = true;
 			if (!outer || outer.operations.size) this.scriptEvidence.delete(key);
 			if (!outer) continue;
 			// Failed turns have no projection. Bind the error to the sole executed native call,
 			// never to a tool name, script preview or error text alone.
-			const operation = outer.operations.get(outerId);
 			const message = turn.toolResults[0];
 			if (
 				operation &&
@@ -1103,10 +1221,11 @@ export class TaskTools {
 				turn.toolResults.length === 1 &&
 				message.toolCallId === outerId &&
 				message.toolName === operation.name &&
-				((operation.statusIds &&
-					disposition === "success" &&
-					!message.isError &&
-					(!operation.terminalStatus || intact(message, operation.terminalStatus))) ||
+				((retrieved && (disposition === "success" || disposition === "failed")) ||
+					(operation.statusIds &&
+						disposition === "success" &&
+						!message.isError &&
+						(!operation.terminalStatus || intact(message, operation.terminalStatus))) ||
 					(operation.nativeError &&
 						disposition === "failed" &&
 						message.isError &&
@@ -1114,7 +1233,8 @@ export class TaskTools {
 						message.content[0].type === "text" &&
 						message.content[0].text === operation.nativeError))
 			)
-				this.directPoll = { summary, operation };
+				this.directPoll = { summary, operation: retrieved ? { ...operation, block: undefined } : operation };
+			if (failed) continue;
 			const persisted = outer.persisted;
 			const result = persisted && entries.get(persisted.entryId)?.[0];
 			if (
@@ -1132,7 +1252,7 @@ export class TaskTools {
 					(block) => block.type === "toolCall" && block.id === outerId && block.name === result.toolName,
 				)
 			) {
-				this.rollback(key);
+				this.release(key);
 				continue;
 			}
 			try {
@@ -1147,13 +1267,14 @@ export class TaskTools {
 					summary.launched.push(id);
 					if (requiredLaunchDigest) summary.requiredLaunchDigests.push(requiredLaunchDigest);
 				}
-				if (name === "task_result") {
+				if (name === "task_result" && outer.deliveryBatchDigest) {
 					if (summary.deliveries.length >= 32) {
 						summary.truncated = true;
 						continue;
 					}
 					const block = result.content.findIndex((part) => part.type === "text" && part.text === text);
 					const delivery = Object.freeze({
+						batchDigest: outer.deliveryBatchDigest,
 						assistantEntryId,
 						toolName: result.toolName,
 						id,
@@ -1171,15 +1292,30 @@ export class TaskTools {
 				// commit releases expired, revoked or edited receipts in its finally block.
 			}
 		}
+		this.recordDropped(attempted);
 	}
 
 	filterFailed(key: object) {
-		// Revoke execution immediately but keep attempted controls visible to the poll guard.
-		if (this.calls.has(key)) this.failedFilters.set(key, this.operations(key));
-		this.rollback(key);
+		// Preserve poll accounting, not execution authority, report content or tokens.
+		const outer = this.calls.get(key);
+		if (!outer) return;
+		const { assistant, runId, outerId, nested } = outer;
+		const operations = new Map<string, Operation>();
+		for (const { name, callId, ids, firstRetrieval, deliveryTaskId } of outer.operations.values())
+			operations.set(callId, { name, callId, ids, firstRetrieval, deliveryTaskId });
+		this.failedFilters.set(key, { assistant, runId, outerId, nested, operations });
+		this.release(key);
 	}
 
 	rollback(key: object) {
+		const outer = this.calls.get(key) ?? this.failedFilters.get(key);
+		for (const op of outer?.operations.values() ?? [])
+			if (op.name === "task_result" && op.deliveryTaskId) this.recordDropped([op.deliveryTaskId]);
+		this.failedFilters.delete(key);
+		this.release(key);
+	}
+
+	private release(key: object) {
 		const outer = this.calls.get(key);
 		this.calls.delete(key);
 		if (outer) for (const op of outer.operations.values()) op.ticket?.rollback();
@@ -1197,7 +1333,7 @@ export class TaskTools {
 			const current = this.host.manager.status(id);
 			if (!current) throw new Error("Task unavailable");
 			this.authorize(outer, op.name, op.ticket ? current.role : undefined);
-			if (op.ticket && current.required) this.requireDelivery(outer);
+			if (op.ticket && current.required) this.requireDelivery(outer, current.role);
 			if (op.checkCustomCommit) {
 				if (!isDeepStrictEqual(result.content, op.exportContent)) throw new Error("Altered custom task export");
 				op.checkCustomCommit(projected);
@@ -1216,7 +1352,7 @@ export class TaskTools {
 				...op.block,
 			};
 		} finally {
-			this.rollback(key);
+			this.release(key);
 		}
 	}
 }

@@ -17,9 +17,15 @@ export interface ProvenText extends Position {
 	readonly text: string;
 }
 export type OuterProof = OuterResultPosition & { readonly sha256: string };
+export type DeliveryFailure = "provenance_unavailable" | "response_unsuccessful";
 export interface DeliveryWatch {
 	readonly targets: readonly OuterResultPosition[];
-	observe(proofs: readonly OuterProof[], successful: boolean, stalled?: AssistantMessage): void;
+	observe(
+		proofs: readonly OuterProof[],
+		successful: boolean,
+		stalled?: AssistantMessage,
+		failure?: DeliveryFailure,
+	): void;
 }
 export interface RequestSnapshot {
 	readonly history?: readonly ProvenText[];
@@ -68,6 +74,7 @@ export function paired(messages: readonly AgentMessage[]): Map<AgentMessage, Ass
 }
 
 export interface TaskDelivery extends OuterProof {
+	readonly batchDigest: string;
 	readonly id: string;
 	readonly runId: string;
 	readonly callId: string;
@@ -83,12 +90,13 @@ export function projectedTaskResults(projection: SessionProjection) {
 		const result = entries.get(delivery.entryId);
 		const assistant = entries.get(delivery.assistantEntryId);
 		if (
-			!assistant ||
+			assistant?.role !== "assistant" ||
 			result?.role !== "toolResult" ||
 			result.isError ||
 			result.toolName !== delivery.toolName ||
 			result.toolCallId !== delivery.toolCallId ||
-			calls.get(result) !== assistant
+			calls.get(result) !== assistant ||
+			callDigest(assistant.content.filter((b) => b.type === "toolCall")) !== delivery.batchDigest
 		)
 			return;
 		const block = result.content[delivery.block];
@@ -141,11 +149,16 @@ export class NativeResultOrigins {
 	}
 }
 
+export function callDigest(calls: readonly object[]): string {
+	return createHash("sha256").update(JSON.stringify(calls)).digest("hex");
+}
+
 interface Origin {
 	entryId: string;
 	role: AgentMessage["role"];
 	history: boolean;
-	tool?: { id: string; name: string; assistant: Origin };
+	tool?: { id: string; name: string; assistant: Origin; error: boolean };
+	batch?: { calls: readonly object[]; digest: string };
 	positions?: WeakMap<object, number>;
 	scalar?: boolean;
 }
@@ -153,6 +166,7 @@ interface Origin {
 /** Single-use side table. No message decorations, text matching or transcript replay. */
 class ProjectionTrace {
 	private readonly origins = new WeakMap<object, Origin>();
+	private readonly results = new WeakMap<object, Origin | null>();
 	private readonly input: WeakRef<AgentMessage[]>;
 	private output?: WeakRef<Message[]>;
 	private valid = true;
@@ -192,11 +206,12 @@ class ProjectionTrace {
 						!message.content.some((b) => b.type === "toolCall"))
 				)
 					origin.history = history;
-				if (message.role === "toolResult" && !message.isError) {
+				if (message.role === "toolResult") {
 					const call = pairs.get(message);
 					const assistant = call && this.origins.get(call);
 					if (!assistant) continue;
-					origin.tool = { id: message.toolCallId, name: message.toolName, assistant };
+					origin.tool = { id: message.toolCallId, name: message.toolName, assistant, error: message.isError };
+					if (message.isError) continue;
 					origin.history =
 						history &&
 						!currentBatch.has(message) &&
@@ -215,12 +230,31 @@ class ProjectionTrace {
 	cloned = (messages: AgentMessage[]) => {
 		const input = this.input.deref();
 		if (!input || input.length !== messages.length) return this.failed();
+		let assistant: AssistantMessage | undefined;
 		for (const [index, message] of messages.entries()) {
 			const origin = this.origins.get(input[index]);
 			if (!origin || message.role !== origin.role) return this.failed();
 			this.origins.delete(input[index]);
 			this.origins.set(message, origin);
-			if (!origin.history && !(origin.tool && this.targets.has(origin.entryId))) continue;
+			if (message.role === "assistant") assistant = message;
+			const target = origin.tool && this.targets.has(origin.entryId);
+			if (message.role === "toolResult") {
+				// Recognize prior task wrappers, but never require their old text or use it as proof.
+				const control =
+					message.toolName === "task_result" ||
+					(message.toolName === "codemode" &&
+						(target || message.nestedCalls?.calls.some((c) => c.name.startsWith("task_"))));
+				this.results.set(
+					message.content,
+					control && origin.tool && !this.results.has(message.content) ? origin : null,
+				);
+				if (target && assistant && origin.tool && !origin.tool.assistant.batch) {
+					// An in-place edit can change a call or remove a sibling pair without breaking paired().
+					const calls = assistant.content.filter((b) => b.type === "toolCall");
+					origin.tool.assistant.batch = { calls, digest: callDigest(calls) };
+				}
+			}
+			if (!origin.history && !target) continue;
 			if (message.role === "compactionSummary") origin.scalar = true;
 			else if (message.role === "user" || message.role === "assistant" || message.role === "toolResult") {
 				if (typeof message.content === "string") origin.scalar = true;
@@ -242,9 +276,33 @@ class ProjectionTrace {
 
 	converted(input: AgentMessage[], output: Message[]) {
 		const seen = new Set<Origin>();
+		const contents = new Set<object>();
+		let pairs: ReturnType<typeof paired> | undefined;
 		let i = 0;
 		for (const message of input) {
-			const origin = this.origins.get(message);
+			let origin = this.origins.get(message);
+			if (message.role === "toolResult") {
+				const receipt = this.results.get(message.content);
+				if (receipt) {
+					if (contents.has(message.content)) return this.failed();
+					contents.add(message.content);
+				}
+				if (!origin && receipt) {
+					const tool = receipt.tool;
+					if (
+						!tool ||
+						message.isError !== tool.error ||
+						message.toolCallId !== tool.id ||
+						message.toolName !== tool.name
+					)
+						return this.failed();
+					pairs ??= paired(input);
+					const assistant = pairs.get(message);
+					if (!assistant || this.origins.get(assistant) !== tool.assistant) return this.failed();
+					origin = receipt;
+					origin.history = false;
+				}
+			}
 			if (message.role === "system" && !origin) {
 				i++;
 				continue;
@@ -258,10 +316,11 @@ class ProjectionTrace {
 			) {
 				if (typeof message.content === "string") {
 					if (!origin.scalar) return this.failed();
-				} else
-					for (const block of message.content) {
-						if (block.type === "text" && !origin.positions?.has(block)) return this.failed();
-					}
+				} else if (message.content.some((block) => block.type === "text" && !origin.positions?.has(block))) {
+					// A replaced report cannot prove delivery, but does not invalidate a separate intact receipt.
+					if (origin.history) return this.failed();
+					origin.positions = undefined;
+				}
 			}
 			if (message.role === "bashExecution" && message.excludeFromContext) continue;
 			const converted = output[i++];
@@ -279,7 +338,7 @@ class ProjectionTrace {
 		const pairs = paired(messages);
 		for (const message of messages) {
 			const origin = this.origins.get(message);
-			if (!origin || (!origin.history && !origin.tool)) continue;
+			if (!origin || (!origin.history && !origin.positions)) continue;
 			const { entryId, role } = origin;
 			if (role !== "user" && role !== "assistant" && role !== "toolResult" && role !== "compactionSummary") continue;
 			if (message.role !== (role === "compactionSummary" ? "user" : role)) return;
@@ -289,11 +348,22 @@ class ProjectionTrace {
 					!call ||
 					!origin.tool ||
 					this.origins.get(call) !== origin.tool.assistant ||
+					origin.tool.error ||
 					message.isError ||
 					message.toolCallId !== origin.tool.id ||
 					message.toolName !== origin.tool.name
 				)
 					continue;
+				const batch = origin.tool.assistant.batch;
+				if (batch) {
+					const calls = call.content.filter((b) => b.type === "toolCall");
+					if (
+						calls.length !== batch.calls.length ||
+						calls.some((b, i) => b !== batch.calls[i]) ||
+						callDigest(calls) !== batch.digest
+					)
+						continue;
+				}
 			}
 			if (
 				message.role === "assistant" &&
@@ -315,7 +385,11 @@ class ProjectionTrace {
 				used.add(block);
 				if (origin.history) history?.push(Object.freeze({ entryId, block, origin: role, text: part.text }));
 				const target = this.targets.get(entryId);
-				if (target?.block === block && origin.tool?.id === target.toolCallId) {
+				if (
+					target?.block === block &&
+					origin.tool?.id === target.toolCallId &&
+					!message.content.some((other) => other !== part && other.type === "text" && other.text === part.text)
+				) {
 					proofs.push(
 						Object.freeze({
 							entryId,
@@ -367,8 +441,8 @@ export class RequestProvenance {
 	isCurrent(snapshot: RequestSnapshot) {
 		return this.current.has(snapshot);
 	}
-	invalidate(projectionChanged = false) {
-		if (!projectionChanged) this.active?.delivery?.observe([], false);
+	invalidate(projectionChanged = false, reason: DeliveryFailure = "provenance_unavailable") {
+		if (!projectionChanged) this.active?.delivery?.observe([], false, undefined, reason);
 		this.current = new WeakSet();
 		this.prefix = undefined;
 		this.clearCutoff();
@@ -382,7 +456,8 @@ export class RequestProvenance {
 	begin(projection: SessionProjection, native?: NativeResultOrigins, delivery?: DeliveryWatch) {
 		this.clearCutoff();
 		// A reviewed foreground rejection also needs a send proof in a foreground-only session.
-		if (delivery) this.targets = delivery.targets.slice(0, 64);
+		// Retained and required IDs, recent rereads, a new batch and one foreground review.
+		if (delivery) this.targets = delivery.targets.slice(0, 32 + 32 + 64 + 32 + 1);
 		// The first required launch needs an audited issuer before there are results to watch.
 		if (this.history || this.background || delivery)
 			this.active = new ProjectionTrace(projection, this.history, this.targets, native, delivery);
@@ -419,6 +494,10 @@ export class RequestProvenance {
 			failed: () => {
 				if (this.active === trace) this.invalidate();
 			},
+			interrupted: () => {
+				if (this.active === trace)
+					this.invalidate(false, this.snapshot ? "response_unsuccessful" : "provenance_unavailable");
+			},
 			bind: (message: AssistantMessage) => {
 				if (this.active !== trace) return;
 				if (!this.snapshot) return this.invalidate();
@@ -428,6 +507,7 @@ export class RequestProvenance {
 					this.snapshot.proofs,
 					successful,
 					isDiscardedIdleResponse(message) ? message : undefined,
+					successful ? undefined : "response_unsuccessful",
 				);
 				if (!successful) return this.clearCutoff();
 				this.issued = new WeakRef(message);
