@@ -1,46 +1,39 @@
 ---
 name: release
-description: Prepare, publish, verify, and recover pi releases. Use for release preparation, local release smoke tests, publishing, and failed release CI or announcements.
+description: Prepare, smoke-test, publish, verify and recover zzpi standalone binary releases.
 ---
 
 # Releasing zzpi
 
-Run repository commands from the repo root (two directories above this skill), unless instructed otherwise.
+Run commands at the repository root unless noted. Use Node.js 22.19+, npm, Bash, Bun 1.4.4, `jq` and `sha256sum` (or `shasum` on macOS). The versioned workspaces share one version; dependents' pins follow it. Use `patch` for fixes and additions, `minor` for breaking changes. No major releases.
 
-**Lockstep versioning**: published packages share one version. Releases update their dependents' pins without bumping the versions of apps and example fixtures. `patch` = fixes + additions, `minor` = breaking changes. No major releases.
+1. **Review changes.** Start from up-to-date `main`, read and run [the changelog audit](../prompts/cl.md), and include the approved changelog edits in the clean release input. The release verifies both [checked-in model snapshots](../../packages/ai/catalog/README.md) locally. Do not fetch new catalog revisions as part of a release.
 
-1. **Update CHANGELOGs**: read and run the `/cl` prompt (`.pi/prompts/cl.md`) yourself on the latest commit on `main`. Audit and update each package's `[Unreleased]` section before releasing.
+2. **Prepare in isolation.** Use a disposable clone on `main`. Before running the script, set `origin`'s sole push URL to the absolute path of a temporary empty local bare repository and verify it with `git remote get-url --push --all origin`. The script refuses a nonlocal destination, commits and tags locally, then pushes both refs atomically for review. Run **one** of:
 
-2. **Local smoke test**: build an unpublished release and smoke test from outside the repo (so it can't resolve workspace files):
    ```bash
-   npm run release:local -- --out /tmp/zzpi-local-release --force
-   cd /tmp
-
-   # Smoke-test the packed Node install and the Bun standalone binary.
-   for bin in /tmp/zzpi-local-release/{node,bun}/zzpi; do
-     "$bin" --help
-     "$bin" --version
-     "$bin" --list-models
-     "$bin" -p "Say exactly: ok"
-   done
+   PI_ALLOW_LOCKFILE_CHANGE=1 npm_config_min_release_age=0 npm run release:patch
+   PI_ALLOW_LOCKFILE_CHANGE=1 npm_config_min_release_age=0 npm run release:minor
    ```
-   Run each `zzpi` in tmux, submit a prompt with the intended default provider, and wait for the reply. Failures are release blockers unless the user explicitly accepts the risk.
 
-   Load and follow [interactive-testing.md](interactive-testing.md) for the tmux workflow. Start each release binary from `/tmp`, not the repo root.
+   Limit the npm age exception to that command: a recently published upstream workspace version can otherwise block the lock refresh. Review the root lockfile diff before public push. The script bumps versions, syncs pins, refreshes dependencies, dates changelogs, hydrates model data, builds offline once, runs checks and `./test.sh`, and uses the build to compile the host standalone. It verifies version, help and a codemode worker round trip outside the checkout. `PI_RELEASE_SKIP_TESTS=1` skips only `./test.sh`; use only with explicit user approval after a passing suite and a load-related failure.
 
-3. **Run the release script**: use an isolated clone and set `origin`'s push URL to a temporary bare repository. The script commits, tags, and pushes without pausing for review.
+   For an independent host smoke **without** version changes or Git writes, use `npm ci --ignore-scripts` and `npm run release:local`. This isn't an extra release step or a substitute for checks and tests. `-- --out <parent>` selects an external directory; `--force` allows an existing parent. Every build prints its own fresh subdirectory.
+
+3. **Test the prepared executable.** Set `bin` to the absolute `bun/zzpi` path printed by the script (`zzpi.exe` on Windows), not an installed copy. From `/tmp`, run:
+
    ```bash
-   PI_ALLOW_LOCKFILE_CHANGE=1 npm_config_min_release_age=0 npm run release:patch    # fixes + additions
-   PI_ALLOW_LOCKFILE_CHANGE=1 npm_config_min_release_age=0 npm run release:minor    # breaking changes
+   (cd /tmp && unset PI_PACKAGE_DIR && "$bin" --list-models && "$bin" -p "Say exactly: ok")
    ```
-   If the test suite already passed in `npm run release:local` and only fails from machine load, `PI_RELEASE_SKIP_TESTS=1` skips `./test.sh` in the release script; checks and the packed install check still run. Use it only with the user's approval.
 
-   Use `npm_config_min_release_age=0` only for the release command. The repo's normal npm age gate can otherwise block the release lockfile refresh when the current workspace package version was published recently. Review any lockfile or install lock diffs the release creates before push.
+   Follow [interactive-testing.md](interactive-testing.md) to run the same executable in tmux from `/tmp`. Submit a prompt with the intended default provider and wait for the reply. Failures block publication unless the user explicitly accepts the risk.
 
-   The fork builds with its committed model catalog pins. The script bumps package versions, updates changelogs, regenerates release artifacts, and runs checks, tests, and the packed install check. It makes `Release vX.Y.Z`, tags it, adds fresh `[Unreleased]` sections in a second commit, and pushes both refs to the review remote. Review the release diff and verify the actual fork tag is still unused. Then push the reviewed `main` and `vX.Y.Z` explicitly to `dezverev/pi` without force.
+4. **Review and push.** Inspect the review remote's `Release vX.Y.Z` commit and tag, and the subsequent changelog-only commit restoring `[Unreleased]`. Only that follow-up carries `[skip ci]` to avoid duplicating the tag checks. Verify the GitHub tag is unused, the release is based on current `main`, and the tag points to the tested release commit. With publication authorized, atomically push the two reviewed refs explicitly from the clone to the GitHub URL, not `origin`'s review push URL. Never force push.
 
-4. **Publish and verify**: the tag starts `.github/workflows/build-binaries.yml`. On this fork it publishes a GitHub Release with binary archives and `SHA256SUMS`, not an npm release or a `pi.dev` announcement. Wait for the workflow to pass. If installing locally, verify the platform archive against the published checksum and verify that the installed `zzpi` reports the new version.
+   ```bash
+   git push --atomic https://github.com/dezverev/pi.git refs/heads/main refs/tags/vX.Y.Z
+   ```
 
-5. **Check Nix**: `.github/workflows/nix.yml` builds the tagged flake on Linux and macOS and advances the fork's `stable` branch after both builds pass. If the builds fail, `stable` stays on the previous release.
+5. **Verify publication.** The tag starts [Build Binaries](../../.github/workflows/build-binaries.yml). It runs reusable CI (including MCP conformance) and builds binaries at the same commit. All checks and the Linux, macOS and Windows smoke jobs must pass before draft staging. Wait for publication, then verify exactly six uploaded archives (x64 and ARM64 for each OS) plus `SHA256SUMS`. GitHub's automatic source links are separate. Verify the downloaded archive's checksum and installed version if installing locally.
 
-6. **If CI publication fails**: inspect the failed job and rerun the failed job or workflow after addressing the cause. Do not move a published tag or rerun the release script for that version.
+6. **Recover safely.** Inspect the failed job. Rerun failed jobs for transient errors; if staging or publication failed and the draft was cleaned up, rerun the whole workflow. If a draft remains, inspect it before retrying; the workflow will not overwrite it. For manual recovery use the existing tag; only specify `source_ref` as the full 40-character SHA of a reviewed recovery commit with the same version. Never move a published tag, replace a public release or rerun version preparation for that version.

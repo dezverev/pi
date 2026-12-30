@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -118,6 +118,8 @@ export function hydrateModelCatalog(
 	const providersDir = join(packageRoot, "src", "providers");
 	const stagingRoot = mkdtempSync(join(providersDir, ".model-hydration-"));
 	const stagedData = join(stagingRoot, "data");
+	const previous = join(stagingRoot, "previous");
+	let keepBackup = false;
 	try {
 		mkdirSync(stagedData);
 		for (const [name, content] of Object.entries(files)) writeFileSync(join(stagedData, name), content);
@@ -125,10 +127,21 @@ export function hydrateModelCatalog(
 		validateModelDataDirectory(structure, stagedData);
 		if (options.validateOnly) return;
 		const dataDir = join(providersDir, "data");
-		rmSync(dataDir, { recursive: true, force: true });
-		renameSync(stagedData, dataDir);
+		const hadData = existsSync(dataDir);
+		if (hadData) renameSync(dataDir, previous);
+		try {
+			renameSync(stagedData, dataDir);
+		} catch (error) {
+			if (hadData) {
+				// If restoration itself fails, leave the previous dataset available for recovery.
+				keepBackup = true;
+				renameSync(previous, dataDir);
+				keepBackup = false;
+			}
+			throw error;
+		}
 	} finally {
-		rmSync(stagingRoot, { recursive: true, force: true });
+		if (!keepBackup) rmSync(stagingRoot, { recursive: true, force: true });
 	}
 }
 

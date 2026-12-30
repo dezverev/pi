@@ -59,7 +59,9 @@ function readJsonObject(path: string, description: string, errors: string[]): Re
 	try {
 		parsed = JSON.parse(readFileSync(path, "utf8"));
 	} catch (error) {
-		errors.push(`${description} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+		// Preserve filesystem error codes so an I/O failure isn't mistaken for stale model data.
+		if (!(error instanceof SyntaxError)) throw error;
+		errors.push(`${description} is not valid JSON: ${error.message}`);
 		return undefined;
 	}
 	if (!isRecord(parsed)) {

@@ -64,18 +64,11 @@ PI_CODING_AGENT_DIR="$HOME/.pi/zzpi" zzpi
 Project configuration still applies. `PI_CODING_AGENT_SESSION_DIR` can override session storage. The standalone updater uses `dezverev/pi` releases and `ZZPI_SELF_UPDATE_COMMAND`, not Pi's shared `selfUpdateCommand` or `PI_SELF_UPDATE_COMMAND`.
 
 <details>
-<summary>Install paths and Nix</summary>
+<summary>Install paths</summary>
 
 The Unix installer puts versions in `~/.local/share/zzpi` and the launcher in `~/.local/bin`. The Windows installer uses `%LOCALAPPDATA%\Programs\zzpi` and adds its `bin` directory to your user `PATH`.
 
-On Linux or macOS with Nix flakes, run the stable release or install it into your profile:
-
-```sh
-nix run github:dezverev/pi/stable
-nix profile install github:dezverev/pi/stable
-```
-
-From a checkout, `nix run .` runs the local flake and `nix build .` creates `result/bin/zzpi`.
+If you previously installed zzpi from our Nix flake, switch to the standalone installer above. The `stable` branch no longer receives releases. Check `zzpi --version` and make sure the new launcher comes first on your `PATH`.
 
 </details>
 
@@ -233,21 +226,20 @@ From the repository root with Node.js 22.19 or newer:
 
 ```sh
 npm ci --ignore-scripts
-node scripts/hydrate-pinned-model-catalog.mjs
-npm run build:offline
+npm run build
 ./pi-test.sh
 ```
 
-`./pi-test.sh` launches zzpi from source in the caller's working directory. Run `npm run check` for formatting, lint and types, and `./test.sh` for the isolated test suite. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before contributing.
+`./pi-test.sh` launches zzpi from source in the caller's working directory. Run `npm run check` for formatting, lint and types, and `./test.sh` for the isolated test suite. The release workflow tests use Bash, `jq` and `sha256sum` (or `shasum` on macOS). See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before contributing.
 
 <details>
 <summary>Packages, local installs and release builds</summary>
 
-The [zzpi CLI](packages/coding-agent) uses Pi's [agent runtime](packages/agent), [provider API](packages/ai), [terminal UI](packages/tui) and [telemetry contracts](packages/telemetry). Direct registry dependencies and internal workspace pins use exact versions. Install with `--ignore-scripts`. The root lockfile drives the [coding-agent install lock](packages/coding-agent/install-lock/) used for Nix builds.
+The [zzpi CLI](packages/coding-agent) uses Pi's [agent runtime](packages/agent), [provider API](packages/ai), [terminal UI](packages/tui) and [telemetry contracts](packages/telemetry). Direct registry dependencies and internal workspace pins use exact versions. Install with `--ignore-scripts`. The root `package-lock.json` pins the build dependencies. Local tarballs are for development, not release assets.
 
 ### Using local packages outside the monorepo
 
-Build one set of local tarballs. Add `--offline-model-data` to use already hydrated data instead of refreshing it.
+Build one set of local tarballs. Add `--offline-model-data` to reuse already generated data instead of rebuilding it from the checked-in snapshots.
 
 ```sh
 npm run pack:packages -- --out .artifacts/pi-packages
@@ -261,18 +253,20 @@ npm install --ignore-scripts
 
 For pnpm, add `--package-manager pnpm` to the `node` command from the workspace root and use `pnpm install --ignore-scripts` in the consumer. Repeat `--package` for additional direct dependencies. Keep the artifact directory available: the consumer's overrides point to local tarballs.
 
-### Building standalone binaries from release source
+### Building standalone binaries
 
-Building standalone binaries requires Node.js 22.19+, npm and Bun. Download the versioned source archive from [GitHub Releases](https://github.com/dezverev/pi/releases) and verify it against `SHA256SUMS`. The archive includes the release model data and native prebuilds.
+From a checkout of the desired tag, use Node.js 22.19+, npm and Bun 1.4.4. For a local build of the host platform:
 
 ```sh
-VERSION="<release-version>"
-tar -xzf "pi-${VERSION}-source.tar.gz"
-cd "pi-${VERSION}"
-./scripts/build-binaries.sh --offline-model-data --platform linux-x64 --out "$PWD/out"
+npm ci --ignore-scripts
+npm run release:local
 ```
 
-Nix and release builds use [the base model catalog](nix/model-catalog.json) and [the OpenAI Responses pin](nix/openai-model-catalog.json). `npm run build` refreshes model data; `npm run build:offline` uses existing data. `npm run update:model-catalog-pin` evaluates a newer base pin.
+This prints the archive and executable paths after checking the extracted binary outside the checkout. To build all six archives instead, run `./scripts/build-binaries.sh` in a clean checkout.
+
+Development builds, CI and releases verify the [local model snapshots](packages/ai/catalog/README.md) and generate the bundled model data without contacting upstream catalogs. To regenerate just that data, run `npm run hydrate:model-data`. `npm run build:offline` expects the generated data to exist already. [Import and review catalog changes](packages/ai/catalog/README.md#reviewing-a-snapshot-update) separately from releases. Runtime model refresh is independent and can still contact `pi.dev`.
+
+[Release instructions](.pi/skills/release.md) cover versioning, smoke tests and publication. GitHub Actions checks the release commit and tests the binaries on macOS, Linux and Windows before publishing the six archives and `SHA256SUMS`.
 
 </details>
 

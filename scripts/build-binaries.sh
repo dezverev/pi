@@ -9,7 +9,7 @@
 # Options:
 #   --skip-install       Skip npm ci
 #   --skip-build         Skip the package build
-#   --offline-model-data Build with bundled model data instead of refreshing it
+#   --offline-model-data Reuse already generated data instead of hydrating local snapshots
 #   --platform <name>    Build only for specified platform (darwin-arm64, darwin-x64, linux-x64, linux-arm64, windows-x64, windows-arm64)
 #   --out <dir>          Output directory (default: packages/coding-agent/binaries)
 #

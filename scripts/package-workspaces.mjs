@@ -15,6 +15,8 @@ export function findPackageDirectories(root = "packages") {
 			if (!entry.isDirectory() || SKIPPED_DIRECTORIES.has(entry.name)) {
 				continue;
 			}
+			// build-binaries.sh extracts copies of the CLI (including manifests) here.
+			if (entry.name === "binaries" && directory === join(root, "coding-agent")) continue;
 			visit(join(directory, entry.name));
 		}
 	}

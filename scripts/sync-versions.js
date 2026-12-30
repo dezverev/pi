@@ -10,8 +10,6 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { findPackageDirectories } from "./package-workspaces.mjs";
 
-const GENERATED_PACKAGE_SUFFIXES = [join("coding-agent", "install-lock")];
-
 function readManifests(directories) {
 	return directories.map((directory) => {
 		const path = join(directory, "package.json");
@@ -20,11 +18,7 @@ function readManifests(directories) {
 }
 
 const packageRoot = process.argv[2] ?? "packages";
-const workspacePackages = readManifests(
-	findPackageDirectories(packageRoot).filter(
-		(directory) => !GENERATED_PACKAGE_SUFFIXES.some((suffix) => directory.endsWith(suffix)),
-	),
-);
+const workspacePackages = readManifests(findPackageDirectories(packageRoot));
 // Apps pin the workspace packages exactly too; stale pins would make npm install them from the registry.
 const appRoot = join(dirname(packageRoot), "apps");
 const appPackages = existsSync(appRoot) ? readManifests(findPackageDirectories(appRoot)) : [];

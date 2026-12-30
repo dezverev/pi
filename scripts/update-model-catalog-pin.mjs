@@ -1,34 +1,24 @@
 #!/usr/bin/env node
 
-import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { hydrateModelCatalog } from "../packages/ai/scripts/hydrate-model-catalog.ts";
 import { readModelDataProviderIds } from "../packages/ai/scripts/model-data.ts";
+import { formatSnapshot, hydrateModelCatalogBytes, readSnapshot, snapshotPath } from "./model-catalog-snapshots.mjs";
 
 // Request the typed catalog; its bytes are what a revision hashes.
 const MODEL_TYPES = "types=chat,image,classifier";
 const REVISION_RE = /^sha256-[0-9a-f]{64}$/;
+const USAGE = "Usage: node scripts/update-model-catalog-pin.mjs [--if-stale | [--openai] [--revision sha256-...]]";
 
-function sha256(bytes) {
-	return `sha256-${createHash("sha256").update(bytes).digest("hex")}`;
-}
-
-async function fetchRevision(revision) {
-	const response = await fetch(`https://pi.dev/api/models/revisions/${revision}?${MODEL_TYPES}`);
-	if (!response.ok) throw new Error(`Catalog revision ${revision} is unavailable: HTTP ${response.status}`);
-	const bytes = Buffer.from(await response.arrayBuffer());
-	if (sha256(bytes) !== revision) throw new Error(`Catalog revision ${revision} does not match its content`);
-	return bytes;
+function revisionUrl(revision) {
+	return `https://pi.dev/api/models/revisions/${revision}?${MODEL_TYPES}`;
 }
 
 /**
- * Discover the newest published catalog. It is generated from main, which is
- * what this checkout builds. Do not send `pi-version`: on main it is the last
- * released version, and pi.dev answers it with the catalog for released
- * clients, which predates any `MINIMUM_PI_VERSION` bump main depends on.
+ * Discover the upstream default catalog. Do not send zzpi's version as
+ * `pi-version`: zzpi and upstream Pi have independent release histories.
  */
 async function fetchLiveCatalog() {
 	const response = await fetch(`https://pi.dev/api/models?${MODEL_TYPES}`);
@@ -37,9 +27,8 @@ async function fetchLiveCatalog() {
 	if (typeof revision !== "string" || !REVISION_RE.test(revision)) {
 		throw new Error("Catalog discovery returned an invalid or missing revision");
 	}
-	if (sha256(Buffer.from(await response.arrayBuffer())) !== revision) {
-		throw new Error("Catalog discovery body does not match its revision");
-	}
+	const hash = createHash("sha256").update(Buffer.from(await response.arrayBuffer())).digest("hex");
+	if (`sha256-${hash}` !== revision) throw new Error("Catalog discovery body does not match its revision");
 	return revision;
 }
 
@@ -60,95 +49,90 @@ function modelApiGroups(root, bytes) {
 	return groups;
 }
 
-/** Hydrate the checkout's model data from catalog bytes, as the Nix build does. */
-export function hydrateModelCatalogBytes(root, bytes, options = {}) {
-	const directory = mkdtempSync(join(tmpdir(), "pi-model-catalog-pin-"));
+function canKeepBase(root, baseBytes, openAiBytes, liveBytes) {
 	try {
-		const catalogPath = join(directory, "models.all.json");
-		writeFileSync(catalogPath, bytes);
-		const openAiCatalogPath = options.openAiBytes && join(directory, "openai-models.all.json");
-		if (openAiCatalogPath) writeFileSync(openAiCatalogPath, options.openAiBytes);
-		hydrateModelCatalog(join(root, "packages/ai"), catalogPath, { validateOnly: options.validateOnly, openAiCatalogPath });
-	} finally {
-		rmSync(directory, { recursive: true, force: true });
-	}
-}
-
-function readRevision(pinPath) {
-	const revision = JSON.parse(readFileSync(pinPath, "utf8")).revision;
-	if (typeof revision !== "string" || !REVISION_RE.test(revision)) throw new Error(`Invalid pin in ${pinPath}`);
-	return revision;
-}
-
-/** Verify the fork's two immutable Nix pins and hydrate the base plus GPT-6 Responses models. */
-export async function hydratePinnedModelCatalog(root) {
-	const revision = readRevision(join(root, "nix/model-catalog.json"));
-	const openAiRevision = readRevision(join(root, "nix/openai-model-catalog.json"));
-	const [bytes, openAiBytes] = await Promise.all([fetchRevision(revision), fetchRevision(openAiRevision)]);
-	hydrateModelCatalogBytes(root, bytes, { openAiBytes });
-	return `${revision} + OpenAI Responses from ${openAiRevision}`;
-}
-
-/** Return why the catalog cannot hydrate this checkout, or undefined if it can. */
-function hydrationProblem(root, bytes) {
-	try {
-		hydrateModelCatalogBytes(root, bytes, { validateOnly: true });
-		return undefined;
+		hydrateModelCatalogBytes(root, baseBytes, { openAiBytes, validateOnly: true });
 	} catch (error) {
-		return error instanceof Error ? error.message : String(error);
+		// A filesystem failure while staging is not evidence of a stale pin.
+		if (error.code) throw error;
+		console.error(`Pinned model catalog is stale: ${error.message}`);
+		return false;
+	}
+	const pinned = modelApiGroups(root, baseBytes);
+	const live = modelApiGroups(root, liveBytes);
+	const missing = [...live].filter((group) => !pinned.has(group)).sort();
+	const extra = [...pinned].filter((group) => !live.has(group)).sort();
+	if (missing.length === 0 && extra.length === 0) return true;
+	const differences = [
+		missing.length > 0 ? `missing ${missing.join(", ")}` : "",
+		extra.length > 0 ? `extra ${extra.join(", ")}` : "",
+	].filter(Boolean);
+	console.error(`Pinned model catalog is stale: model groups differ (${differences.join("; ")})`);
+	return false;
+}
+
+function replaceSnapshot(path, contents) {
+	const temp = `${path}.${randomUUID()}.tmp`;
+	const fd = fs.openSync(temp, "wx");
+	try {
+		try {
+			fs.writeFileSync(fd, contents);
+		} finally {
+			fs.closeSync(fd);
+		}
+		fs.renameSync(temp, path);
+	} catch (error) {
+		fs.rmSync(temp, { force: true });
+		throw error;
 	}
 }
 
-/**
- * Pin the live model catalog for Nix builds. With `ifStale`, keep the current
- * pin while it still hydrates this checkout and has the same model groups as
- * the live catalog for the checkout's providers. Returns the pinned revision
- * and its catalog bytes.
- */
-export async function updateModelCatalogPin(root, { ifStale = false } = {}) {
-	const pinPath = join(root, "nix/model-catalog.json");
-	const current = JSON.parse(readFileSync(pinPath, "utf8")).revision;
-	let currentBytes;
-	if (ifStale) {
-		if (typeof current !== "string" || !REVISION_RE.test(current)) throw new Error(`Invalid pin in ${pinPath}`);
-		currentBytes = await fetchRevision(current);
-		const problem = hydrationProblem(root, currentBytes);
-		if (problem) {
-			console.error(`Pinned model catalog is stale: ${problem}`);
-			currentBytes = undefined;
-		}
+/** Import one immutable catalog only after staging the prospective release pair. */
+export async function updateModelCatalogPin(root, { ifStale = false, openAi = false, revision: requested } = {}) {
+	if (ifStale && (openAi || requested !== undefined)) throw new Error(USAGE);
+	if (requested !== undefined && !REVISION_RE.test(requested)) throw new Error(USAGE);
+
+	const base = readSnapshot(root, "base");
+	const overlay = readSnapshot(root, "openai");
+	const revision = requested ?? (await fetchLiveCatalog());
+	const response = await fetch(revisionUrl(revision));
+	if (!response.ok) throw new Error(`Catalog revision ${revision} is unavailable: HTTP ${response.status}`);
+	const bytes = Buffer.from(await response.arrayBuffer());
+	const contents = formatSnapshot(revision, bytes);
+	if (ifStale && canKeepBase(root, base.bytes, overlay.bytes, bytes)) {
+		return { ...base, updated: false };
 	}
 
-	const revision = await fetchLiveCatalog();
-	// Do not record a pin until its immutable URL serves a catalog this checkout can build with.
-	const bytes = await fetchRevision(revision);
-	if (currentBytes) {
-		// The live catalog is generated from main. Main's code may depend on a model
-		// group the pin lacks, e.g. after a provider gained classifier models or
-		// switched APIs.
-		const pinned = modelApiGroups(root, currentBytes);
-		const live = modelApiGroups(root, bytes);
-		const missing = [...live].filter((group) => !pinned.has(group)).sort();
-		const extra = [...pinned].filter((group) => !live.has(group)).sort();
-		if (missing.length === 0 && extra.length === 0) return { revision: current, updated: false, bytes: currentBytes };
-		const differences = [
-			missing.length > 0 ? `missing ${missing.join(", ")}` : "",
-			extra.length > 0 ? `extra ${extra.join(", ")}` : "",
-		].filter(Boolean);
-		console.error(`Pinned model catalog is stale: model groups differ (${differences.join("; ")})`);
+	try {
+		hydrateModelCatalogBytes(root, openAi ? base.bytes : bytes, {
+			openAiBytes: openAi ? bytes : overlay.bytes,
+			validateOnly: true,
+		});
+	} catch (cause) {
+		throw new Error(`Model catalog ${revision} cannot hydrate this checkout: ${cause.message}`, { cause });
 	}
-	const problem = hydrationProblem(root, bytes);
-	if (problem) throw new Error(`Live model catalog ${revision} cannot hydrate this checkout: ${problem}`);
-	writeFileSync(pinPath, `${JSON.stringify({ revision }, null, 2)}\n`);
-	return { revision, updated: revision !== current, bytes };
+	const updated = revision !== (openAi ? overlay : base).revision;
+	if (updated) replaceSnapshot(snapshotPath(root, openAi ? "openai" : "base"), contents);
+	return { revision, updated, bytes };
+}
+
+export async function runUpdate(root, args) {
+	const options = {};
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg === "--openai" && !options.openAi) options.openAi = true;
+		else if (arg === "--if-stale" && !options.ifStale) options.ifStale = true;
+		else if (arg === "--revision" && !options.revision && args[i + 1]) options.revision = args[++i];
+		else throw new Error(USAGE);
+	}
+	const { revision, updated } = await updateModelCatalogPin(root, options);
+	console.log(`${updated ? "Pinned" : "Kept"} ${options.openAi ? "OpenAI Responses" : "base"} model catalog ${revision}`);
+	console.log(`Source: ${revisionUrl(revision)}`);
+	if (updated) {
+		console.log("Review the git diff, especially API changes. Structural validation does not ensure runtime compatibility.");
+	}
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-	const args = process.argv.slice(2);
-	if (args.length > 1 || (args.length === 1 && args[0] !== "--if-stale")) {
-		throw new Error("Usage: node scripts/update-model-catalog-pin.mjs [--if-stale]");
-	}
-	const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-	const { revision, updated } = await updateModelCatalogPin(root, { ifStale: args[0] === "--if-stale" });
-	console.log(`${updated ? "Pinned" : "Kept"} model catalog ${revision}`);
+	await runUpdate(join(dirname(fileURLToPath(import.meta.url)), ".."), process.argv.slice(2));
 }

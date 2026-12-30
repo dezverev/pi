@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { getPublicWorkspacePackages } from "./release-packages.mjs";
 
 const syncVersionsScript = fileURLToPath(new URL("./sync-versions.js", import.meta.url));
 
@@ -26,7 +27,7 @@ function runSyncVersions(root) {
 }
 
 // #10865: caret ranges allowed older agents to install incompatible newer workspace dependencies.
-test("pins published and private dependencies without touching registry aliases, generated manifests, or published lockstep", async () => {
+test("pins published and private dependencies while preserving registry aliases and published lockstep", async () => {
 	const root = await mkdtemp(join(tmpdir(), "pi-sync-versions-"));
 	try {
 		await writeManifest(root, "packages/ai", {
@@ -46,6 +47,11 @@ test("pins published and private dependencies without touching registry aliases,
 				"@earendil-works/pi-ai": "1.0.0",
 			},
 		});
+		await writeManifest(root, "packages/coding-agent/binaries/darwin-arm64", {
+			name: "@earendil-works/pi-coding-agent",
+			version: "1.0.0",
+		});
+		assert.equal(getPublicWorkspacePackages(join(root, "packages")).length, 2);
 		await writeManifest(root, "packages/evals", {
 			name: "@earendil-works/pi-evals",
 			version: "9.9.9",
@@ -63,14 +69,6 @@ test("pins published and private dependencies without touching registry aliases,
 				"@earendil-works/pi-ai": "1.0.0",
 			},
 		});
-		await writeManifest(root, "packages/coding-agent/install-lock", {
-			name: "generated-install-lock",
-			version: "0.0.0",
-			private: true,
-			dependencies: {
-				"@earendil-works/pi-coding-agent": "^1.0.0",
-			},
-		});
 
 		const result = runSyncVersions(root);
 		assert.equal(result.status, 0, result.stderr);
@@ -85,8 +83,6 @@ test("pins published and private dependencies without touching registry aliases,
 		const appManifest = await readManifest(root, "apps/example");
 		assert.equal(appManifest.dependencies["@earendil-works/pi-ai"], "2.0.0");
 		assert.equal(appManifest.version, "0.0.1");
-		const generatedManifest = await readManifest(root, "packages/coding-agent/install-lock");
-		assert.equal(generatedManifest.dependencies["@earendil-works/pi-coding-agent"], "^1.0.0");
 
 		const alreadySynced = runSyncVersions(root);
 		assert.equal(alreadySynced.status, 0, alreadySynced.stderr);

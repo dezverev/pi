@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +12,7 @@ function writeJson(path, value) {
 	writeFileSync(path, `${JSON.stringify(value)}\n`);
 }
 
-test("publishes explicit per-type and total model counts", (t) => {
+test("checks the catalog locally, reports per-type counts and rejects inconsistent shards", (t) => {
 	const input = mkdtempSync(join(tmpdir(), "pi-model-catalog-counts-"));
 	t.after(() => rmSync(input, { recursive: true, force: true }));
 	const providersDir = join(input, "providers");
@@ -45,23 +45,22 @@ test("publishes explicit per-type and total model counts", (t) => {
 		writeJson(join(providersDir, `${providerId}.all.json`), allModels[providerId]);
 	}
 
-	const result = spawnSync(
-		process.execPath,
-		[
-			"scripts/publish-model-catalog.mjs",
-			"--input",
-			input,
-			"--source-commit",
-			"test-commit",
-			"--dry-run",
-		],
-		{ cwd: root, encoding: "utf8" },
-	);
+	const check = () => spawnSync(process.execPath, ["scripts/check-model-catalog.mjs", "--input", input], {
+		cwd: root,
+		encoding: "utf8",
+	});
+	const files = readdirSync(input).sort();
+	const result = check();
 	assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-	const publication = JSON.parse(readFileSync(join(input, "publication.json"), "utf8"));
-	assert.equal(publication.modelCount, 500);
-	assert.equal(publication.chatModelCount, 500);
-	assert.equal(publication.imageModelCount, 1);
-	assert.equal(publication.classifierModelCount, 1);
-	assert.equal(publication.totalModelCount, 502);
+	assert.deepEqual(readdirSync(input).sort(), files);
+	const summary = JSON.parse(result.stdout);
+	assert.equal(summary.chatModelCount, 500);
+	assert.equal(summary.imageModelCount, 1);
+	assert.equal(summary.classifierModelCount, 1);
+	assert.equal(summary.totalModelCount, 502);
+
+	writeJson(join(providersDir, "openrouter.all.json"), []);
+	const invalid = check();
+	assert.equal(invalid.status, 1);
+	assert.match(invalid.stderr, /Provider shard does not match models\.all\.json: openrouter/);
 });

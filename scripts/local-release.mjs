@@ -1,166 +1,108 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { installConsumer, packageConsumerDirectoryName, smokeTestNpmConsumer } from "./local-package-install.mjs";
-import { produceArtifactSet } from "./package-artifacts.mjs";
-import { codingAgentBin, codingAgentName, smokeTestCodingAgent } from "./coding-agent-smoke.mjs";
 import { execNpmSync } from "./npm-command.mjs";
+import { getPublicWorkspacePackages } from "./release-packages.mjs";
 
 function printUsage() {
 	console.log(`Usage: node scripts/local-release.mjs [options]
 
-Builds and packs the publishable packages, then installs the tarballs into
-isolated directories outside the repository for local release testing.
+Build and smoke-test the host standalone from pinned model data.
+Each run creates a private release directory containing bun/ and the archive.
 
 Options:
-  --out <dir>          Output directory. Defaults to a new directory under ${tmpdir()}
-  --force              Remove --out first if it already exists
-  --skip-check         Do not run npm run check before building
-  --skip-test          Do not run ./test.sh after building
-  --skip-install       Only create the artifact set; do not create isolated installs
-  --skip-bun-install   Do not create the isolated Bun install
-  --help               Show this help
+  --out <dir>   Output parent outside the repository (default: ${tmpdir()})
+  --force       Reuse an existing output parent without deleting previous files
+  --help        Show this help
 `);
 }
 
-function currentBinaryPlatform() {
-	if (process.platform === "win32") return process.arch === "arm64" ? "windows-arm64" : "windows-x64";
-	if (process.platform === "darwin") return process.arch === "arm64" ? "darwin-arm64" : "darwin-x64";
-	if (process.platform === "linux") return process.arch === "arm64" ? "linux-arm64" : "linux-x64";
-	throw new Error(`Unsupported binary platform: ${process.platform} ${process.arch}`);
+function contains(parent, child) {
+	const path = relative(parent, child);
+	return !isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`);
 }
 
-function buildBunBinaryRelease(targetDirectory, archiveDirectory) {
-	const platform = currentBinaryPlatform();
-	const binaryBuildDirectory = join(archiveDirectory, "binary-build");
-	execFileSync("bash", ["./scripts/build-binaries.sh",
-		"--skip-install",
-		"--skip-build",
-		"--platform",
-		platform,
-		"--out",
-		binaryBuildDirectory,
+function createOutputDirectory(out, force) {
+	const root = realpathSync.native(process.cwd());
+	const parent = resolve(out ?? tmpdir());
+	// Resolve existing ancestors first so even a symlink followed by a new
+	// subdirectory cannot redirect the host build into the checkout.
+	let ancestor = parent;
+	while (!existsSync(ancestor)) {
+		if (dirname(ancestor) === ancestor) throw new Error(`Cannot resolve output directory: ${parent}`);
+		ancestor = dirname(ancestor);
+	}
+	const target = join(realpathSync.native(ancestor), relative(ancestor, parent));
+	if (contains(root, target) || (out !== undefined && contains(target, root))) {
+		throw new Error(`Output must be outside the repository and not its ancestor: ${parent}`);
+	}
+	if (out !== undefined && ancestor === parent) {
+		if (!lstatSync(parent).isDirectory()) throw new Error(`Expected an output directory, not a file or symlink: ${parent}`);
+		if (!force) throw new Error(`Output directory already exists. Use --force to reuse it: ${parent}`);
+	}
+	mkdirSync(target, { recursive: true, mode: 0o700 });
+	return mkdtempSync(join(target, "zzpi-release-"));
+}
+
+export function buildPinnedPackages() {
+	execFileSync(process.execPath, ["scripts/hydrate-pinned-model-catalog.mjs"], { stdio: "inherit" });
+	// The workspace-wide clean also deletes saved eval reports and sessions.
+	for (const { directory } of getPublicWorkspacePackages()) {
+		rmSync(join(directory, "dist"), { recursive: true, force: true });
+	}
+	// The AI workspace's offline build also validates the hydrated model data.
+	execNpmSync(["run", "build:offline"], { stdio: "inherit" });
+}
+
+export function smokeHostRelease(version, output = createOutputDirectory()) {
+	const os = process.platform === "win32" ? "windows" : process.platform;
+	const platform = `${os}-${process.arch}`;
+	const windows = os === "windows";
+	const archive = `pi-${platform}.${windows ? "zip" : "tar.gz"}`;
+	const binary = join(output, "bun", windows ? "zzpi.exe" : "zzpi");
+	// build-binaries.sh removes its --out before compiling. Never pass it a
+	// caller-supplied directory. It extracts the archive back into <platform>.
+	const build = mkdtempSync(join(output, "build-"));
+	const bashOutput = windows ? execFileSync("cygpath", ["-u", build], { encoding: "utf8" }).trim() : build;
+	console.log(`Host release directory: ${output}`);
+	execFileSync("bash", [
+		"./scripts/build-binaries.sh", "--skip-install", "--skip-build", "--offline-model-data",
+		"--platform", platform, "--out", bashOutput,
 	], { stdio: "inherit" });
-	rmSync(targetDirectory, { force: true, recursive: true });
-	cpSync(join(binaryBuildDirectory, platform), targetDirectory, { recursive: true });
-	const archiveName = platform.startsWith("windows-") ? `pi-${platform}.zip` : `pi-${platform}.tar.gz`;
-	cpSync(join(binaryBuildDirectory, archiveName), join(archiveDirectory, archiveName));
-	return platform;
-}
+	renameSync(join(build, platform), join(output, "bun"));
+	renameSync(join(build, archive), join(output, archive));
+	rmSync(build, { recursive: true });
 
-function createCliShim(installDirectory) {
-	const binDirectory = join(installDirectory, "node_modules", ".bin");
-	if (process.platform === "win32") {
-		const cmd = `${codingAgentBin}.cmd`;
-		const ps1 = `${codingAgentBin}.ps1`;
-		const exe = `${codingAgentBin}.exe`;
-		const hasScripts = existsSync(join(binDirectory, cmd));
-		writeFileSync(join(installDirectory, cmd), `@ECHO off\r\n"%~dp0node_modules\\.bin\\${hasScripts ? cmd : exe}" %*\r\n`);
-		writeFileSync(join(installDirectory, ps1), `& "$PSScriptRoot/node_modules/.bin/${hasScripts ? ps1 : exe}" @args\n`);
-		return;
-	}
-	symlinkSync(join("node_modules", ".bin", codingAgentBin), join(installDirectory, codingAgentBin));
-}
-
-const { values } = parseArgs({
-	options: {
-		force: { type: "boolean", default: false },
-		help: { type: "boolean", default: false },
-		out: { type: "string" },
-		"skip-bun-install": { type: "boolean", default: false },
-		"skip-check": { type: "boolean", default: false },
-		"skip-install": { type: "boolean", default: false },
-		"skip-test": { type: "boolean", default: false },
-	},
-});
-if (values.help) {
-	printUsage();
-	process.exit(0);
-}
-const options = {
-	force: values.force,
-	outDir: values.out,
-	skipBunInstall: values["skip-bun-install"],
-	skipCheck: values["skip-check"],
-	skipInstall: values["skip-install"],
-	skipTest: values["skip-test"],
-};
-const repoRoot = process.cwd();
-const rootPackageJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
-if (rootPackageJson.name !== "pi-monorepo") throw new Error("Run this script from the repository root");
-
-const packageIdentity = JSON.parse(readFileSync(join(repoRoot, "packages/coding-agent/package.json"), "utf8"));
-if (packageIdentity.name === "@dezverev/zzpi") {
-	execFileSync(process.execPath, [join(repoRoot, "scripts/hydrate-pinned-model-catalog.mjs")], {cwd:repoRoot, stdio:"inherit"});
-} else {
-	execNpmSync(["run", "generate:models"], { cwd: repoRoot, stdio: "inherit" });
-}
-if (!options.skipCheck) execNpmSync(["run", "check"], { cwd: repoRoot, stdio: "inherit" });
-
-const artifactSet = produceArtifactSet({
-	build: true,
-	force: options.force,
-	offlineModelData: true,
-	outDir: options.outDir,
-	repoRoot,
-});
-const outDir = artifactSet.artifactDirectory;
-const binaryDirectory = join(outDir, "bun");
-const nodeInstallDirectory = join(outDir, "node");
-const bunInstallDirectory = join(outDir, "bun-install");
-
-if (!options.skipTest) execFileSync("bash", ["./test.sh"], { cwd: repoRoot, stdio: "inherit" });
-
-let binaryPlatform;
-if (!options.skipInstall) {
-	binaryPlatform = buildBunBinaryRelease(binaryDirectory, outDir);
-	const validationRoot = mkdtempSync(join(tmpdir(), "pi-local-release-consumers-"));
+	const cwd = mkdtempSync(join(output, "smoke-"));
+	const env = { ...process.env, PI_OFFLINE: "1", PI_CODING_AGENT_DIR: cwd, TMPDIR: cwd, TMP: cwd, TEMP: cwd };
 	try {
-		for (const pkg of artifactSet.packages) {
-			const directory = pkg.name === codingAgentName
-				? nodeInstallDirectory
-				: join(validationRoot, "npm", packageConsumerDirectoryName(pkg.name));
-			installConsumer({ artifactSet, directory, packageNames: [pkg.name] });
-			smokeTestNpmConsumer({ artifactSet, directory, packageName: pkg.name });
-			if (pkg.name === codingAgentName) smokeTestCodingAgent(directory);
-		}
-		createCliShim(nodeInstallDirectory);
-
-		if (!options.skipBunInstall) {
-			installConsumer({ artifactSet, directory: bunInstallDirectory, packageManager: "bun", packageNames: [codingAgentName] });
-			smokeTestCodingAgent(bunInstallDirectory, "bun");
-			createCliShim(bunInstallDirectory);
-		}
+		delete env.PI_PACKAGE_DIR;
+		const actual = execFileSync(binary, ["--version"], { cwd, env, encoding: "utf8" }).trim();
+		if (actual !== version) throw new Error(`Expected zzpi ${version}, got ${actual}`);
+		const help = execFileSync(binary, ["--help"], { cwd, env, encoding: "utf8" });
+		if (!help.includes("Usage:")) throw new Error("Missing usage in zzpi --help");
+		execFileSync(process.execPath, [resolve("scripts/smoke-test-codemode-binary.mjs"), binary], { cwd, env, stdio: "inherit" });
 	} finally {
-		rmSync(validationRoot, { force: true, recursive: true });
+		rmSync(cwd, { recursive: true, force: true });
 	}
+	console.log(`Verified zzpi ${version}: ${binary}\nArchive: ${join(output, archive)}`);
 }
 
-console.log(`\nLocal release artifacts created: ${outDir}`);
-console.log(`Manifest: ${artifactSet.manifestPath}`);
-console.log("\nTarballs:");
-for (const pkg of artifactSet.packages) console.log(`  ${pkg.tarballPath}`);
-
-if (!options.skipInstall) {
-	console.log("\nLocal Bun binary release:");
-	console.log(`  ${binaryDirectory}`);
-	console.log(`  ${join(outDir, `pi-${binaryPlatform}.${String(binaryPlatform).startsWith("windows-") ? "zip" : "tar.gz"}`)}`);
-	console.log("\nRun the local Bun binary release from outside the repository:");
-	console.log(`  ${join(binaryDirectory, String(binaryPlatform).startsWith("windows-") ? `${codingAgentBin}.exe` : codingAgentBin)} --help`);
-
-	console.log("\nIsolated npm install:");
-	console.log(`  ${nodeInstallDirectory}`);
-	console.log("\nRun the locally packed npm CLI from outside the repository:");
-	console.log(`  ${join(nodeInstallDirectory, process.platform === "win32" ? `${codingAgentBin}.cmd` : codingAgentBin)} --help`);
-
-	if (!options.skipBunInstall) {
-		console.log("\nIsolated Bun package install:");
-		console.log(`  ${bunInstallDirectory}`);
-		console.log("\nRun the locally packed Bun package CLI from outside the repository:");
-		console.log(`  ${join(bunInstallDirectory, process.platform === "win32" ? `${codingAgentBin}.cmd` : codingAgentBin)} --help`);
+if (import.meta.main) {
+	const { values } = parseArgs({
+		options: { force: { type: "boolean" }, help: { type: "boolean" }, out: { type: "string" } },
+	});
+	if (values.help) {
+		printUsage();
+		process.exit(0);
 	}
+	const root = JSON.parse(readFileSync("package.json", "utf8"));
+	if (root.name !== "pi-monorepo") throw new Error("Run this script from the repository root");
+	const { version } = JSON.parse(readFileSync("packages/coding-agent/package.json", "utf8"));
+	const output = createOutputDirectory(values.out, values.force);
+	buildPinnedPackages();
+	smokeHostRelease(version, output);
 }

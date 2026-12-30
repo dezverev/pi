@@ -6,7 +6,9 @@ For native Windows setup, read [Windows Setup](windows.md). For Android, read [T
 
 ## 1. Install Pi
 
-Install Pi with the installer on macOS, Linux, or Windows:
+**For zzpi**, use the [standalone installers](https://github.com/dezverev/pi#getting-started) and run `zzpi` instead of `pi` in the examples below. Update with `zzpi update --self`. The Pi installation and uninstall commands on this page are for upstream Pi only.
+
+Install upstream Pi with the installer on macOS, Linux, or Windows:
 
 ```bash tab="macOS / Linux"
 curl -fsSL https://pi.dev/install.sh | sh

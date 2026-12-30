@@ -11,31 +11,85 @@ on:
         required: true
         type: string
       source_ref:
-        description: 'Source ref to build/publish (defaults to tag; use only for release recovery)'
+        description: 'Reviewed full commit SHA for recovery only (defaults to tag)'
         required: false
         type: string
 
 permissions: {}
 
 concurrency:
-  group: build-binaries-${{ github.event.inputs.tag || github.ref_name }}
+  group: build-binaries-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  ARCHIVES: >-
+    pi-darwin-arm64.tar.gz pi-darwin-x64.tar.gz
+    pi-linux-x64.tar.gz pi-linux-arm64.tar.gz
+    pi-windows-x64.zip pi-windows-arm64.zip
+
 jobs:
-  # Keep the public GitHub Release publication last. Binary assets are staged in
-  # a draft release first; cleanup removes the draft if later publishing fails.
-  build:
+  resolve:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-      SOURCE_REF: ${{ github.event.inputs.source_ref || github.event.inputs.tag || github.ref_name }}
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tag_sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - name: Validate release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RECOVERY_SHA: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          [[ -z "$RECOVERY_SHA" || "$RECOVERY_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'Expected a full recovery commit SHA' >&2; exit 1; }
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Expected vX.Y.Z' >&2; exit 1; }
+
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve release checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_ref || steps.tag.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify release version and record commit
+        id: source
+        env:
+          EXPECTED_SHA: ${{ github.event_name == 'push' && github.sha || inputs.source_ref || steps.tag.outputs.sha }}
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./packages/coding-agent/package.json").version')
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "Release tag does not match coding-agent version $version" >&2
+            exit 1
+          fi
+          sha=$(git rev-parse HEAD)
+          [[ "$sha" == "$EXPECTED_SHA" ]] || { echo 'Release commit changed' >&2; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: resolve
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_sha: ${{ needs.resolve.outputs.sha }}
+
+  build:
+    runs-on: ubuntu-latest
+    needs: resolve
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
 
       - name: Setup Bun
@@ -47,83 +101,40 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
 
-      - name: Hydrate release model data
+      - name: Build standalone binaries with pinned model data
         run: |
-          if [ "${GITHUB_REPOSITORY}" = "dezverev/pi" ]; then
-            node scripts/hydrate-pinned-model-catalog.mjs
-          else
-            npm run hydrate:model-data
-          fi
+          node scripts/hydrate-pinned-model-catalog.mjs
+          ./scripts/build-binaries.sh --offline-model-data
 
-      - name: Create source archive
+      # build-binaries.sh extracts each archive back into its platform directory.
+      - name: Verify native helpers in extracted binaries
         run: |
           set -euo pipefail
-
-          VERSION="${RELEASE_TAG#v}"
-          mkdir -p release-assets
-          ./scripts/create-source-archive.sh \
-            --version "${VERSION}" \
-            --ref HEAD \
-            --out "release-assets/pi-${VERSION}-source.tar.gz"
-
-      - name: Build binaries from source archive
-        run: |
-          set -euo pipefail
-
-          VERSION="${RELEASE_TAG#v}"
-          build_root="$(mktemp -d)"
-          trap 'rm -rf "${build_root}"' EXIT
-          tar -xzf "release-assets/pi-${VERSION}-source.tar.gz" -C "${build_root}"
-          "${build_root}/pi-${VERSION}/scripts/build-binaries.sh" \
-            --offline-model-data \
-            --out "${GITHUB_WORKSPACE}/packages/coding-agent/binaries"
+          for arch in arm64 x64; do
+            for os in darwin linux win32; do
+              helper="$os-platform.node"
+              if [[ "$os" == linux ]]; then helper=linux-platform-x11.node; fi
+              path="native/$os/prebuilds/$os-$arch/$helper"
+              test -s "packages/tui/$path"
+              cmp "packages/tui/$path" "packages/coding-agent/binaries/${os/win32/windows}-$arch/$path"
+            done
+          done
 
       - name: Prepare GitHub release payload
         run: |
           set -euo pipefail
-
-          mkdir -p release-assets
-
-          VERSION="${RELEASE_TAG}"
-          VERSION="${VERSION#v}"  # Remove 'v' prefix
-          node scripts/release-notes.mjs extract --version "${VERSION}" --tag "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --out release-assets/RELEASE_NOTES.md
-          node scripts/generate-coding-agent-install-lock.mjs --check
-          cp packages/coding-agent/install-lock/package.json release-assets/pi-coding-agent-install-package.json
-          cp packages/coding-agent/install-lock/package-lock.json release-assets/pi-coding-agent-install-package-lock.json
-
-          cd packages/coding-agent/binaries
-
-          binary_assets=(
-            pi-darwin-arm64.tar.gz
-            pi-darwin-x64.tar.gz
-            pi-linux-x64.tar.gz
-            pi-linux-arm64.tar.gz
-            pi-windows-x64.zip
-            pi-windows-arm64.zip
-          )
-
-          for asset in "${binary_assets[@]}"; do
-            test -f "${asset}"
+          mkdir release-assets
+          node scripts/release-notes.mjs extract --version "${RELEASE_TAG#v}" --tag "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --out release-assets/RELEASE_NOTES.md
+          test -s release-assets/RELEASE_NOTES.md
+          read -ra archives <<< "$ARCHIVES"
+          for asset in "${archives[@]}"; do
+            source="packages/coding-agent/binaries/$asset"
+            test -f "$source" && test ! -L "$source" && test -s "$source" || exit 1
+            cp "$source" release-assets/
           done
-
-          cp "${binary_assets[@]}" "${GITHUB_WORKSPACE}/release-assets/"
-
-          cd "${GITHUB_WORKSPACE}/release-assets"
-          source_asset="pi-${VERSION}-source.tar.gz"
-          release_assets=(
-            "${source_asset}"
-            pi-darwin-arm64.tar.gz
-            pi-darwin-x64.tar.gz
-            pi-linux-x64.tar.gz
-            pi-linux-arm64.tar.gz
-            pi-windows-x64.zip
-            pi-windows-arm64.zip
-            pi-coding-agent-install-package.json
-            pi-coding-agent-install-package-lock.json
-          )
-          sha256sum "${release_assets[@]}" > SHA256SUMS
+          cd release-assets
+          sha256sum "${archives[@]}" > SHA256SUMS
 
       - name: Upload GitHub release payload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -135,7 +146,7 @@ jobs:
 
   smoke-test-binaries:
     runs-on: ${{ matrix.runner }}
-    needs: build
+    needs: [resolve, build]
     strategy:
       fail-fast: false
       matrix:
@@ -145,14 +156,12 @@ jobs:
           - windows-latest
     permissions:
       actions: read
-    env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-      SOURCE_REF: ${{ github.event.inputs.source_ref || github.event.inputs.tag || github.ref_name }}
+      contents: read
     steps:
       - name: Checkout smoke tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.SOURCE_REF }}
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
 
       - name: Download binary archives
@@ -224,20 +233,20 @@ jobs:
         shell: bash
         run: |
           "${{ steps.binary.outputs.binary }}" --help
-          "${{ steps.binary.outputs.binary }}" --version
+          version=$("${{ steps.binary.outputs.binary }}" --version)
+          [[ "${version%$'\r'}" == "${RELEASE_TAG#v}" ]] || { echo "Unexpected version: $version" >&2; exit 1; }
           node scripts/smoke-test-codemode-binary.mjs "${{ steps.binary.outputs.binary }}"
 
   stage-github-release:
     runs-on: ubuntu-latest
-    needs:
-      - build
-      - smoke-test-binaries
+    needs: [resolve, ci, build, smoke-test-binaries]
     permissions:
       actions: read
       contents: write
     env:
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    outputs:
+      draft_id: ${{ steps.stage.outputs.draft_id }}
     steps:
       - name: Download GitHub release payload
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -248,231 +257,93 @@ jobs:
       - name: Validate GitHub release payload
         run: |
           set -euo pipefail
-
           cd release-assets
-
-          VERSION="${RELEASE_TAG#v}"
-          source_asset="pi-${VERSION}-source.tar.gz"
-          expected_assets=(
-            "${source_asset}"
-            pi-darwin-arm64.tar.gz
-            pi-darwin-x64.tar.gz
-            pi-linux-x64.tar.gz
-            pi-linux-arm64.tar.gz
-            pi-windows-x64.zip
-            pi-windows-arm64.zip
-            pi-coding-agent-install-package.json
-            pi-coding-agent-install-package-lock.json
-            SHA256SUMS
-            RELEASE_NOTES.md
-          )
-
-          for asset in "${expected_assets[@]}"; do
-            test -f "${asset}"
+          read -ra archives <<< "$ARCHIVES"
+          expected=("${archives[@]}" SHA256SUMS RELEASE_NOTES.md)
+          shopt -s dotglob nullglob
+          files=(*)
+          test "${#files[@]}" -eq "${#expected[@]}"
+          for asset in "${expected[@]}"; do
+            test -f "$asset" && test ! -L "$asset" && test -s "$asset" || exit 1
           done
-
-          sha256sum -c SHA256SUMS
+          # Never follow paths supplied by the downloaded checksum manifest.
+          sha256sum "${archives[@]}" | cmp - SHA256SUMS
 
       - name: Create draft GitHub Release and upload assets
+        id: stage
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_SHA: ${{ needs.resolve.outputs.tag_sha }}
         run: |
           set -euo pipefail
-
           cd release-assets
+          read -ra archives <<< "$ARCHIVES"
+          release_assets=("${archives[@]}" SHA256SUMS)
 
-          VERSION="${RELEASE_TAG#v}"
-          source_asset="pi-${VERSION}-source.tar.gz"
-          release_assets=(
-            "${source_asset}"
-            pi-darwin-arm64.tar.gz
-            pi-darwin-x64.tar.gz
-            pi-linux-x64.tar.gz
-            pi-linux-arm64.tar.gz
-            pi-windows-x64.zip
-            pi-windows-arm64.zip
-            pi-coding-agent-install-package.json
-            pi-coding-agent-install-package-lock.json
-            SHA256SUMS
-          )
+          existing=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" | jq -sec '
+            select(length > 0 and all(.[]; type == "array")) |
+            [.[][] | select(.tag_name == env.RELEASE_TAG) | .draft]')
+          [[ "$existing" == '[]' ]] || { echo 'Release or draft already exists; inspect before retrying.' >&2; exit 1; }
+          sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+          [[ "$sha" == "$TAG_SHA" ]] || { echo 'Release tag changed' >&2; exit 1; }
 
-          existing_release="$(gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft 2>/dev/null || true)"
-          if [[ "${existing_release}" == "false" ]]; then
-            echo "::error::GitHub Release ${RELEASE_TAG} is already published. Refusing to mutate a public release."
-            exit 1
-          fi
-          if [[ "${existing_release}" == "true" ]]; then
-            gh release delete "${RELEASE_TAG}" --yes
-          fi
-
-          gh release create "${RELEASE_TAG}" \
-            --verify-tag \
-            --draft \
-            --title "${RELEASE_TAG}" \
-            --notes-file RELEASE_NOTES.md \
-            "${release_assets[@]}"
-
-          expected_asset_names="$(printf '%s\n' "${release_assets[@]}" | sort)"
-          actual_asset_names="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name' | sort)"
-
-          if [[ "${actual_asset_names}" != "${expected_asset_names}" ]]; then
-            echo "::error::Draft GitHub Release asset set does not match expected files."
-            diff -u <(printf '%s\n' "${expected_asset_names}") <(printf '%s\n' "${actual_asset_names}") || true
-            exit 1
-          fi
-
-  # zzpi ships its own binaries; this checkout must not publish upstream npm packages.
-  publish-npm:
-    if: github.repository == 'earendil-works/pi'
-    runs-on: ubuntu-latest
-    needs: stage-github-release
-    environment: npm-publish
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-      SOURCE_REF: ${{ github.event.inputs.source_ref || github.event.inputs.tag || github.ref_name }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.SOURCE_REF }}
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
-          cache: npm
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev fd-find ripgrep
-          sudo ln -s $(which fdfind) /usr/local/bin/fd
-
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
-
-      - name: Build
-        run: npm run build
-
-      - name: Check
-        run: npm run check
-
-      - name: Test
-        run: npm test
-
-      - name: Smoke-test packed npm consumer
-        run: npm run check:package-install
-
-      - name: Upgrade npm for trusted publishing
-        run: |
-          npm install -g npm@11.16.0 --ignore-scripts
-          npm --version
-
-      - name: Validate npm tarball publication with provenance
-        run: node scripts/publish.mjs --dry-run
-
-      - name: Publish npm packages
-        run: node scripts/publish.mjs
-
-  announce-pi-dev-release:
-    runs-on: ubuntu-latest
-    needs: publish-npm
-    environment: pi-model-upload
-    concurrency:
-      group: announce-pi-dev-release
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-      SOURCE_REF: ${{ github.event.inputs.source_ref || github.event.inputs.tag || github.ref_name }}
-      AWS_ACCESS_KEY_ID: ${{ secrets.PI_ARTIFACTS_R2_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.PI_ARTIFACTS_R2_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: auto
-      AWS_EC2_METADATA_DISABLED: 'true'
-      R2_ENDPOINT: https://67c0d357268b0fca6e0b465bb9d01b84.r2.cloudflarestorage.com
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ env.SOURCE_REF }}
-          persist-credentials: false
-
-      - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '22'
-
-      - name: Verify AWS CLI
-        run: aws --version
-
-      - name: Announce verified release on pi.dev
-        run: |
-          node scripts/publish-release-announcement.mjs \
-            --version "${RELEASE_TAG#v}" \
-            --bucket pi-artifacts \
-            --endpoint "$R2_ENDPOINT" \
-            --installer-package-json packages/coding-agent/install-lock/package.json \
-            --installer-package-lock packages/coding-agent/install-lock/package-lock.json
+          # Record the ID returned by creation, before the first upload. Never
+          # take ownership of another attempt's draft by looking up its tag.
+          id=$(gh api "repos/$GH_REPO/releases" -f tag_name="$RELEASE_TAG" -f name="$RELEASE_TAG" \
+            -F draft=true -F body=@RELEASE_NOTES.md --jq 'select(.draft) | .id')
+          [[ "$id" =~ ^[0-9]+$ ]] || exit 1
+          echo "draft_id=$id" >> "$GITHUB_OUTPUT"
+          for asset in "${release_assets[@]}"; do
+            curl --fail --silent --show-error --request POST --upload-file "$asset" \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+              "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$asset" \
+              | jq -e --arg name "$asset" '.state == "uploaded" and .name == $name'
+          done
 
   publish-github-release:
-    if: ${{ always() && !cancelled() && needs.stage-github-release.result == 'success' && (github.repository != 'earendil-works/pi' || (needs.publish-npm.result == 'success' && needs.announce-pi-dev-release.result == 'success')) }}
+    needs: [resolve, stage-github-release]
     runs-on: ubuntu-latest
-    needs:
-      - stage-github-release
-      - publish-npm
-      - announce-pi-dev-release
     permissions:
       contents: write
     env:
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Publish staged GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT_ID: ${{ needs.stage-github-release.outputs.draft_id }}
+          TAG_SHA: ${{ needs.resolve.outputs.tag_sha }}
         run: |
           set -euo pipefail
-
-          existing_release="$(gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft 2>/dev/null || true)"
-          if [[ "${existing_release}" == "" ]]; then
-            echo "::error::Draft GitHub Release ${RELEASE_TAG} does not exist."
-            exit 1
-          fi
-          if [[ "${existing_release}" == "false" ]]; then
-            echo "::error::GitHub Release ${RELEASE_TAG} is already published."
-            exit 1
-          fi
-
-          gh release edit "${RELEASE_TAG}" --draft=false
+          [[ "$DRAFT_ID" =~ ^[0-9]+$ ]] || exit 1
+          endpoint="repos/$GH_REPO/releases/$DRAFT_ID"
+          gh api "$endpoint" | jq -se '
+            select(length == 1) | .[0] |
+            .draft == true and .tag_name == env.RELEASE_TAG and (.id | tostring) == env.DRAFT_ID and
+            all(.assets[]; .state == "uploaded") and
+            ([.assets[].name] | sort) == ((env.ARCHIVES | split(" ")) + ["SHA256SUMS"] | sort)'
+          sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+          [[ "$sha" == "$TAG_SHA" ]] || { echo 'Release tag changed' >&2; exit 1; }
+          gh api --method PATCH "$endpoint" -F draft=false --silent
 
   cleanup-draft-github-release:
     runs-on: ubuntu-latest
-    needs:
-      - build
-      - stage-github-release
-      - publish-npm
-      - announce-pi-dev-release
-      - publish-github-release
-    if: ${{ always() && needs.stage-github-release.result != 'skipped' && needs.publish-github-release.result != 'success' }}
+    needs: [stage-github-release, publish-github-release]
+    if: ${{ always() && needs.stage-github-release.outputs.draft_id != '' && needs.publish-github-release.result != 'success' }}
     permissions:
       contents: write
     env:
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Delete draft GitHub Release after failure
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRAFT_ID: ${{ needs.stage-github-release.outputs.draft_id }}
         run: |
           set -euo pipefail
-
-          existing_release="$(gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft 2>/dev/null || true)"
-          if [[ "${existing_release}" == "true" ]]; then
-            gh release delete "${RELEASE_TAG}" --yes
+          [[ "$DRAFT_ID" =~ ^[0-9]+$ ]] || exit 1
+          endpoint="repos/$GH_REPO/releases/$DRAFT_ID"
+          draft=$(gh api "$endpoint")
+          if jq -e '.draft == true and .tag_name == env.RELEASE_TAG and (.id | tostring) == env.DRAFT_ID' <<< "$draft"; then
+            gh api --method DELETE "$endpoint" --silent
           fi
