@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { Agent } from "@earendil-works/pi-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -53,11 +54,11 @@ import {
 	sidetaskSelection,
 } from "./profile.ts";
 import { readProjectSubagentModel } from "./project-model.ts";
-
 import type { RustSymbols } from "./rust-symbols.ts";
 import { type IssuedContext, selectedContext } from "./selected-context.ts";
 import type { SidetaskRunner } from "./sidetask.ts";
 import type { SplitReason, TaskContext } from "./task-manager.ts";
+import { isFileObservation, workerObservations } from "./tool-progress.ts";
 
 export interface ChildEnvironment {
 	requireIsolation?: boolean;
@@ -848,8 +849,8 @@ async function executeChild(
 		let final: AssistantMessage | undefined;
 		let responseStop: ResponseStop | undefined;
 		let interrupted: { status: "failed" | "loop_detected"; text: string } | undefined;
-		const repeated = createLoopCheck();
 		const native = (name: string) => session.captureCustomAgentPermissions().nativeCallable.includes(name);
+		const repeated = installLoopCheck(session.agent, native);
 		const evidenceOnly = isImplementation ? task.evidenceOnly : undefined;
 		if (evidenceOnly) {
 			const beforeToolCall = session.agent.beforeToolCall;
@@ -1067,16 +1068,46 @@ function abortResult(timeout: AbortSignal): { status: "timeout" | "aborted"; tex
 		: { status: "aborted", text: "Child execution cancelled." };
 }
 
-function canonicalJson(value: unknown): string {
-	return JSON.stringify(value, (_key, element: unknown) => {
+function loopDigest(value: unknown): string {
+	const json = JSON.stringify(value, (_key, element: unknown) => {
 		if (!element || typeof element !== "object" || Array.isArray(element)) return element;
 		return Object.fromEntries(Object.entries(element).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 	});
+	return createHash("sha256").update(json).digest("hex");
 }
 
-function createLoopCheck(): (message: AssistantMessage) => boolean {
-	const history: string[] = [];
+function installLoopCheck(agent: Agent, native: (name: string) => boolean): (message: AssistantMessage) => boolean {
+	const history: { actions: string; outcome?: string }[] = [];
+	const results: string[] = [];
+	workerObservations.set(agent, (context) => {
+		const { toolCall, args, result, isError } = context;
+		const { name } = toolCall;
+		// #23: hash actual file observations before mutable result hooks. Neither arbitrary
+		// shell/script output nor execution metadata is evidence that the workspace changed.
+		if (isError || !isFileObservation(name) || !native(name) || !isDeepStrictEqual(args, toolCall.arguments)) return;
+		const digest = loopDigest([name, args, result.content]);
+		return () => {
+			results.push(digest);
+		};
+	});
+
+	function repeats(period: number) {
+		const turns = history.slice(-3 * period);
+		return (
+			turns.length === 3 * period &&
+			turns.every((turn, index) => {
+				const first = turns[index % period];
+				// The proposed call has no outcome yet. Reject it before replaying any work.
+				return turn.actions === first.actions && (turn.outcome === undefined || turn.outcome === first.outcome);
+			})
+		);
+	}
+
 	return (message) => {
+		const previous = history.at(-1);
+		// Parallel calls can finish in either order. Only retain one digest per completed turn.
+		if (previous) previous.outcome = loopDigest(results.sort());
+		results.length = 0;
 		if (!message.content.some((block) => block.type === "toolCall")) {
 			history.length = 0;
 			return false;
@@ -1086,12 +1117,8 @@ function createLoopCheck(): (message: AssistantMessage) => boolean {
 				? [block.type, block.name, block.arguments]
 				: [block.type, (block.type === "text" ? block.text : block.thinking).trim().replace(/\s+/gu, " ")],
 		);
-		const signature = createHash("sha256").update(canonicalJson(actions)).digest("hex");
-		history.push(signature);
+		history.push({ actions: loopDigest(actions) });
 		if (history.length > 6) history.shift();
-		return (
-			(history.length >= 3 && history.slice(-3).every((item) => item === signature)) ||
-			(history.length === 6 && history.every((item, index) => item === history[index % 2]))
-		);
+		return repeats(1) || repeats(2);
 	};
 }

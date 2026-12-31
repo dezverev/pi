@@ -69,6 +69,7 @@ import {
 import { estimateContextTokens as estimateTranscriptTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { getAgentDir } from "../config.ts";
 import {
+	bindImplementationReturn,
 	bindInheritedSource,
 	bindTaskTransport,
 	isCodemodeExecutor,
@@ -182,7 +183,7 @@ import type { AuthorizeCustomAgentProject, CustomAgentGeneration } from "./subag
 import type { CustomAgentPermissions, CustomIssuerSession } from "./subagents/custom-issuer.ts";
 import type { SpecialistDelegation } from "./subagents/custom-specialist.ts";
 import type { ForegroundDispatch } from "./subagents/foreground.ts";
-import { type GoalRun, goalCommand, readGoal, reviewGoal } from "./subagents/goal.ts";
+import { type GoalRun, goalCommand, readGoal, reviewGoal, terminalGoalReviews } from "./subagents/goal.ts";
 import { reserveImplementation } from "./subagents/implementation.ts";
 import {
 	createForegroundDispatch,
@@ -216,6 +217,7 @@ import type {
 	TaskSummary,
 } from "./subagents/task-manager.ts";
 import type { TaskBatchSummary, TaskTools } from "./subagents/task-tools.ts";
+import { workerObservations } from "./subagents/tool-progress.ts";
 import { createGoalAnalyzerTool, createSubagentTools } from "./subagents/tools.ts";
 import {
 	buildSystemPrompt,
@@ -1325,7 +1327,7 @@ export class AgentSession {
 			source.message === this.agent.state.messages.at(-1) &&
 			isDiscardedIdleResponse(source.message);
 		if (!idleOmission) this._requestProvenance?.invalidate(true);
-		if (this._taskTools?.trackingEvidence) this._taskTools.project(this.sessionManager.buildSessionProjection());
+		this._taskTools?.projectionChanged(this.sessionManager, edit);
 	};
 
 	private _newTaskManager(snapshot: SubagentExecutionSnapshot): SubagentTaskManager {
@@ -1687,7 +1689,10 @@ export class AgentSession {
 				return decision;
 			});
 		};
-		this.agent.afterToolCall = (context) => this._afterToolCall(context);
+		this.agent.afterToolCall = (context) => {
+			this._foreground?.captureWrapper(context, this._entryIdsByMessage.get(context.assistantMessage));
+			return this._afterToolCall(context);
+		};
 	}
 
 	private _issueTaskCall(
@@ -1781,7 +1786,7 @@ export class AgentSession {
 		const inherited = !this._taskTools && this._inheritedScripts;
 		const custom = this._baseToolsOverride ? undefined : this._baseToolDefinitions.get("custom_agent");
 		if (
-			(inherited || custom) &&
+			(inherited || custom || this._foreground) &&
 			parentToolCallId === undefined &&
 			toolCall.name === "codemode" &&
 			args &&
@@ -1795,6 +1800,13 @@ export class AgentSession {
 				isCodemodeExecutor(executor) &&
 				assistantMessage.content.filter((b) => b.type === "toolCall" && b.id === id).length === 1
 			) {
+				const foreground = this._foreground;
+				if (foreground) {
+					bindImplementationReturn(args, id, original, (outcome, value, header, budget) => {
+						if (signal?.aborted || this._foreground !== foreground) return;
+						return foreground.forwardImplementation(assistantMessage, id, outcome, value, header, budget);
+					});
+				}
 				const issue = custom && this.getCustomAgentIssue(assistantMessage, id);
 				const description = custom?.description;
 				const current = (commit = false) =>
@@ -1851,7 +1863,7 @@ export class AgentSession {
 			authorizeCustom = (this.#specialistDispatch ?? this._foreground)?.issueCustom(context, signal, script);
 			if (authorizeCustom && !this.#projectCalls.has(toolCall))
 				this.#bindProjectCall(toolCall, (args as { agent: string }).agent, signal);
-		} else this._foreground?.issue(context);
+		} else this._foreground?.issue(context, parentToolCallId);
 		const control = this._issueTaskCall(context, parentToolCallId, scriptInput);
 		const runner = this._extensionRunner;
 		if (!runner.hasHandlers("tool_call")) {
@@ -1905,16 +1917,22 @@ export class AgentSession {
 		if (grant) this.#projectCalls.delete(toolCall);
 		try {
 			if (grant && !grant.current()) throw new Error("Custom agent unavailable.");
+			const work =
+				parentToolCallId === undefined || (key?.nested && key.authorized && !key.closed)
+					? tools?.captureWork(context, parentToolCallId === undefined ? undefined : key)
+					: undefined;
+			const observed = workerObservations.get(this.agent)?.(context);
 			const filtered = await this._filterToolResult(context, parentToolCallId, !!key, grant?.signal);
 			if (grant && !grant.current()) throw new Error("Custom agent unavailable.");
-			if (key && (!key.nested || parentToolCallId !== undefined)) {
-				const result = {
-					content: filtered?.content ?? context.result.content,
-					isError: context.isError || filtered?.isError,
-				};
-				tools?.after(key, toolCall.id, result);
-				if (key.nested && key.authorized) tools?.recordScriptWork(key, toolCall.name, result);
-			}
+			const result = {
+				content: filtered?.content ?? context.result.content,
+				isError: context.isError || filtered?.isError,
+			};
+			if (parentToolCallId !== undefined && toolCall.name === "implementationsubagent" && !result.isError)
+				this._foreground?.returnedImplementation(context, result.content);
+			if (key && (!key.nested || parentToolCallId !== undefined)) tools?.after(key, toolCall.id, result);
+			if (!result.isError) observed?.();
+			work?.(result);
 			// The private script bridge reads the checked block. Never send its token or report
 			// through nested execution previews (including the recorder's error excerpt).
 			if (
@@ -2281,6 +2299,15 @@ export class AgentSession {
 		}
 	}
 
+	private _isTaskTurn(tools: TaskTools, message: AssistantMessage): boolean {
+		return (
+			tools.guarded ||
+			message.content.some(
+				(block) => block.type === "toolCall" && tools.definitions.some((tool) => tool.name === block.name),
+			)
+		);
+	}
+
 	private _installAgentBoundaryHooks(): void {
 		const previousFinishTurn = this.agent.finishTurn;
 		this.agent.finishTurn = async (turn, signal) => {
@@ -2332,16 +2359,9 @@ export class AgentSession {
 					const poll = tools.poll(summary, evidence);
 					// Truncation or a permission stop can bypass tool hooks entirely. Respect
 					// that boundary without inventing operations for the polling counter.
-					if (
-						disposition !== "success" &&
-						disposition !== "failed" &&
-						(tools.guarded ||
-							message.content.some(
-								(block) =>
-									block.type === "toolCall" && tools.definitions.some((tool) => tool.name === block.name),
-							))
-					) {
-						tools.notVerifiedReason ??= disposition;
+					if (disposition !== "success" && disposition !== "failed" && this._isTaskTurn(tools, message)) {
+						// #23: end the truncated turn, but let post-run recovery decide whether it is terminal.
+						if (disposition !== "length") tools.notVerifiedReason ??= disposition;
 						return { action: "end" };
 					}
 					if (tools.guarded) {
@@ -2620,7 +2640,10 @@ export class AgentSession {
 			if (event.type === "message_start" && event.message.role === "toolResult") {
 				const message = event.message;
 				const summary = this._nestedToolCalls.takeRecord(message.toolCallId);
-				if (summary?.calls) message.nestedCalls = summary.calls;
+				if (summary?.calls) {
+					message.nestedCalls = summary.calls;
+					this._foreground?.bindWrapper(message, summary.omittedInputDigest);
+				}
 				if (summary?.usage) {
 					message.usage = message.usage ? combineUsage(message.usage, summary.usage) : summary.usage;
 				}
@@ -2690,6 +2713,21 @@ export class AgentSession {
 				entryId = this.sessionManager.appendMessage(event.message);
 				if (taskKey && event.message.role === "toolResult")
 					this._taskTools?.persist(taskKey, entryId, event.message);
+				if (event.message.role === "toolResult" && this._foreground) {
+					this._foreground.persistWrapper(event.message, entryId);
+					const assistant = this._lastAssistantMessage;
+					if (event.message.toolName === "implementationsubagent" && assistant) {
+						const assistantId = this._entryIdsByMessage.get(assistant);
+						if (assistantId)
+							this._taskManager?.persistForegroundImplementation(
+								this._foreground.currentRunId,
+								event.message.toolCallId,
+								entryId,
+								assistantId,
+								assistant,
+							);
+					}
+				}
 				if (this._nativeResults && event.message.role === "toolResult") {
 					const entry = this.sessionManager.getEntry(entryId);
 					if (entry) this._nativeResults.persist(event.message.content, entry);
@@ -2788,7 +2826,9 @@ export class AgentSession {
 			if (m.role === "assistant") break;
 			if (m.role === "toolResult" && toolCallIds.has(m.toolCallId)) toolResults.push(m);
 		}
-		const targets = [message, ...toolResults];
+		// Every persisted edit reprojects immediately. Remove synthetic results first so
+		// they never appear to belong to the preceding intact task_result batch.
+		const targets = [...toolResults, message];
 		const targetIds = targets.map((target) => this._findPersistedMessageEntryId(target));
 		const unresolvedProjectedTarget = targets.some(
 			(target, index) => targetIds[index] === undefined && this.agent.state.messages.includes(target),
@@ -3722,7 +3762,7 @@ export class AgentSession {
 						continue;
 					}
 					// A pre-settle extension cannot extend an ignored retrieval reminder.
-					if (!tasks.allReportsVisible) break;
+					if (!tasks.allReportsDelivered) break;
 					answer =
 						response?.stopReason === "stop" &&
 						response.content.some((b) => b.type === "text" && b.text.trim().length > 0);
@@ -3902,8 +3942,19 @@ export class AgentSession {
 			if (this._taskTools?.guarded) this._taskTools.notVerifiedReason ??= "response_stopped";
 			return "stop";
 		}
-		if (this._taskTools?.guarded && message.stopReason === "error") this._taskTools.notVerifiedReason ??= "error";
-		if (!this._taskTools?.notVerifiedReason && (await this._checkCompaction(message))) return "continue";
+		const tasks = this._taskTools;
+		const taskFailure =
+			tasks &&
+			((message.stopReason === "error" && tasks.guarded) ||
+				(message.stopReason === "length" && this._isTaskTurn(tasks, message)));
+		// #23: a prior control must not preempt the normal one-shot overflow/length retry.
+		const taskGoal = taskFailure ? this._goalController?.signal : undefined;
+		if (!tasks?.notVerifiedReason && !taskGoal?.aborted) {
+			const retry = await this._checkCompaction(message, true, taskFailure);
+			if (this._agentRunAbortRequested) return "stop";
+			if (retry && !taskGoal?.aborted) return "continue";
+		}
+		if (taskFailure) tasks.notVerifiedReason ??= taskGoal?.aborted ? "goal_off" : message.stopReason;
 
 		// The low-level loop drains both queues before agent_end. Messages queued by
 		// agent_end handlers require a fresh run before pre-settlement handlers fire.
@@ -3967,14 +4018,16 @@ export class AgentSession {
 			this._extensionUIContext?.notify(`Goal complete: ${decision.message}`, "info");
 			return false;
 		}
-		this._appendCustomMessage({
+		const review: CustomMessage = {
 			role: "custom",
 			customType: "goal-review",
 			content: decision.message,
 			display: true,
 			details: undefined,
 			timestamp: Date.now(),
-		});
+		};
+		if (!(decision instanceof Error) && decision.status === "stalled") terminalGoalReviews.add(review);
+		this._appendCustomMessage(review);
 		if (decision instanceof Error) throw decision;
 		if (decision.status === "stalled") return false;
 		goal.checkpoint = { ...decision.checkpoint, leaf: this.sessionManager.getLeafId() };
@@ -6544,9 +6597,14 @@ export class AgentSession {
 	 *
 	 * @param assistantMessage The assistant message to check
 	 * @param skipAbortedCheck If false, include aborted messages (for pre-prompt check). Default: true
+	 * @param recoveryOnly Skip threshold compaction on otherwise terminal task failures.
 	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
 	 */
-	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+	private async _checkCompaction(
+		assistantMessage: AssistantMessage,
+		skipAbortedCheck = true,
+		recoveryOnly = false,
+	): Promise<boolean> {
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (!settings.enabled) return false;
 
@@ -6644,6 +6702,8 @@ export class AgentSession {
 			return retry;
 		}
 
+		if (recoveryOnly) return false;
+
 		// Case 3: threshold compaction without retry.
 		// For error messages or all-zero usage messages, estimate from the last valid response.
 		// This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
@@ -6706,9 +6766,24 @@ export class AgentSession {
 			}
 
 			const pathEntries = this.sessionManager.getBranch();
-			const preparation = prepareCompaction(pathEntries, settings);
-			if (!preparation) {
-				return false;
+			let preparation = prepareCompaction(pathEntries, settings);
+			if (!preparation) return false;
+
+			// #23: keep the current review in ordinary history, not in a summary or a replay.
+			// Re-prepare so the summarizer sees only the older prefix. No prefix means no compaction.
+			if (this._isAgentRunActive && this._foreground && this._taskManager) {
+				const projection = this.sessionManager.buildSessionProjection();
+				const start = this._taskManager.foregroundReviewStart(this._foreground.currentRunId, projection);
+				const { firstKeptEntryId } = preparation;
+				if (start >= 0 && projection.entries.findIndex((e) => e.sourceEntry.id === firstKeptEntryId) > start) {
+					const suffix = projection.entries.slice(start).flatMap((entry) => entry.messages);
+					preparation = prepareCompaction(pathEntries, {
+						...settings,
+						keepRecentTokens: estimateMessagesTokens(suffix),
+					});
+					if (!preparation) return false;
+					preparation.settings = settings;
+				}
 			}
 
 			const summaryBudget = this._summaryBudget(model);

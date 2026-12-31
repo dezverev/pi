@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Hosts can distinguish a directly returned, unchanged flat tool result from a copy when forwarding managed implementation reports ([#23](https://github.com/dezverev/pi/issues/23)).
+
 ## [1.13.5] - 2026-12-31
 
 ## [1.13.4] - 2026-12-30

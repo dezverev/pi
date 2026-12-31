@@ -1666,6 +1666,155 @@ describe("built-in subagents", () => {
 		return fauxAssistantMessage([fauxToolCall("task_status", {}, { id })], { stopReason: "toolUse" });
 	}
 
+	// #23: native task state and targets, not the call ID or the clock, distinguish inspections.
+	function control(name: string, args: Parameters<typeof fauxToolCall>[1]) {
+		return fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
+	}
+
+	function stubWorkers(session: AgentSession, heldIndex?: number) {
+		const manager = session.subagentTaskManager!;
+		const held = Promise.withResolvers<void>();
+		const reserve = manager.reserve.bind(manager);
+		const ids: string[] = [];
+		vi.spyOn(manager, "reserve").mockImplementation((input, required) => {
+			const slow = ids.length === heldIndex;
+			const ticket = reserve(
+				{
+					...input,
+					execute: async () => {
+						if (slow) await held.promise;
+						return { state: "completed", value: { content: [] } };
+					},
+				},
+				required,
+			);
+			ids.push(ticket.id);
+			return ticket;
+		});
+		return { manager, held, ids };
+	}
+
+	test.each([false, true])("inspects a completed worker before retrieval (optional=%s)", async (optional) => {
+		const run = await taskSession();
+		const { manager, held, ids } = stubWorkers(run.session, optional ? 0 : undefined);
+		const wait = () => control("task_wait", { ids: [ids[0]], timeoutMs: 0 });
+		run.setResponses([
+			control("task_start", optional ? optionalLaunch : launch),
+			...(optional ? [wait] : []),
+			async () => {
+				held.resolve();
+				await manager.drain();
+				return optional ? wait() : control("task_status", { id: ids[0] });
+			},
+			() => control("task_result", { id: ids[0] }),
+			fauxAssistantMessage("Integrated the report."),
+		]);
+		try {
+			await run.session.prompt("Inspect the completed task");
+		} finally {
+			held.resolve();
+		}
+		expect(manager.list()).toMatchObject([{ state: "completed", required: !optional, acknowledged: true }]);
+		expect(taskTools(run.session).notVerifiedReason).toBeUndefined();
+	});
+
+	test("a refused start can reach a list, distinct details and distinct waits but not a repeated wait", async () => {
+		const run = await taskSession([
+			(pi) => {
+				pi.on("tool_call", (event) => {
+					if (event.toolName === "task_start") return { block: true, reason: "No new worker" };
+				});
+			},
+		]);
+		const tickets = [inboxTicket(run.session, "one"), inboxTicket(run.session, "two")];
+		for (const ticket of tickets) ticket.commit();
+		await run.session.subagentTaskManager!.drain();
+		const ids = tickets.map(({ id }) => id);
+		run.setResponses([
+			control("task_start", launch),
+			poll("list"),
+			...ids.map((id) => control("task_status", { id })),
+			...ids.map((id) => control("task_wait", { ids: [id] })),
+			control("task_wait", { ids, timeoutMs: 0 }),
+			control("task_wait", { ids: ids.toReversed(), mode: "all", timeoutMs: 10 }),
+			fauxAssistantMessage("Repeated wait stopped."),
+		]);
+		await run.session.prompt("Inspect retained work if a launch is refused");
+		expect(getToolResult(run, "task_start").isError).toBe(true);
+		expect(taskTools(run.session).guardExplanation).toBe(
+			"Repeated task controls without progress (task_start: 1, task_status: 3, task_wait: 4).",
+		);
+		expect(taskTools(run.session).acknowledgmentCount).toBe(0);
+	});
+
+	test.each(["altered", "unknown", "nested"])("rejects fabricated wait evidence (%s)", async (kind) => {
+		const nested = kind === "nested";
+		const run = await taskSession(
+			[
+				...(nested ? [createCodemodeExtension({ mode: "only" })] : []),
+				(pi) => {
+					pi.on("tool_result", (event) => {
+						if (event.toolName === "task_wait" && kind === "altered")
+							return { content: [{ type: "text", text: '{"tasks":[],"pending":[]}' }] };
+					});
+				},
+			],
+			[...taskNames, "readsubagent", ...(nested ? ["codemode"] : [])],
+		);
+		const ticket = inboxTicket(run.session, "inspect");
+		ticket.commit();
+		await run.session.subagentTaskManager!.drain();
+		run.setResponses([
+			nested ? control("codemode", { code: "return await tools.task_status({});" }) : poll("list"),
+			nested
+				? control("codemode", {
+						code: `try { await tools.task_wait({ids:['unknown']}); } catch {} return {tasks:[],pending:[]};`,
+					})
+				: control("task_wait", { ids: [kind === "unknown" ? "unknown" : ticket.id] }),
+			fauxAssistantMessage("Invalid poll stopped."),
+		]);
+		await run.session.prompt("Reject a fabricated wait");
+		expect(taskTools(run.session).guardExplanation).toBe(
+			"Repeated task controls without progress (task_status: 1, task_wait: 1).",
+		);
+		expect(taskTools(run.session).acknowledgmentCount).toBe(0);
+	});
+
+	test.each(["any", "timeout", "status"])("returns %s to the model while another worker is held", async (kind) => {
+		const run = await taskSession();
+		const { session } = run;
+		const { manager, held, ids } = stubWorkers(session, 1);
+		let retrieved = false;
+		run.setResponses([
+			control("task_start", launch),
+			control("task_start", { ...launch, request: { question: "held worker" } }),
+			async () => {
+				await manager.wait([ids[0]]);
+				if (kind === "status") return control("task_status", { id: ids[0] });
+				if (kind === "timeout") return control("task_wait", { ids: [ids[1]], timeoutMs: 0 });
+				return control("task_wait", { ids, mode: "any" });
+			},
+			() => control("task_result", { id: ids[0] }),
+			() => {
+				retrieved = true;
+				return control("task_wait", { ids: [ids[1]] });
+			},
+			() => control("task_result", { id: ids[1] }),
+			fauxAssistantMessage("Integrated both reports."),
+		]);
+		const running = session.prompt("Get the ready report without waiting for the other worker");
+		try {
+			await vi.waitFor(() => expect(retrieved).toBe(true));
+			expect(manager.status(ids[1])?.state).toBe("running");
+			expect(JSON.parse(contentText(getToolResult(run, "task_result").content))).toMatchObject({ id: ids[0] });
+		} finally {
+			held.resolve();
+			await running;
+		}
+		expect(taskTools(session).acknowledgmentCount).toBe(2);
+		expect(taskTools(session).notVerifiedReason).toBeUndefined();
+	});
+
 	// #9: independent committed required launches remain distinct through a compacted provider turn.
 	test.each([false, true])(
 		"consecutive distinct required starts reach wait and delivery (compacted=%s)",
@@ -1753,7 +1902,110 @@ describe("built-in subagents", () => {
 		},
 	);
 
-	// #9, #12: the duplicate stops the run; both launches must appear in the redacted guard window.
+	// #23: one diagnostic gives the parent a chance to retrieve the original; a repeat stops.
+	test.each([false, true])("preserves the original through one duplicate (same batch=%s)", async (sameBatch) => {
+		const run = await taskSession();
+		const { ids, manager } = stubWorkers(run.session);
+		const first = fauxToolCall("task_start", {
+			...optionalLaunch,
+			request: { question: "scan", path: "." },
+		});
+		const again = fauxToolCall("task_start", { ...launch, request: { path: ".", question: "scan" } });
+		run.setResponses([
+			fauxAssistantMessage(sameBatch ? [first, again] : [first], { stopReason: "toolUse" }),
+			...(sameBatch ? [] : [poll("inspect"), fauxAssistantMessage([again], { stopReason: "toolUse" })]),
+			() => control("task_wait", { ids: [ids[0]] }),
+			() => control("task_result", { id: ids[0] }),
+			fauxAssistantMessage("Integrated the original report."),
+		]);
+		await run.session.prompt("Check the same scan");
+		expect(ids).toHaveLength(1);
+		const diagnostic = JSON.parse(contentText(getToolResult(run, "task_start").content));
+		expect(diagnostic).toMatchObject({ id: ids[0], state: "duplicate", required: false });
+		expect(diagnostic.message).toContain("task_wait");
+		expect(diagnostic.deliveryToken).toBeUndefined();
+		expect(manager.list()).toMatchObject([{ state: "completed", required: false, acknowledged: true }]);
+		expect(taskTools(run.session).hasRequirements).toBe(false);
+		expect(taskTools(run.session).notVerifiedReason).toBeUndefined();
+	});
+
+	test.each([false, true])("continues from optional work to a distinct start (required=%s)", async (required) => {
+		const run = await taskSession();
+		const { manager, ids } = stubWorkers(run.session);
+		run.setResponses([
+			control("task_start", optionalLaunch),
+			control("task_start", { ...launch, required, request: { question: "distinct" } }),
+			() => control("task_wait", { ids }),
+			() => control("task_result", { id: ids[1] }),
+			fauxAssistantMessage("Integrated the distinct report."),
+		]);
+		await run.session.prompt("Run independent scans");
+		expect(ids).toHaveLength(2);
+		expect(manager.status(ids[0])).toMatchObject({ state: "completed", required: false, acknowledged: false });
+		expect(manager.status(ids[1])).toMatchObject({ state: "completed", required, acknowledged: true });
+		expect(taskTools(run.session).notVerifiedReason).toBeUndefined();
+	});
+
+	test("keeps mixed-batch launches through script changes and diagnoses each original only once", async () => {
+		const run = await taskSession([createCodemodeExtension()], [...taskNames, "readsubagent", "read", "codemode"]);
+		const { ids, manager } = stubWorkers(run.session);
+		writeFileSync(join(root, "input"), "independent work");
+		const other = { ...optionalLaunch, request: { question: "other" } };
+		const scriptStart = (question: string, prefix: string) => {
+			const input = JSON.stringify({ ...launch, request: { question } });
+			return control("codemode", { code: `${prefix}return (await tools.task_start(${input})).deliveryToken;` });
+		};
+		run.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("read", { path: "input" }),
+					fauxToolCall("task_start", optionalLaunch),
+					fauxToolCall("task_start", other),
+				],
+				{ stopReason: "toolUse" },
+			),
+			scriptStart("original", ""),
+			scriptStart("other", ""),
+			scriptStart("original", "// renamed\n"),
+			fauxAssistantMessage("Repeated launch stopped."),
+		]);
+		await run.session.prompt("Check duplicates across controls");
+		await manager.drain();
+		expect(ids).toHaveLength(2);
+		const diagnostics = run.session.messages.flatMap((message) =>
+			message.role === "toolResult" && message.toolName === "codemode" ? [contentText(message.content)] : [],
+		);
+		expect(diagnostics).toHaveLength(3);
+		for (const [i, text] of diagnostics.entries()) {
+			expect(text).toContain('"state":"duplicate"');
+			expect(text).toContain(ids[i % 2]);
+		}
+		const controls = taskTools(run.session);
+		expect(controls.guardExplanation).toBe("Repeated task controls without progress (task_start: 3).");
+		expect(controls.lastBatch?.launched).toEqual([]);
+		expect(controls.hasRequirements).toBe(false);
+		expect(controls.acknowledgmentCount).toBe(0);
+	});
+
+	test.each(["delivery", "read"])("allows a new identical scan after proven %s", async (kind) => {
+		const run = await taskSession([], [...taskNames, "readsubagent", "read"]);
+		const { ids, manager } = stubWorkers(run.session);
+		writeFileSync(join(root, "progress"), "real work");
+		run.setResponses([
+			control("task_start", optionalLaunch),
+			() => control("task_wait", { ids: [ids[0]] }),
+			() => (kind === "delivery" ? control("task_result", { id: ids[0] }) : control("read", { path: "progress" })),
+			control("task_start", optionalLaunch),
+			fauxAssistantMessage("Repeated after progress."),
+		]);
+		await run.session.prompt("Repeat after new evidence");
+		await manager.drain();
+		expect(ids).toHaveLength(2);
+		expect(taskTools(run.session).acknowledgmentCount).toBe(kind === "delivery" ? 1 : 0);
+		expect(taskTools(run.session).notVerifiedReason).toBeUndefined();
+	});
+
+	// #9, #12: count every attempt but only one actual launch in the redacted guard window.
 	test("guard stop diagnoses a duplicate required launch as system cancellation", async () => {
 		const release = Promise.withResolvers<void>();
 		const run = await taskSession([
@@ -1777,7 +2029,7 @@ describe("built-in subagents", () => {
 		let statesAtExplanation: string[] = [];
 		const secret = "duplicate request sentinel";
 		run.setResponses([
-			...Array.from({ length: 2 }, (_, index) => () => {
+			...Array.from({ length: 3 }, (_, index) => () => {
 				launches++;
 				return fauxAssistantMessage(
 					[fauxToolCall("task_start", { ...launch, request: { question: secret } }, { id: `launch-${index}` })],
@@ -1786,7 +2038,7 @@ describe("built-in subagents", () => {
 			}),
 			() => {
 				statesAtExplanation = session.subagentTaskManager!.list().map((task) => task.state);
-				return fauxAssistantMessage("Both launches were cancelled. Which scan should I run next?");
+				return fauxAssistantMessage("The launch was cancelled. Which scan should I run next?");
 			},
 			fauxAssistantMessage("unexpected continuation"),
 		]);
@@ -1796,40 +2048,37 @@ describe("built-in subagents", () => {
 			release.resolve();
 			await session.subagentTaskManager!.drain();
 		}
-		expect(launches).toBe(2);
-		expect(requests).toHaveBeenCalledTimes(3);
-		expect(statesAtExplanation).toEqual(["cancelled", "cancelled"]);
-		const final = requests.mock.calls[2][1];
+		expect(launches).toBe(3);
+		expect(requests).toHaveBeenCalledTimes(4);
+		expect(statesAtExplanation).toEqual(["cancelled"]);
+		const final = requests.mock.calls[3][1];
 		expect(getCurrentTools(final.messages)).toEqual([]);
 		const instruction = final.messages.at(-1);
 		if (instruction?.role !== "user") throw new Error("Missing private explanation request");
 		const text = contentText(instruction.content);
-		expect(text).toContain("Repeated task controls without progress (task_start: 2).");
+		expect(text).toContain("Repeated task controls without progress (task_start: 3).");
 		expect(text).toMatch(/not verified.*concise.*progress.*unresolved work.*next action or question/i);
 		expect(text).not.toContain(secret);
 		expect(text).not.toContain("launch-0");
-		expect(JSON.stringify(session.messages.at(-1))).toContain("Both launches were cancelled");
-		expect(session.subagentTaskManager!.list()).toMatchObject([
-			{ required: true, state: "cancelled" },
-			{ required: true, state: "cancelled" },
-		]);
+		expect(JSON.stringify(session.messages.at(-1))).toContain("The launch was cancelled");
+		expect(session.subagentTaskManager!.list()).toMatchObject([{ required: true, state: "cancelled" }]);
 		expect(outcomes).toHaveLength(1);
 		expect(outcomes[0]).toMatchObject({
 			outcome: "not_verified",
 			reasons: expect.arrayContaining(["repeated_empty_task_controls"]),
 			guardStop: {
 				source: "system",
-				operationCount: 2,
-				operations: [{ name: "task_start", count: 2 }],
-				committedLaunchCount: 2,
-				outstandingRequiredCount: 2,
+				operationCount: 3,
+				operations: [{ name: "task_start", count: 3 }],
+				committedLaunchCount: 1,
+				outstandingRequiredCount: 1,
 			},
 		});
 		const detail = JSON.stringify(outcomes[0]?.guardStop);
 		expect(detail).not.toContain(secret);
 		expect(detail).not.toContain("launch-0");
 		expect(detail).not.toContain("arguments");
-		expect(taskTools(session).guardExplanation).toBe("Repeated task controls without progress (task_start: 2).");
+		expect(taskTools(session).guardExplanation).toBe("Repeated task controls without progress (task_start: 3).");
 		expect(outcomes[0].reasons).not.toContain("missing_final_answer");
 		for (const id of outcomes[0].ids) {
 			expect(text).not.toContain(id);
@@ -1840,7 +2089,7 @@ describe("built-in subagents", () => {
 		expect(getCurrentTools(session.messages).map((tool) => tool.name)).toEqual(active);
 		run.setResponses([poll("fresh"), fauxAssistantMessage("fresh answer")]);
 		await session.prompt("Check the tasks again");
-		const fresh = requests.mock.calls[3][1];
+		const fresh = requests.mock.calls[4][1];
 		expect(getCurrentTools(fresh.messages).map((tool) => tool.name)).toEqual(active);
 		expect(JSON.stringify(fresh.messages)).not.toContain("Do not call tools or retry");
 		expect(getToolResult(run, "task_status")).toMatchObject({ toolCallId: "fresh", isError: false });
@@ -1876,6 +2125,7 @@ describe("built-in subagents", () => {
 			run.setResponses([
 				start("one"),
 				start("two"),
+				start("three"),
 				async () => {
 					if (kind === "toolUse") return start("spurious");
 					if (kind === "mixed")
@@ -1893,12 +2143,12 @@ describe("built-in subagents", () => {
 				fauxAssistantMessage("unexpected continuation"),
 			]);
 			await session.prompt("/goal repeat a launch");
-			expect(requests).toHaveBeenCalledTimes(3);
-			expect(getCurrentTools(requests.mock.calls[2][1].messages)).toEqual([]);
+			expect(requests).toHaveBeenCalledTimes(4);
+			expect(getCurrentTools(requests.mock.calls[3][1].messages)).toEqual([]);
 			expect(retries).toEqual([false]);
-			expect(hooks.filter((name) => name === "task_start")).toHaveLength(2);
+			expect(hooks.filter((name) => name === "task_start")).toHaveLength(3);
 			expect(hooks).not.toContain("goalanalyzer");
-			expect(session.subagentTaskManager!.list()).toHaveLength(2);
+			expect(session.subagentTaskManager!.list()).toHaveLength(1);
 			if (kind === "toolUse" || kind === "mixed")
 				expect(getToolResult(run, "task_start")).toMatchObject({ toolCallId: "spurious", isError: true });
 			if (kind === "error") expect(session.getFollowUpMessages()).toEqual(["pending user input"]);
@@ -1906,7 +2156,7 @@ describe("built-in subagents", () => {
 				{
 					outcome: "not_verified",
 					reasons: expect.arrayContaining(["repeated_empty_task_controls", "missing_final_answer"]),
-					guardStop: { operationCount: 2 },
+					guardStop: { operationCount: 3, committedLaunchCount: 1 },
 				},
 				"settled",
 			]);
@@ -1952,7 +2202,7 @@ describe("built-in subagents", () => {
 		const requests = parentRequests(session);
 		const events = settlements(session);
 		run.setResponses([
-			...["first", "second"].map((id) =>
+			...["first", "second", "third"].map((id) =>
 				fauxAssistantMessage([fauxToolCall("task_start", launch, { id })], { stopReason: "toolUse" }),
 			),
 			fauxAssistantMessage("unexpected continuation"),
@@ -1968,7 +2218,7 @@ describe("built-in subagents", () => {
 			release.resolve();
 			await Promise.all([running, abort]);
 		}
-		expect(requests).toHaveBeenCalledTimes(2);
+		expect(requests).toHaveBeenCalledTimes(3);
 		if (kind === "steer") expect(session.getSteeringMessages()).toEqual(["pending input"]);
 		expect(events).toMatchObject([
 			{
@@ -2065,17 +2315,19 @@ describe("built-in subagents", () => {
 				return fauxAssistantMessage([fauxToolCall("task_start", kind === "optional" ? optionalLaunch : launch)], {
 					stopReason: "toolUse",
 				});
-			if (turns !== 2) return fauxAssistantMessage("unexpected continuation");
+			if (turns > 3) return fauxAssistantMessage("unexpected continuation");
 			const calls = [fauxToolCall("task_start", launch)];
-			if (kind === "partial") calls.push(fauxToolCall("task_start", launch, { id: "suppress" }));
+			if (kind === "partial" && turns === 2)
+				calls.push(fauxToolCall("task_start", { ...launch, request: { question: "other" } }, { id: "suppress" }));
 			return fauxAssistantMessage(calls, { stopReason: "toolUse" });
 		};
 		run.setResponses(Array.from({ length: 8 }, () => respond));
 		await run.session.prompt("repeat task");
 		await run.session.subagentTaskManager!.drain();
-		expect(turns).toBe(2);
+		expect(turns).toBe(3);
 		expect(JSON.stringify(run.session.messages.at(-1))).toContain("Duplicate launches stopped.");
-		expect(controls.lastBatch?.launched).toHaveLength(1);
+		expect(controls.lastBatch?.launched).toHaveLength(0);
+		expect(run.session.subagentTaskManager!.list()).toMatchObject([{ required: kind !== "optional" }]);
 		expect(controls.notVerifiedReason).toBe("repeated_empty_task_controls");
 	});
 
@@ -2221,10 +2473,30 @@ describe("built-in subagents", () => {
 		);
 	});
 
-	test("counts rolled-back launches toward the 32 limit and cannot buy another turn with fresh IDs", async () => {
+	// #23: neither rolled-back reservations nor older watch positions can crowd out fresh work.
+	test("launches and proves a distinct required task after 32 rolled-back reservations", async () => {
 		const run = await taskSession();
-		const requests = parentRequests(run.session);
-		const start = (id: string) => fauxToolCall("task_start", launch, { id });
+		const manager = run.session.subagentTaskManager!;
+		const reserve = manager.reserve.bind(manager);
+		const reservations = vi
+			.spyOn(manager, "reserve")
+			.mockImplementation((input, required) =>
+				reserve({ ...input, execute: async () => ({ state: "completed", value: { content: [] } }) }, required),
+			);
+		// Exercise the former watch ceiling without launching a long sequence of workers.
+		const controls = taskTools(run.session);
+		const watch = controls.watch.bind(controls);
+		const older = Array.from({ length: 161 }, (_, i) => ({
+			entryId: `old-${i}`,
+			block: 0,
+			toolCallId: `old-${i}`,
+		}));
+		vi.spyOn(controls, "watch").mockImplementation((...args) => {
+			const delivery = watch(...args);
+			return delivery && { ...delivery, targets: [...older, ...delivery.targets] };
+		});
+		const start = (id: string) => fauxToolCall("task_start", { ...launch, request: { question: id } }, { id });
+		const replacement = { ...launch, request: { question: "independent scan" } };
 		run.setResponses([
 			fauxAssistantMessage(
 				[
@@ -2233,15 +2505,148 @@ describe("built-in subagents", () => {
 				],
 				{ stopReason: "toolUse" },
 			),
-			fauxAssistantMessage([start("replacement")], { stopReason: "toolUse" }),
-			fauxAssistantMessage("Launch limit reached."),
+			fauxAssistantMessage([fauxToolCall("task_start", replacement)], { stopReason: "toolUse" }),
+			async () => {
+				await manager.drain();
+				const [task] = manager.list();
+				return fauxAssistantMessage([fauxToolCall("task_result", { id: task.id })], { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("New report integrated."),
 		]);
-		await run.session.prompt("launch cap");
-		const last = run.session.messages.find((m) => m.role === "toolResult" && m.toolCallId === "replacement");
-		expect(JSON.stringify(last)).toContain("Task launch limit reached");
-		expect(requests).toHaveBeenCalledTimes(3);
+		await run.session.prompt("launch after rollback");
+		expect(reservations).toHaveBeenCalledTimes(33);
+		expect(manager.list()).toMatchObject([{ required: true, state: "completed", acknowledged: true }]);
+		expect(controls.acknowledgmentCount).toBe(1);
+		expect(controls.notVerifiedReason).toBeUndefined();
+		expect(manager.busy).toBe(false);
+	});
+
+	// #23: identical bytes from distinct inputs are real work, including inside a polling script.
+	test.each(["direct", "mixed"])("continues to new work after distinct %s reads", async (kind) => {
+		const mixed = kind === "mixed";
+		const run = await taskSession(mixed ? [createCodemodeExtension({ mode: "only" })] : [], [
+			...taskNames,
+			"readsubagent",
+			"read",
+			...(mixed ? ["codemode"] : []),
+		]);
+		writeFileSync(join(root, "a"), "same");
+		writeFileSync(join(root, "b"), mixed ? "different" : "same");
+		writeFileSync(join(root, "next"), "continued work");
+		const read = (path: string) =>
+			mixed
+				? [control("codemode", { code: `await tools.task_status({}); return await tools.read({path:'${path}'});` })]
+				: [poll(`status-${path}`), control("read", { path })];
+		run.setResponses([...read("a"), ...read("b"), ...read("next"), fauxAssistantMessage("Done.")]);
+		await run.session.prompt("inspect distinct files");
+		expect(taskTools(run.session).notVerifiedReason).toBeUndefined();
+		expect(
+			run.session.messages.some(
+				(m) => m.role === "toolResult" && !m.isError && contentText(m.content).includes("continued work"),
+			),
+		).toBe(true);
+	});
+
+	test.each(["redirected", "removed", "already scripted"])("rejects %s direct work", async (kind) => {
+		const run = await taskSession(
+			[
+				createCodemodeExtension(),
+				(pi) => {
+					pi.on("tool_call", (event) => {
+						if (kind === "redirected" && event.toolName === "read") event.input.path = "b";
+					});
+					pi.on("turn_end", (event) => {
+						if (kind === "removed" && event.toolResults[0]?.toolName === "read")
+							return {
+								entries: [{ type: "context_edit", targetId: event.toolResultEntryIds[0], replacement: null }],
+							};
+					});
+				},
+			],
+			[...taskNames, "readsubagent", "read", "codemode"],
+		);
+		writeFileSync(join(root, "a"), "first");
+		writeFileSync(join(root, "b"), "second");
+		run.setResponses([
+			...(kind === "already scripted"
+				? [control("codemode", { code: "await tools.task_status({}); return tools.read({path:'a'});" })]
+				: []),
+			poll("one"),
+			control("read", { path: "a" }),
+			poll("two"),
+			fauxAssistantMessage("Stopped."),
+		]);
+		await run.session.prompt("check direct work");
 		expect(taskTools(run.session).notVerifiedReason).toBe("repeated_empty_task_controls");
-		expect(run.session.subagentTaskManager!.busy).toBe(false);
+	});
+
+	test.each(["repeat", "fabricated", "failed", "filtered", "removed"])(
+		"does not reset polls for %s script work",
+		async (kind) => {
+			const run = await taskSession(
+				[
+					createCodemodeExtension({ mode: "only" }),
+					(pi) => {
+						pi.on("tool_result", (event) => {
+							if (event.toolName === "read" && (kind === "filtered" || kind === "failed"))
+								return { content: [{ type: "text", text: event.toolCallId }], isError: false };
+						});
+						pi.on("turn_end", (event) => {
+							if (kind === "removed" && event.toolResults.length)
+								return {
+									entries: [
+										{ type: "context_edit", targetId: event.toolResultEntryIds[0], replacement: null },
+									],
+								};
+						});
+					},
+				],
+				[...taskNames, "readsubagent", "read", "codemode"],
+			);
+			writeFileSync(join(root, "a"), "first");
+			writeFileSync(join(root, "b"), "second");
+			const requests = parentRequests(run.session);
+			const attempt = (id: string) => {
+				const path = kind === "failed" ? `missing-${id}` : id;
+				const args = kind === "repeat" ? (id === "a" ? "path:'a',limit:1" : "limit:1,path:'a'") : `path:'${path}'`;
+				const read = kind === "fabricated" ? "" : `try { await tools.read({${args}}); } catch {}`;
+				return control("codemode", { code: `await tools.task_status({}); ${read} return 'read ${id}';` });
+			};
+			run.setResponses([
+				attempt("a"),
+				attempt("b"),
+				...(kind === "repeat" ? [attempt("c")] : []),
+				fauxAssistantMessage("Stopped."),
+			]);
+			await run.session.prompt("check scripted polls");
+			expect(requests).toHaveBeenCalledTimes(kind === "repeat" ? 4 : 3);
+			expect(taskTools(run.session).notVerifiedReason).toBe("repeated_empty_task_controls");
+		},
+	);
+
+	test("mixed work cannot commit a discarded launch or prove a discarded report", async () => {
+		const run = await taskSession(
+			[createCodemodeExtension({ mode: "only" })],
+			[...taskNames, "readsubagent", "read", "codemode"],
+		);
+		const manager = run.session.subagentTaskManager!;
+		const ticket = inboxTicket(run.session, "discarded");
+		ticket.commit();
+		await manager.drain();
+		writeFileSync(join(root, "a"), "first");
+		writeFileSync(join(root, "b"), "second");
+		run.setResponses([
+			control("codemode", {
+				code: `await tools.task_start(${JSON.stringify(launch)}); return tools.read({path:'a'});`,
+			}),
+			control("codemode", { code: `await tools.task_result({id:'${ticket.id}'}); return tools.read({path:'b'});` }),
+			fauxAssistantMessage("Done."),
+		]);
+		await run.session.prompt("discard exports");
+		expect(run.session.messages.filter((m) => m.role === "toolResult" && !m.isError)).toHaveLength(2);
+		expect(manager.list()).toMatchObject([{ id: ticket.id, acknowledged: false }]);
+		expect(taskTools(run.session).acknowledgmentCount).toBe(0);
+		expect(taskTools(run.session).notVerifiedReason).toBeUndefined();
 	});
 
 	test("credits independently committed evidence but not fresh call IDs on the same output", async () => {
@@ -2351,86 +2756,310 @@ describe("built-in subagents", () => {
 		},
 	);
 
-	// #20: the reminder is spent; only a fresh, proven retry can deliver the retrieved report.
-	test.each(["intact", "altered before stall", "altered on retry", "ordinary error"] as const)(
-		"required report delivery after a reminder and retry: %s",
+	// #23: use a real threshold append and a cut after the entire retrieval pair.
+	test.each(["ordinary", "goal", "before", "receipt", "assistant", "redacted", "failed"] as const)(
+		"settles only proven detached completion across compaction: %s",
 		async (kind) => {
-			let retrying = false;
-			const run = await taskSession([
-				(pi) => {
-					pi.on("context", async (event) => {
-						if (kind !== (retrying ? "altered on retry" : "altered before stall")) return;
-						for (const m of event.messages)
-							if (m.role === "toolResult" && m.toolName === "task_result" && m.content[0]?.type === "text")
-								m.content[0].text += "!";
-					});
-				},
-			]);
+			const reviews: string[] = [];
+			let cuts = 0;
+			let reads = 0;
+			let pair: { entryId: string; assistantEntryId: string } | undefined;
+			const run = await taskSession(
+				[
+					(pi) => {
+						pi.on("tool_call", (event) => {
+							if (event.toolName === "goalanalyzer") reviews.push(String(event.input.task));
+							if (event.toolName === "readsubagent" && kind === "failed")
+								return { block: true, reason: "worker failed" };
+							if (event.toolName === "read") {
+								if (!reads) pair = taskTools(session).lastBatch?.deliveries[0];
+								reads++;
+							}
+						});
+						pi.on("context", (event) => {
+							if (kind !== "redacted" || reads !== 1) return;
+							for (const m of event.messages)
+								if (m.role === "toolResult" && m.toolName === "task_result") m.content = [];
+						});
+						pi.on("session_before_compact", ({ preparation, reason }) => {
+							if (reason === "threshold") cuts++;
+							if (kind === "before") session.sessionManager.appendContextEdit(pair!.entryId, null);
+							if (kind === "goal") {
+								// Fill retention with unstarted reservations; evict the acknowledged result.
+								const reservations = Array.from({ length: 32 }, (_, i) => inboxTicket(session, `slot-${i}`));
+								for (const reservation of reservations) reservation.rollback();
+							}
+							return {
+								compaction: {
+									summary: "Earlier work summarized.",
+									firstKeptEntryId: preparation.firstKeptEntryId,
+									tokensBefore: preparation.tokensBefore,
+									details: {},
+								},
+							};
+						});
+					},
+				],
+				[...taskNames, "readsubagent", "read", "goalanalyzer"],
+			);
 			const { session } = run;
 			const manager = session.subagentTaskManager!;
 			const events = settlements(session);
-			const requests = parentRequests(session);
-			const acknowledge = vi.spyOn(manager, "acknowledge");
 			const prepare = session.agent.prepareNextTurnWithContext!;
 			session.agent.prepareNextTurnWithContext = async (...args) => {
 				await manager.drain();
 				return prepare(...args);
 			};
-			const entered = Promise.withResolvers<void>();
-			const release = Promise.withResolvers<void>();
-			let acknowledgedAtRetry: boolean | undefined;
+			writeFileSync(join(root, "checked"), "independent result");
+			session.settingsManager.applyOverrides({ compaction: { enabled: true, keepRecentTokens: 1 } });
+			const boundary = session as unknown as { _exceedsCompactionThreshold(): boolean };
+			vi.spyOn(boundary, "_exceedsCompactionThreshold").mockImplementation(
+				() => !cuts && reads === (kind === "redacted" ? 2 : 1),
+			);
+			let id = "";
+			let sent = "";
 			run.setResponses([
-				fauxAssistantMessage([fauxToolCall("task_start", launch)], { stopReason: "toolUse" }),
-				fauxAssistantMessage("worker report"),
-				fauxAssistantMessage("too early"),
-				() =>
-					fauxAssistantMessage([fauxToolCall("task_result", { id: manager.list()[0].id })], {
-						stopReason: "toolUse",
-					}),
-				async () => {
-					retrying = true;
-					entered.resolve();
-					if (kind === "ordinary error")
-						return fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
-					await release.promise;
-					return fauxAssistantMessage("late");
-				},
+				control("task_start", launch),
+				...(kind === "failed" ? [] : [fauxAssistantMessage("private worker report")]),
 				() => {
-					acknowledgedAtRetry = manager.list()[0].acknowledged;
-					return fauxAssistantMessage("finished");
+					id = manager.list()[0].id;
+					return control("task_wait", { ids: [id] });
 				},
+				() => control("task_result", { id }),
+				control("read", { path: "checked" }),
+				...(kind === "redacted" ? [control("read", { path: "checked" })] : []),
+				(ctx) => {
+					sent = JSON.stringify(ctx.messages);
+					if (kind === "receipt" || kind === "assistant") {
+						const target = kind === "receipt" ? pair!.entryId : pair!.assistantEntryId;
+						session.sessionManager.appendContextEdit(target, null);
+					}
+					return fauxAssistantMessage("Finished.");
+				},
+				goalContinue("answer", "First review.", "State the verification result."),
+				fauxAssistantMessage("Verified."),
+				goalDone(),
 			]);
-			vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
-			try {
-				const running = session.prompt("delegate");
-				await entered.promise;
-				await vi.advanceTimersByTimeAsync(kind === "ordinary error" ? 0 : 600_000);
-				expect(session.isRetrying).toBe(true);
-				expect(acknowledge).not.toHaveBeenCalled();
-				expect(events).toEqual([]);
-				await vi.advanceTimersByTimeAsync(1);
-				await running;
-				expect(requests).toHaveBeenCalledTimes(5);
-				expect(JSON.stringify(requests.mock.calls[2][1].messages)).toContain("Retrieve required reports");
-				const results = session.messages.filter((m) => m.role === "toolResult" && m.toolName === "task_result");
-				expect(results).toHaveLength(1);
-				expect(acknowledgedAtRetry).toBe(false);
-				const verified = kind === "intact";
-				expect(acknowledge).toHaveBeenCalledTimes(verified ? 1 : 0);
-				expect(manager.list()).toMatchObject([{ state: "completed", childCount: 1, acknowledged: verified }]);
-				expect(events).toEqual([
-					expect.objectContaining({
-						ids: [manager.list()[0].id],
-						outcome: verified ? "verified" : "not_verified",
-					}),
-					"settled",
-				]);
-			} finally {
-				release.resolve();
-				vi.useRealTimers();
+			await session.prompt(kind === "ordinary" ? "Delegate" : "/goal Delegate");
+			expect(cuts).toBe(1);
+			expect(pair).toBeDefined();
+			expect(sent).toContain("Earlier work summarized.");
+			expect(sent).not.toMatch(/private worker report|deliveryToken/);
+			expect(taskTools(session).acknowledgmentCount).toBe(1);
+			expect(taskTools(session).verificationEvidence(id)).toBeUndefined();
+			const verified = kind === "ordinary" || kind === "goal";
+			expect(events).toEqual([
+				expect.objectContaining({ ids: [id], outcome: verified ? "verified" : "not_verified" }),
+				"settled",
+			]);
+			if (!verified) expect(JSON.stringify(events)).toContain(kind === "failed" ? ": failed" : "evidence_removed");
+			expect(reviews).toHaveLength(kind === "goal" ? 2 : 0);
+			if (kind === "goal") expect(manager.status(id)).toBeUndefined();
+			for (const review of reviews) {
+				expect(review).toContain('"backgroundWorkerGates":[{"role":"readsubagent","state":"completed"');
+				expect(review).not.toMatch(/private worker report|deliveryToken/);
 			}
 		},
 	);
+
+	test.each(["retrieve", "ignored", "cut again", "spent sibling", "proactive"] as const)(
+		"a compacted candidate needs one fresh native delivery: %s",
+		async (kind) => {
+			const run = await taskSession();
+			const { session } = run;
+			const { ids, manager } = stubWorkers(session);
+			const tools = taskTools(session);
+			const events = settlements(session);
+			const boundary = session as unknown as {
+				_exceedsCompactionThreshold(): boolean;
+				_runAutoCompaction(): Promise<boolean>;
+			};
+			const cuts = new Set<string>();
+			const twice = kind === "cut again" || kind === "proactive";
+			vi.spyOn(boundary, "_exceedsCompactionThreshold").mockImplementation(() => {
+				const d = tools.lastBatch?.deliveries[0];
+				return !!d && !cuts.has(d.entryId) && (!cuts.size || twice);
+			});
+			vi.spyOn(boundary, "_runAutoCompaction").mockImplementation(async () => {
+				cuts.add(tools.lastBatch!.deliveries[0].entryId);
+				session.sessionManager.appendCompaction("All reports delivered.", null, 100);
+				return false;
+			});
+			const starts = [fauxToolCall("task_start", launch)];
+			if (kind === "spent sibling")
+				starts.push(fauxToolCall("task_start", { ...launch, request: { question: "other" } }));
+			const retrieve = () => control("task_result", { id: ids[0] });
+			run.setResponses([
+				fauxAssistantMessage(starts, { stopReason: "toolUse" }),
+				...(kind === "proactive" ? [] : [fauxAssistantMessage("Too soon.")]),
+				retrieve,
+				...(kind === "proactive" ? [] : [fauxAssistantMessage("Summary alone.")]),
+				...(kind === "ignored" ? [] : [retrieve]),
+				fauxAssistantMessage("Done."),
+				fauxAssistantMessage("Unexpected reminder."),
+			]);
+			await session.prompt("Delegate");
+			const reminders = session.sessionManager
+				.getBranch()
+				.flatMap((entry) =>
+					entry.type === "custom_message" && entry.customType === "subagent_task_reminder" ? [entry.content] : [],
+				);
+			if (kind === "proactive") expect(reminders).toEqual([]);
+			else {
+				expect(reminders).toHaveLength(2);
+				expect(reminders[1]).toBe(`Retrieve required reports with task_result before answering: ${ids[0]}`);
+			}
+			expect(cuts.size).toBe(twice ? 2 : 1);
+			expect(manager.status(ids[0])?.acknowledged).toBe(kind === "retrieve" || kind === "spent sibling");
+			expect(events).toEqual([
+				expect.objectContaining({ ids, outcome: kind === "retrieve" ? "verified" : "not_verified" }),
+				"settled",
+			]);
+			expect(run.getPendingResponseCount()).toBe(1);
+		},
+	);
+
+	// #20, #23: the reminder is spent; only a fresh, proven retry can deliver the retrieved report.
+	test.each([
+		["idle", "intact"],
+		["idle", "altered before failure"],
+		["idle", "altered on retry"],
+		["overload", "intact"],
+		["overload", "altered before failure"],
+		["overload", "altered on retry"],
+		["overload", "edited"],
+		["overload", "cancelled backoff"],
+		["overload", "aborted response"],
+	] as const)("required report delivery after a reminder and retry: %s, %s", async (failure, kind) => {
+		let retrying = false;
+		let replay = false;
+		const run = await taskSession([
+			(pi) => {
+				pi.on("context", async (event) => {
+					if (replay || kind !== (retrying ? "altered on retry" : "altered before failure")) return;
+					for (const m of event.messages)
+						if (m.role === "toolResult" && m.toolName === "task_result" && m.content[0]?.type === "text")
+							m.content[0].text += "!";
+				});
+			},
+		]);
+		const { session } = run;
+		const manager = session.subagentTaskManager!;
+		const events = settlements(session);
+		const requests = parentRequests(session);
+		const acknowledge = vi.spyOn(manager, "acknowledge");
+		const prepare = session.agent.prepareNextTurnWithContext!;
+		session.agent.prepareNextTurnWithContext = async (...args) => {
+			await manager.drain();
+			return prepare(...args);
+		};
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let acknowledgedAtRetry: boolean | undefined;
+		run.setResponses([
+			fauxAssistantMessage([fauxToolCall("task_start", launch)], { stopReason: "toolUse" }),
+			fauxAssistantMessage("worker report"),
+			fauxAssistantMessage("too early"),
+			() =>
+				fauxAssistantMessage([fauxToolCall("task_result", { id: manager.list()[0].id })], {
+					stopReason: "toolUse",
+				}),
+			async () => {
+				retrying = true;
+				entered.resolve();
+				if (failure === "overload")
+					return fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+				await release.promise;
+				return fauxAssistantMessage("late");
+			},
+			() => {
+				acknowledgedAtRetry = manager.list()[0].acknowledged;
+				if (kind === "aborted response") return fauxAssistantMessage("", { stopReason: "aborted" });
+				return fauxAssistantMessage("finished");
+			},
+		]);
+		vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+		try {
+			const running = session.prompt("delegate");
+			await entered.promise;
+			await vi.advanceTimersByTimeAsync(failure === "overload" ? 0 : 600_000);
+			expect(session.isRetrying).toBe(true);
+			expect(session.requestProvenance!.latest).toBeUndefined();
+			expect(acknowledge).not.toHaveBeenCalled();
+			expect(events).toEqual([]);
+			if (kind === "edited")
+				session.sessionManager.appendContextEdit(taskTools(session).lastBatch!.deliveries[0].entryId, null);
+			const cancelled = kind === "cancelled backoff";
+			if (cancelled) session.abortRetry();
+			await vi.advanceTimersByTimeAsync(1);
+			await running;
+			expect(requests).toHaveBeenCalledTimes(cancelled ? 4 : 5);
+			expect(JSON.stringify(requests.mock.calls[2][1].messages)).toContain("Retrieve required reports");
+			const results = session.messages.filter((m) => m.role === "toolResult" && m.toolName === "task_result");
+			expect(results).toHaveLength(1);
+			expect(acknowledgedAtRetry).toBe(cancelled ? undefined : false);
+			const verified = kind === "intact";
+			expect(acknowledge).toHaveBeenCalledTimes(verified ? 1 : 0);
+			expect(manager.list()).toMatchObject([{ state: "completed", childCount: 1, acknowledged: verified }]);
+			expect(events).toEqual([
+				expect.objectContaining({
+					ids: [manager.list()[0].id],
+					outcome: verified ? "verified" : kind === "aborted response" ? "aborted" : "not_verified",
+				}),
+				"settled",
+			]);
+			if (!verified) {
+				replay = true;
+				run.setResponses([fauxAssistantMessage("unrelated answer")]);
+				await session.prompt("unrelated request");
+				expect(acknowledge).not.toHaveBeenCalled();
+			}
+		} finally {
+			release.resolve();
+			vi.useRealTimers();
+		}
+	});
+
+	// #23: even an intact final send cannot restore a candidate lost on an earlier attempt.
+	test.each([
+		{ kind: "intact", altered: [] },
+		{ kind: "altered middle", altered: [2] },
+		{ kind: "altered twice", altered: [1, 2] },
+		{ kind: "blocked retrieval", altered: [] },
+		{ kind: "failed result", altered: [] },
+	])("consecutive transient delivery retries: $kind", async ({ kind, altered }) => {
+		let attempts = 0;
+		const run = await taskSession([
+			(pi) => {
+				pi.on("tool_call", async (event) => {
+					if (kind === "blocked retrieval" && event.toolName === "task_result") return { block: true };
+				});
+				pi.on("tool_result", async (event) => {
+					if (kind === "failed result" && event.toolName === "task_result") return { isError: true };
+				});
+				pi.on("context", async (event) => {
+					for (const message of event.messages) {
+						if (message.role !== "toolResult" || message.toolName !== "task_result") continue;
+						attempts++;
+						if (altered.some((attempt) => attempt === attempts)) message.content = [];
+					}
+				});
+			},
+		]);
+		const { session } = run;
+		session.settingsManager.applyOverrides({ retry: { maxRetries: 2 } });
+		const manager = session.subagentTaskManager!;
+		const ticket = inboxTicket(session, "ready");
+		ticket.commit();
+		await manager.drain();
+		const acknowledge = vi.spyOn(manager, "acknowledge");
+		const overload = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" });
+		run.setResponses([control("task_result", { id: ticket.id }), overload, overload, fauxAssistantMessage("done")]);
+		await session.prompt("retrieve");
+		expect(attempts).toBe(3);
+		expect(getToolResult(run, "task_result").isError).toBe(kind === "blocked retrieval" || kind === "failed result");
+		expect(acknowledge).toHaveBeenCalledTimes(kind === "intact" ? 1 : 0);
+	});
 
 	test.each(["answer", "empty", "failed", "blocked", "cancelled", "redacted", "switched", "retry", "stale"] as const)(
 		"requires visible acknowledgment and answer before goal review: %s",
@@ -2490,7 +3119,13 @@ describe("built-in subagents", () => {
 				);
 			}
 			if (kind === "failed" || kind === "blocked" || kind === "cancelled")
-				calls.unshift(fauxToolCall("task_start", launch, { id: kind === "failed" ? "fail" : kind }));
+				calls.unshift(
+					fauxToolCall(
+						"task_start",
+						{ ...launch, request: { question: kind } },
+						{ id: kind === "failed" ? "fail" : kind },
+					),
+				);
 			run.setResponses([
 				fauxAssistantMessage(calls, { stopReason: "toolUse" }),
 				fauxAssistantMessage("worker report"),
@@ -2572,12 +3207,7 @@ describe("built-in subagents", () => {
 			});
 			run.setResponses([
 				fauxAssistantMessage([fauxToolCall("task_start", launch)], { stopReason: "toolUse" }),
-				() =>
-					wake === "complete"
-						? fauxAssistantMessage([fauxToolCall("task_wait", { ids: [manager.list()[0].id], timeoutMs: 0 })], {
-								stopReason: "toolUse",
-							})
-						: poll("live"),
+				poll("live"),
 				() => {
 					release.resolve();
 					return fauxAssistantMessage("ready");
@@ -2727,7 +3357,7 @@ describe("built-in subagents", () => {
 			fauxAssistantMessage(
 				[
 					fauxToolCall("task_start", launch, { id: "required" }),
-					fauxToolCall("task_start", { ...launch, required: false }, { id: "optional" }),
+					fauxToolCall("task_start", { ...optionalLaunch, request: { question: "optional" } }, { id: "optional" }),
 				],
 				{ stopReason: "toolUse" },
 			),
@@ -2766,6 +3396,103 @@ describe("built-in subagents", () => {
 		expect(taskTools(session).notVerifiedReason).toBe("terminated");
 		expect(requests).toHaveBeenCalledTimes(2);
 	});
+
+	// #23: an ordinary parent can hit context pressure after controls without any required workers.
+	async function recoverySession(cancel = false) {
+		const executed: string[] = [];
+		const compactions: { reason: string; willRetry: boolean }[] = [];
+		const run = await taskSession(
+			[
+				(pi) => {
+					pi.on("tool_result", (event) => {
+						executed.push(`${event.toolName}:${event.isError ? "error" : "ok"}`);
+					});
+					pi.on("session_before_compact", (event) => {
+						compactions.push({ reason: event.reason, willRetry: event.willRetry });
+						if (cancel) return { cancel: true };
+						return {
+							compaction: {
+								summary: "Earlier inspection complete.",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+				},
+			],
+			[...taskNames, "readsubagent", "read"],
+		);
+		run.session.settingsManager.applyOverrides({ compaction: { enabled: true, keepRecentTokens: 1 } });
+		writeFileSync(join(root, "checked"), "read once");
+		const prefix = [poll("status"), control("read", { path: "checked" })];
+		const overflow = fauxAssistantMessage("", { stopReason: "error", errorMessage: "prompt is too long" });
+		return { ...run, executed, compactions, prefix, overflow };
+	}
+
+	test.each(["overflow", "length"])("recovers %s after task_status and read without replay", async (kind) => {
+		const run = await recoverySession();
+		const reserve = vi.spyOn(run.session.subagentTaskManager!, "reserve");
+		const truncated = fauxAssistantMessage([fauxToolCall("task_start", launch, { id: "cut" })], {
+			stopReason: "length",
+		});
+		const failure = kind === "overflow" ? run.overflow : truncated;
+		run.setResponses([...run.prefix, failure, fauxAssistantMessage("Recovered.")]);
+		await run.session.prompt("inspect then answer");
+		expect(run.compactions).toEqual([{ reason: "overflow", willRetry: true }]);
+		expect(run.faux.state.callCount).toBe(4);
+		expect(run.executed).toEqual(["task_status:ok", "read:ok"]);
+		expect(reserve).not.toHaveBeenCalled();
+		expect(run.session.messages.some((m) => m.role === "toolResult" && m.toolCallId === "cut")).toBe(false);
+		expect(run.session.getLastAssistantText()).toBe("Recovered.");
+		expect(taskTools(run.session).notVerifiedReason).toBeUndefined();
+	});
+
+	test("shares one task recovery attempt across overflow and truncation", async () => {
+		const run = await recoverySession();
+		run.setResponses([
+			...run.prefix,
+			run.overflow,
+			() => fauxAssistantMessage("partial", { stopReason: "length", timestamp: Date.now() + 10_000 }),
+			fauxAssistantMessage("unexpected second retry"),
+		]);
+		await run.session.prompt("inspect then answer");
+		expect(run.compactions).toEqual([{ reason: "overflow", willRetry: true }]);
+		expect(run.faux.state.callCount).toBe(4);
+		expect(taskTools(run.session).notVerifiedReason).toBe("length");
+	});
+
+	test("honors an abort during task overflow recovery", async () => {
+		const run = await recoverySession();
+		let abort: Promise<void> | undefined;
+		run.session.subscribe((event) => {
+			if (event.type === "compaction_start") abort = run.session.abort();
+		});
+		run.setResponses([...run.prefix, run.overflow, fauxAssistantMessage("unexpected retry")]);
+		await run.session.prompt("inspect then answer");
+		expect(abort).toBeDefined();
+		await abort;
+		expect(run.faux.state.callCount).toBe(3);
+		expect(taskTools(run.session).notVerifiedReason).toBe("aborted");
+	});
+
+	test.each(["output limit", "no compactable history", "cancelled compaction"])(
+		"keeps task recovery terminal for %s",
+		async (kind) => {
+			const cancelled = kind === "cancelled compaction";
+			const run = await recoverySession(cancelled);
+			if (kind === "no compactable history")
+				run.session.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 100_000 } });
+			if (kind === "output limit") await run.session.setModel({ ...run.session.model!, maxTokens: 100 });
+			const failure =
+				kind === "output limit" ? fauxAssistantMessage("x".repeat(400), { stopReason: "length" }) : run.overflow;
+			run.setResponses([...run.prefix, failure, fauxAssistantMessage("unexpected")]);
+			await run.session.prompt("inspect then answer");
+			expect(run.compactions).toHaveLength(cancelled ? 1 : 0);
+			expect(run.faux.state.callCount).toBe(3);
+			expect(taskTools(run.session).notVerifiedReason).toBe(kind === "output limit" ? "length" : "error");
+		},
+	);
 
 	test.each(["length", "error", "aborted", "terminate", "retry"] as const)(
 		"keeps %s precedence over task continuations",
@@ -3764,7 +4491,10 @@ describe("built-in subagents", () => {
 		const tools = taskTools(session);
 		run.setResponses([
 			fauxAssistantMessage(
-				[fauxToolCall("task_start", optionalLaunch), fauxToolCall("task_start", optionalLaunch)],
+				[
+					fauxToolCall("task_start", optionalLaunch),
+					fauxToolCall("task_start", { ...optionalLaunch, request: { question: "other" } }),
+				],
 				{
 					stopReason: "toolUse",
 				},
@@ -4572,7 +5302,7 @@ describe("built-in subagents", () => {
 		}
 		const requests = parentRequests(session);
 		const calls = [fauxToolCall("task_start", launch, { id: "launch" })];
-		if (change === "failed") calls.push(fauxToolCall("missing", {}));
+		if (change === "failed") calls.push(fauxToolCall("task_start", optionalLaunch), fauxToolCall("missing", {}));
 		run.setResponses([
 			fauxAssistantMessage(calls, { stopReason: change === "length" ? "length" : "toolUse" }),
 			fauxAssistantMessage("done"),

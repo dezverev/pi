@@ -16,6 +16,7 @@ import type {
 	AgentToolUpdateCallback,
 } from "@earendil-works/pi-agent-core";
 import type { JsonObject, NestedToolCallRecord, NestedToolCalls, TextContent, Usage } from "@earendil-works/pi-ai";
+import { callDigest } from "./request-provenance.ts";
 import { combineUsage } from "./usage-totals.ts";
 
 /**
@@ -36,6 +37,8 @@ const encoder = new TextEncoder();
 export interface NestedCallSummary {
 	/** Becomes `nestedCalls`. Undefined when no nested call was made. */
 	calls: NestedToolCalls | undefined;
+	/** #23: private evidence for a single implementation whose arguments exceeded the display limit. */
+	omittedInputDigest?: string;
 	/** Summed `usage` of the nested results, added to the message's `usage`. */
 	usage: Usage | undefined;
 }
@@ -49,6 +52,7 @@ export class NestedCallRecorder {
 	private readonly startedAt = new Map<NestedToolCallRecord, number>();
 	private complete = true;
 	private argumentBytes = 0;
+	private omittedDigest?: string;
 	/** Summed usage of every nested result, including calls dropped from the record. */
 	private usage: Usage | undefined;
 
@@ -66,6 +70,8 @@ export class NestedCallRecorder {
 			this.argumentBytes + bytes > NESTED_CALL_LIMITS.maxArgumentBytesTotal
 		) {
 			record.argumentsBytes = bytes;
+			if (!this.calls.length && toolCall.name === "implementationsubagent")
+				this.omittedDigest = callDigest([toolCall.arguments]);
 			this.complete = false;
 		} else {
 			record.arguments = JSON.parse(json) as JsonObject;
@@ -86,6 +92,10 @@ export class NestedCallRecorder {
 
 	addUsage(usage: Usage): void {
 		this.usage = this.usage ? combineUsage(this.usage, usage) : usage;
+	}
+
+	get omittedInputDigest(): string | undefined {
+		return this.calls.length === 1 ? this.omittedDigest : undefined;
 	}
 
 	get totalUsage(): Usage | undefined {
@@ -266,7 +276,11 @@ export class NestedToolCallRunner {
 		const scope = this.scopes.get(toolCallId);
 		this.scopes.delete(toolCallId);
 		if (!scope) return undefined;
-		return { calls: scope.recorder.snapshot(), usage: scope.recorder.totalUsage };
+		return {
+			calls: scope.recorder.snapshot(),
+			usage: scope.recorder.totalUsage,
+			omittedInputDigest: scope.recorder.omittedInputDigest,
+		};
 	}
 
 	clear(): void {

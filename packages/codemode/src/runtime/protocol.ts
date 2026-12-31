@@ -47,7 +47,15 @@ export type WorkerToHostMessage =
 	 * `writes` is a JSON array of `[key, json]` for `store()` and `[key]` for deletions. Deterministic mode: `during`
 	 * is the result the VM was processing when the script finished (0: its first run) and the calls issued by then.
 	 */
-	| { type: "done"; ok: true; value: string | undefined; opaque?: boolean; writes: string; during?: CodemodeDuring }
+	| {
+			type: "done";
+			ok: true;
+			value: string | undefined;
+			opaque?: boolean;
+			returnedRecord?: boolean;
+			writes: string;
+			during?: CodemodeDuring;
+	  }
 	| { type: "done"; ok: false; error: ScriptErrorJson; during?: CodemodeDuring }
 	/** The VM failed outside the script's control, for example a wasm trap. */
 	| { type: "crash"; message: string }
@@ -74,6 +82,7 @@ export type HostToWorkerMessage =
 		/** Deterministic mode, `ok: false`: a JSON object whose properties the script's `Error` gets. */
 		properties?: string;
 		opaqueReturnField?: string;
+		trackRecordReturn?: boolean;
 	};
 
 export function isWorkerToHostMessage(value: unknown): value is WorkerToHostMessage {

@@ -519,7 +519,12 @@ export async function executeCodemode(
 	// Show the script as running before its first nested call, so the row's timer starts.
 	publish();
 
-	const { transport, bindScriptInput, catalogCurrent } = takeTaskTransport(input, toolCallId, source);
+	const { transport, bindScriptInput, catalogCurrent, forwardImplementation } = takeTaskTransport(
+		input,
+		toolCallId,
+		source,
+	);
+	let implementation: AgentToolCallOutcome | undefined;
 	transport?.bindSource(source);
 	let touchedTask = false;
 	let ambiguousExport = false;
@@ -532,6 +537,7 @@ export async function executeCodemode(
 	const sandboxTools: CodemodeTool[] = callable.map((tool) => ({
 		name: tool.name,
 		description: samples.get(tool.name),
+		trackRecordReturn: !!forwardImplementation && tool.name === "implementationsubagent",
 		opaqueReturnField:
 			transport && (tool.name === "task_start" || tool.name === "task_result") ? "deliveryToken" : undefined,
 		execute: async (args, { signal: callSignal }) => {
@@ -570,6 +576,7 @@ export async function executeCodemode(
 				if (outcome.isError) throw new Error(record.error);
 				return transport.read(record.id);
 			}
+			if (forwardImplementation && tool.name === "implementationsubagent") implementation = outcome;
 			return toScriptValue(tool, outcome);
 		},
 	}));
@@ -697,8 +704,20 @@ export async function executeCodemode(
 	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
 	const details = snapshot();
 	if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
+	// #23: only a sole, unchanged record can forward its report. Check the budget before
+	// substitution so hidden report text never enters script output truncation or spill files.
+	const forwarded =
+		result.ok &&
+		result.returnedRecord &&
+		!result.output.length &&
+		truncated.items === joined &&
+		calls.length === 1 &&
+		calls[0].status === "ok" &&
+		implementation
+			? forwardImplementation?.(implementation, result.value, header, budget)
+			: undefined;
 	return {
-		content: [{ type: "text", text: header }, ...output],
+		content: forwarded ?? [{ type: "text", text: header }, ...output],
 		details,
 		...(modelUsage ? { usage: modelUsage } : {}),
 		...(result.ok ? {} : { isError: true }),

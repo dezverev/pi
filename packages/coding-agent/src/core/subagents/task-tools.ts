@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { AgentTool, AgentTurnContext, BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import type {
+	AfterToolCallContext,
+	AgentTool,
+	AgentTurnContext,
+	BeforeToolCallContext,
+} from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { type Static, Type } from "typebox";
 import { Value } from "typebox/value";
@@ -10,7 +15,12 @@ import {
 	type DeliveryWatch,
 	projectedTaskResults,
 } from "../request-provenance.ts";
-import type { SessionProjection } from "../session-manager.ts";
+import {
+	buildSessionProjection,
+	type ContextEditEntry,
+	type SessionManager,
+	type SessionProjection,
+} from "../session-manager.ts";
 import type { ToolDef } from "../tools/index.ts";
 import { validateCustomAgent } from "./custom-agent.ts";
 import type { Assistant, DetachedHooks } from "./detached.ts";
@@ -24,6 +34,7 @@ import {
 	statusSplitGuidance,
 	type TaskStatus,
 } from "./task-manager.ts";
+import { isFileObservation } from "./tool-progress.ts";
 
 const strict = { additionalProperties: false };
 const id = Type.String({ minLength: 1, maxLength: 256, pattern: "\\S" });
@@ -79,19 +90,25 @@ export interface TaskOperation {
 	callId: string;
 	ids: readonly string[];
 }
+interface Inspection {
+	kind: string;
+	tasks: { id: string; state: TaskStatus["state"]; ended: boolean }[];
+	wait: boolean;
+	args: unknown;
+	contentDigest: string;
+}
 interface Operation extends TaskOperation {
 	ticket?: Ticket;
 	statusIds?: string[];
+	inspection?: Inspection;
 	nativeError?: string;
-	refusedTaskId?: string;
 	deliveryTaskId?: string;
 	firstRetrieval?: boolean;
-	terminalStatus?: string;
 	block?: { text: string; deliveryToken: string };
 	filtered?: boolean;
 	checkCustomCommit?(projected: unknown): void;
 	exportContent?: Projection["content"];
-	requiredLaunchDigest?: string;
+	duplicateLaunch?: "first" | "repeat";
 }
 export interface TaskBatchSummary {
 	assistantEntryId?: string;
@@ -99,7 +116,7 @@ export interface TaskBatchSummary {
 	operations: (TaskOperation & { outerId: string })[];
 	truncated: boolean;
 	launched: string[];
-	requiredLaunchDigests: string[];
+	duplicateLaunch?: Operation["duplicateLaunch"];
 	mixed?: boolean;
 	deliveries: Delivery[];
 }
@@ -115,6 +132,8 @@ interface GuardStop {
 
 interface BatchCall {
 	deliveryBatchDigest?: string;
+	scriptCallDigest?: string;
+	scriptResultDigest?: string;
 	persisted?: { entryId: string; message: ToolResultMessage };
 	assistant: Assistant;
 	runId: string;
@@ -203,20 +222,75 @@ function goalDigest(value: unknown) {
 	return createHash("sha256").update(json).digest("hex");
 }
 
+// #23: bind the actual response separately from the stable native facts. Neither
+// elapsed time, progress counters nor varying the timeout makes an inspection new.
+function inspectTasks(
+	op: Operation,
+	args: unknown,
+	tasks: TaskStatus[],
+	data: Record<string, unknown>,
+	mode?: "any" | "all",
+) {
+	const result = response(data);
+	op.inspection = {
+		kind: op.name === "task_status" && !op.ids.length ? "list" : (mode ?? op.name),
+		tasks: tasks.map(({ id, state, endedAt }) => ({ id, state, ended: endedAt !== undefined })),
+		wait: op.name === "task_wait",
+		args,
+		contentDigest: goalDigest(result.content),
+	};
+	return result;
+}
+
+interface GoalReport {
+	signature: string;
+	hasReport: boolean;
+	visual?: string;
+	gate: {
+		role: string;
+		agent?: string;
+		advisory?: boolean;
+		state: string;
+		status?: string;
+		handoffAccepted?: boolean;
+		blind?: boolean;
+		complete?: boolean;
+	};
+}
+
+function goalReport(request: string, block: string, compacted = false): GoalReport {
+	const { role, agent, state, reason, value } = JSON.parse(block);
+	const { status, handoffAccepted, blind, complete } = value?.gates ?? {};
+	const gate =
+		role === "custom_agent"
+			? { role, agent, state, advisory: true }
+			: { role, state, status, handoffAccepted, blind, complete };
+	const structured = value?.structuredContent;
+	if (role === "implementationsubagent" && structured) delete structured.confidenceRunId;
+	// #23: a compacted gate is not a fresh tool result or a source of visual report text.
+	const text = compacted ? undefined : value?.content?.map((part: { text: string }) => part.text).join("\n");
+	return {
+		gate,
+		hasReport: Boolean(text?.trim()) && state !== "cancelled",
+		signature: goalDigest([request, gate, reason, value?.content, structured]),
+		visual: role === "visual-critic" ? text : undefined,
+	};
+}
+
 /** One per generation. The host owns outer-call keys, never the script or model. */
 export class TaskTools {
 	readonly definitions: ToolDef[];
 	private readonly host: TaskToolHost;
 	private readonly calls = new WeakMap<object, BatchCall>();
 	private readonly failedFilters = new WeakMap<object, BatchCall>();
-	private readonly scriptEvidence = new WeakMap<object, Set<string>>();
+	private scriptEvidence = new WeakMap<object, Set<string>>();
+	private completedWork = new WeakMap<object, Map<string, string>>();
 	private readonly issues = new WeakMap<
 		object,
 		{ key: object; operation: Operation; original: unknown; call: Call["toolCall"]; script?: CustomStartScript }
 	>();
 	private run?: string;
 	private resolvedImplementations?: ReadonlySet<string>;
-	private launches = 0;
 	// Retention can evict acknowledged reports before the parent run finishes.
 	private readonly required = new Map<
 		string,
@@ -225,6 +299,7 @@ export class TaskTools {
 			terminal?: Pick<TaskStatus, "state" | "reason">;
 			deliveryDiagnosticUsed?: boolean;
 			deliveryRetryUsed?: boolean;
+			compactionRetry?: boolean;
 		}
 	>();
 	/** Latest task batch only. Delivery candidates do not acknowledge reports. */
@@ -232,24 +307,28 @@ export class TaskTools {
 	private pending: Delivery[] = [];
 	private pendingRequest?: object;
 	private readonly visible = new Map<string, Delivery>();
+	// #23: settlement only. Never include these in a delivery watch or authorize a reviewed retry.
+	private readonly compacted = new Map<
+		string,
+		Pick<Delivery, "entryId" | "assistantEntryId"> & { goal?: GoalReport }
+	>();
 	// Preserve the first surviving proof per task plus two full batches of alternate entry positions.
 	private readonly rereads = new Map<string, Delivery>();
 	private progress = 0;
 	private seenProgress = 0;
 	private empty = false;
 	private diagnosticUsed = false;
-	private refusalDiagnosticUsed = false;
-	private refusedTaskId?: string;
+	private readonly inspections = new Map<string, Set<string>>();
+	private ready = false;
 	private previousStatus?: string[];
-	private directPoll?: { summary: TaskBatchSummary; operation: Operation };
-	private launchOnly?: "required" | "other";
+	private settledPoll?: { summary: TaskBatchSummary; direct?: Operation; inspections?: Inspection[] };
 	private nestedImplementationBlock?: string;
-	private readonly requiredLaunchWindow = new Set<string>();
+	private readonly launchWindow = new Map<string, { id: string; diagnosed: boolean }>();
 	private readonly pollCounts = new Map<Name, number>();
 	private pollLaunches = 0;
 	private pollTruncated = false;
 	private guardStop?: GuardStop;
-	private attemptedDelivery = false;
+	private readonly attemptedDeliveries = new Set<string>();
 	private usedControls = false;
 	private readonly evidence = new Set<string>();
 	/** Sticky until a fresh parent run, including across retries and agent.continue(). */
@@ -265,10 +344,9 @@ export class TaskTools {
 		this.run = runId;
 		this.resolvedImplementations = this.host.manager.beginImplementationSettlement(runId);
 		this.lastBatch = undefined;
-		this.launches = 0;
 		this.diagnosticUsed = false;
-		this.refusalDiagnosticUsed = false;
 		this.required.clear();
+		this.compacted.clear();
 		this.notVerifiedReason = undefined;
 		this.usedControls = false;
 		this.evidence.clear();
@@ -277,18 +355,19 @@ export class TaskTools {
 		this.resetPolls();
 	}
 
-	resetPolls() {
+	resetPolls(launched: readonly string[] = []) {
 		this.seenProgress = this.acknowledgmentCount;
 		this.empty = false;
-		this.refusedTaskId = undefined;
+		this.inspections.clear();
+		this.ready = false;
 		this.pollCounts.clear();
 		this.pollLaunches = 0;
 		this.pollTruncated = false;
 		this.previousStatus = undefined;
-		this.directPoll = undefined;
-		this.launchOnly = undefined;
-		this.requiredLaunchWindow.clear();
-		this.attemptedDelivery = false;
+		this.settledPoll = undefined;
+		// Independent work resets earlier launches, not its own committed siblings.
+		for (const [digest, { id }] of this.launchWindow) if (!launched.includes(id)) this.launchWindow.delete(digest);
+		this.attemptedDeliveries.clear();
 	}
 
 	get guarded() {
@@ -302,26 +381,31 @@ export class TaskTools {
 	/** A reservation can already be visible to synchronous observers before commit. */
 	get needsDeliveryControls() {
 		return (
-			!this.allReportsVisible ||
+			!this.allReportsDelivered ||
 			this.host.manager
 				.list()
 				.some((task) => task.runId === this.run && task.detached && task.required && !task.acknowledged)
 		);
 	}
 
-	get allReportsVisible() {
-		return [...this.required.keys()].every((id) => this.visible.has(id));
+	private delivered(id: string) {
+		return this.visible.has(id) || this.compacted.has(id);
 	}
 
-	/** At most one continuation for each outstanding group. A later launch
-	 * cannot buy another reminder for an ignored or redacted report. */
+	get allReportsDelivered() {
+		return [...this.required.keys()].every((id) => this.delivered(id));
+	}
+
+	/** #23: charge each requirement separately. An ignored or redacted report
+	 * neither buys another reminder nor suppresses another task's retrieval. */
 	takeReminder() {
-		const missing = [...this.required].filter(([id]) => !this.visible.has(id));
-		if (missing.some(([, item]) => item.reminded || item.terminal)) return [];
-		return missing.map(([id, item]) => {
+		const missing: string[] = [];
+		for (const [id, item] of this.required) {
+			if (item.reminded || item.terminal || this.host.manager.status(id)?.endedAt === undefined) continue;
 			item.reminded = true;
-			return id;
-		});
+			missing.push(id);
+		}
+		return missing;
 	}
 
 	outcome(aborted: boolean, answer: boolean) {
@@ -330,11 +414,11 @@ export class TaskTools {
 		for (const [id, item] of this.required) {
 			const status = item.terminal ?? this.host.manager.status(id);
 			// Only native review-chain members (rejections and prefix refusals) can be replaced, never delivery.
-			const visible = this.visible.has(id);
-			const replaced = visible && this.resolvedImplementations?.has(id);
+			const delivered = this.delivered(id);
+			const replaced = delivered && this.resolvedImplementations?.has(id);
 			if (status?.state !== "completed" && !replaced)
 				reasons.push(`${id}: ${status?.state ?? "unavailable"}${status?.reason ? ` (${status.reason})` : ""}`);
-			if (!visible) reasons.push(`${id}: ${item.terminal ? "evidence_removed" : "unacknowledged"}`);
+			if (!delivered) reasons.push(`${id}: ${item.terminal ? "evidence_removed" : "unacknowledged"}`);
 		}
 		if (this.hasRequirements && !answer) reasons.push("missing_final_answer");
 		const outcome: "aborted" | "not_verified" | "verified" = aborted
@@ -363,13 +447,37 @@ export class TaskTools {
 			);
 	}
 
-	/** Record real native work, not the script's self-reported output or timings. */
-	recordScriptWork(key: object, name: string, result: Projection) {
-		if (result.isError || Object.hasOwn(schemas, name) || !this.host.callableNative(name)) return;
-		if (!result.content.some((block) => block.type === "image" || block.text?.trim())) return;
-		const hashes = this.scriptEvidence.get(key) ?? new Set<string>();
-		if (hashes.size < 32) hashes.add(goalDigest([name, result.content]));
-		this.scriptEvidence.set(key, hashes);
+	// #23: bind the actual input and successful execution before mutable result hooks.
+	// A script's outer hash checks integrity only; only native calls inside it earn credit.
+	captureWork({ assistantMessage, toolCall, args, result, isError }: AfterToolCallContext, script?: object) {
+		const { name, id } = toolCall;
+		if (
+			isError ||
+			Object.hasOwn(schemas, name) ||
+			(!this.guarded &&
+				!assistantMessage.content.some(
+					(b) => b.type === "toolCall" && (b.name === "codemode" || Object.hasOwn(schemas, b.name)),
+				)) ||
+			(name !== "codemode" && !this.host.callableNative(name)) ||
+			(script && this.calls.get(script)?.assistant !== assistantMessage) ||
+			!isDeepStrictEqual(toolCall.arguments, args) ||
+			!result.content.some((block) => block.type === "image" || block.text.trim())
+		)
+			return;
+		const hash = goalDigest([name, args, result.content]);
+		// Verify all output, but don't let timers, process IDs or shell noise renew identical actions.
+		return (filtered: Projection) => {
+			if (filtered.isError || goalDigest([name, args, filtered.content]) !== hash) return;
+			if (script) {
+				const hashes = this.scriptEvidence.get(script) ?? new Set<string>();
+				if (hashes.size < 32) hashes.add(isFileObservation(name) ? hash : goalDigest([name, args]));
+				this.scriptEvidence.set(script, hashes);
+			} else {
+				const calls = this.completedWork.get(assistantMessage) ?? new Map<string, string>();
+				calls.set(id, hash);
+				this.completedWork.set(assistantMessage, calls);
+			}
+		};
 	}
 
 	/** Only independently committed non-control results count. A mixed script cannot
@@ -380,16 +488,20 @@ export class TaskTools {
 		entryIds: WeakMap<object, string>,
 		projection: SessionProjection,
 	) {
+		const completed = this.completedWork.get(turn.message);
+		const assistantId = entryIds.get(turn.message);
+		if (!completed || !assistantId || this.host.currentRun() !== this.run) return false;
 		const entries = new Map(projection.entries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
+		const assistant = entries.get(assistantId);
+		if (assistant?.role !== "assistant") return false;
 		let fresh = false;
 		for (const result of turn.toolResults) {
 			const key = batch?.get(result.toolCallId);
-			if (
-				(key && !this.scriptEvidence.has(key)) ||
-				result.isError ||
-				!result.content.some((c) => c.type === "image" || c.text.trim())
-			)
-				continue;
+			const hash = completed.get(result.toolCallId);
+			if (!hash || result.isError || (result.toolName === "codemode" && !key)) continue;
+			const calls = assistant.content.filter((block) => block.type === "toolCall" && block.id === result.toolCallId);
+			const call = calls[0];
+			if (calls.length !== 1 || call.type !== "toolCall" || call.name !== result.toolName) continue;
 			const id = entryIds.get(result);
 			const projected = id && entries.get(id);
 			if (
@@ -398,21 +510,16 @@ export class TaskTools {
 				projected.isError ||
 				projected.toolCallId !== result.toolCallId ||
 				projected.toolName !== result.toolName ||
-				!isDeepStrictEqual(projected.content, result.content)
+				!isDeepStrictEqual(projected.content, result.content) ||
+				goalDigest([call.name, call.arguments, projected.content]) !== hash
 			)
 				continue;
-			if (key) {
-				for (const hash of this.scriptEvidence.get(key) ?? []) {
-					if (!this.evidence.has(hash)) fresh = true;
-					this.evidence.add(hash);
-				}
-				continue;
-			}
-			const hash = createHash("sha256")
-				.update(JSON.stringify([result.toolName, result.content]))
-				.digest("hex");
-			if (!this.evidence.has(hash)) {
-				this.evidence.add(hash);
+			const observation = isFileObservation(call.name) ? hash : goalDigest([call.name, call.arguments]);
+			for (const digest of key ? (this.scriptEvidence.get(key) ?? []) : [observation]) {
+				if (this.evidence.has(digest)) continue;
+				// Keep a bounded history, not a cumulative work budget.
+				if (this.evidence.size >= 512) this.evidence.delete(this.evidence.values().next().value!);
+				this.evidence.add(digest);
 				fresh = true;
 			}
 		}
@@ -456,21 +563,74 @@ export class TaskTools {
 		return "retry";
 	}
 
+	// #23: each retained task has finitely many native states and control kinds.
+	// Charge every fact in a batch, not permutations of the same wait groups.
+	private rememberInspections(batch: Inspection[]) {
+		const retained = new Map(this.host.manager.list().map((task) => [task.id, task]));
+		for (const id of this.inspections.keys()) if (id && !retained.has(id)) this.inspections.delete(id);
+		let fresh = false;
+		let waiting = false;
+		let liveTarget = false;
+		let settledSinceInspection = false;
+		let ready = batch.length > 1;
+		for (const { kind, tasks, wait } of batch) {
+			const terminal = tasks.some((task) => task.ended);
+			ready ||= wait || terminal;
+			if (!tasks.length && !this.inspections.has("")) {
+				// An empty list has no ID; task handles are never empty.
+				this.inspections.set("", new Set());
+				fresh = true;
+			}
+			for (const { id, state, ended } of tasks) {
+				const current = retained.get(id);
+				if (!current || state === "reserved") continue;
+				const seen = this.inspections.get(id) ?? new Set<string>();
+				const fact = `${kind}:${state}`;
+				if (!seen.has(fact)) {
+					seen.add(fact);
+					this.inspections.set(id, seen);
+					fresh = true;
+				}
+				if (ended) continue;
+				settledSinceInspection ||= current.endedAt !== undefined;
+				if (!this.required.has(id)) continue;
+				liveTarget = true;
+				// A wait-any with a match did not time out.
+				waiting ||= wait && !(kind === "any" && terminal);
+			}
+		}
+		// The requested task may have settled between native execution and poll.
+		// Never sleep on some other live worker in that case.
+		this.ready = settledSinceInspection || !liveTarget || (fresh && ready);
+		return fresh || waiting;
+	}
+
 	/** A new export gets one chance to reach the provider, never credit before proof. */
 	poll(summary: TaskBatchSummary | undefined, independentEvidence: boolean): "stop" | "defer" | undefined {
+		// Drop turn-local bindings even for hidden, failed or unprojected turns.
+		this.completedWork = new WeakMap();
+		this.scriptEvidence = new WeakMap();
 		// A delivery acknowledgment resets prior polls, not the status issued by the acknowledging turn.
-		const direct = this.directPoll && this.directPoll.summary === summary ? this.directPoll.operation : undefined;
-		if (independentEvidence || this.seenProgress !== this.acknowledgmentCount) this.resetPolls();
+		const settled = this.settledPoll?.summary === summary ? this.settledPoll : undefined;
+		const direct = settled?.direct;
+		if (independentEvidence || this.seenProgress !== this.acknowledgmentCount) this.resetPolls(summary?.launched);
 		const previousStatus = this.previousStatus;
-		const refusedTaskId = this.refusedTaskId;
 		this.previousStatus = undefined;
-		this.refusedTaskId = undefined;
-		this.directPoll = undefined;
+		this.ready = false;
+		this.settledPoll = undefined;
 		if (!summary?.operations.length) return;
 		this.usedControls = true;
-		// A mixed batch or a rolled-back sibling must not make a committed launch look new next time.
-		const priorLaunches = this.requiredLaunchWindow.size;
-		for (const digest of summary.requiredLaunchDigests) this.requiredLaunchWindow.add(digest);
+		// #23: a compacted candidate gets one fresh committed export, even after a reminder.
+		// Spend the existing per-task retry even if independent work also clears the poll.
+		let compactionRetry = false;
+		for (const { id } of summary.deliveries) {
+			const item = this.required.get(id);
+			if (!item?.compactionRetry) continue;
+			item.compactionRetry = false;
+			item.reminded = true;
+			item.deliveryRetryUsed = true;
+			compactionRetry = true;
+		}
 		if (independentEvidence) return;
 		// Keep only counts for the fixed native control names across this poll window.
 		for (const { name } of summary.operations) this.pollCounts.set(name, (this.pollCounts.get(name) ?? 0) + 1);
@@ -480,24 +640,31 @@ export class TaskTools {
 		// the diagnostic nor a fresh committed retry counts as progress.
 		const recovery = this.takeDeliveryRecovery(summary, direct);
 		if (recovery === "diagnostic") {
+			this.ready = true;
 			this.empty = true;
 			return "defer";
 		}
-		if (
-			recovery === "retry" ||
-			(!this.attemptedDelivery &&
-				(recovery === "dropped" ||
-					summary.deliveries.some((d) => this.host.manager.status(d.id)?.acknowledged === false)))
-		) {
-			this.attemptedDelivery = true;
+		// One failed export must not consume a sibling's first delivery opportunity.
+		let exporting = compactionRetry || recovery === "retry";
+		const attempts = summary.deliveries.map((d) => d.id);
+		if (recovery === "dropped" && direct?.deliveryTaskId) attempts.push(direct.deliveryTaskId);
+		for (const id of attempts) {
+			if (this.attemptedDeliveries.has(id)) continue;
+			if (!this.compacted.has(id) && this.host.manager.status(id)?.acknowledged !== false) continue;
+			this.attemptedDeliveries.add(id);
+			exporting = true;
+		}
+		if (exporting) {
+			this.ready = true;
 			this.empty = true;
 			return "defer";
 		}
-		const waitedForReport =
-			summary.disposition === "success" &&
-			summary.operations.some(
-				(op) => op.name === "task_wait" && op.ids.some((id) => this.required.has(id) && !this.visible.has(id)),
-			);
+		// #23: a fresh inspection returns to the model; an unchanged timed-out
+		// required wait parks instead of spinning or cancelling productive work.
+		const inspections = settled?.inspections?.filter(
+			({ tasks }) => !this.attemptedDeliveries.size || tasks.some((t) => !this.attemptedDeliveries.has(t.id)),
+		);
+		const continuing = inspections && this.rememberInspections(inspections);
 		// Let the model see one native diagnostic. Leave the empty poll charged, even across retries.
 		if (
 			this.empty &&
@@ -510,44 +677,23 @@ export class TaskTools {
 			this.diagnosticUsed = true;
 			return "defer";
 		}
-		// #12: one direct terminal lookup may explain a refusal. It is not progress or delivery.
-		if (
-			this.empty &&
-			refusedTaskId &&
-			!this.refusalDiagnosticUsed &&
-			direct?.terminalStatus &&
-			!direct.deliveryTaskId &&
-			direct.ids[0] === refusedTaskId &&
-			!this.needsDeliveryControls
-		) {
-			this.refusalDiagnosticUsed = true;
+		// #23: only distinct starts can commit. Give the parent one diagnostic per
+		// original without parking behind it, even after an intervening inspection.
+		if (summary.launched.length) {
+			this.empty = false;
 			return "defer";
 		}
-		// #19: a distinct committed required launch clears the empty poll, not the
-		// duplicate window or the need to prove delivery.
-		if (summary.launched.length && summary.operations.every((op) => op.name === "task_start")) {
-			const independent =
-				!summary.truncated &&
-				!summary.mixed &&
-				this.requiredLaunchWindow.size - priorLaunches === summary.operations.length;
-			if (this.launchOnly === "other" || ((this.launchOnly || this.empty) && !independent)) return this.stop();
-			if (!summary.truncated && summary.launched.length === summary.operations.length) {
-				this.empty = false;
-				this.launchOnly = independent ? "required" : "other";
-				return "defer";
-			}
-		}
-		if (this.empty) return this.stop();
-		if (this.launchOnly && !this.liveRequired.length && !waitedForReport) return this.stop();
-		if (direct?.refusedTaskId && !this.launchOnly && !this.needsDeliveryControls)
-			this.refusedTaskId = direct.refusedTaskId;
-		this.previousStatus = direct?.statusIds;
+		if (summary.duplicateLaunch === "repeat") return this.stop();
+		if (summary.duplicateLaunch) this.ready = true;
+		else if (continuing) this.previousStatus = direct?.statusIds;
+		else if (inspections || this.empty) return this.stop();
 		this.empty = true;
 		return "defer";
 	}
 
 	get shouldPark() {
-		return this.empty && !this.attemptedDelivery;
+		// A first explicit wait already waited, including an any-match or a timeout.
+		return this.empty && !this.ready;
 	}
 
 	/** Monotonic first exposures, independent of repeated reads and subsequent redaction. */
@@ -562,45 +708,17 @@ export class TaskTools {
 	/** Read only the exact acknowledged block, never manager details or a script preview. */
 	goalEvidence(projection: SessionProjection) {
 		this.project(projection);
-		const reports = new Map<
-			string,
-			{
-				signature: string;
-				hasReport: boolean;
-				visual?: string;
-				gate: {
-					role: string;
-					agent?: string;
-					advisory?: boolean;
-					state: string;
-					status?: string;
-					handoffAccepted?: boolean;
-					blind?: boolean;
-					complete?: boolean;
-				};
-			}
-		>();
+		const reports = new Map<string, GoalReport>();
+		for (const [id, receipt] of this.compacted) {
+			if (receipt.goal && !this.resolvedImplementations?.has(id)) reports.set(receipt.entryId, receipt.goal);
+		}
 		for (const d of this.visible.values()) {
 			const request = this.goalRequests.get(d.id);
 			if (!request || d.runId !== this.run || this.resolvedImplementations?.has(d.id)) continue;
 			const result = projection.entries.find((entry) => entry.sourceEntry.id === d.entryId)?.messages[0];
 			const block = result?.role === "toolResult" && result.content[d.block];
 			if (!block || block.type !== "text") continue;
-			const { role, agent, state, reason, value } = JSON.parse(block.text);
-			const text = value?.content?.map((part: { text: string }) => part.text).join("\n");
-			const { status, handoffAccepted, blind, complete } = value?.gates ?? {};
-			const gate =
-				role === "custom_agent"
-					? { role, agent, state, advisory: true }
-					: { role, state, status, handoffAccepted, blind, complete };
-			const structured = value?.structuredContent;
-			if (role === "implementationsubagent" && structured) delete structured.confidenceRunId;
-			reports.set(d.entryId, {
-				gate,
-				hasReport: Boolean(text?.trim()) && state !== "cancelled",
-				signature: goalDigest([request, gate, reason, value?.content, structured]),
-				visual: role === "visual-critic" ? text : undefined,
-			});
+			reports.set(d.entryId, goalReport(request, block.text));
 		}
 		return { reports, controls: this.controlEntries, names: new Set(this.definitions.map((tool) => tool.name)) };
 	}
@@ -627,10 +745,54 @@ export class TaskTools {
 		for (const [entryId, other] of this.rereads) {
 			if (!survives(other)) this.rereads.delete(entryId);
 			else if (!this.visible.has(other.id)) {
+				this.compacted.delete(other.id);
 				this.visible.set(other.id, other);
 				this.rereads.delete(entryId);
 			}
 		}
+	}
+
+	/** #23: only the compaction append boundary can retire a proven pair. Recheck
+	 * the pre-cut projection, not the summary, manager acknowledgment or raw history. */
+	projectionChanged(store: SessionManager, edit?: ContextEditEntry) {
+		if (edit) {
+			for (const [id, receipt] of this.compacted) {
+				if (edit.targetId === receipt.entryId || edit.targetId === receipt.assistantEntryId)
+					this.compacted.delete(id);
+			}
+		}
+		const leaf = edit ? undefined : store.getLeafEntry();
+		if (!edit && leaf?.type !== "compaction") this.compacted.clear();
+		if (!this.trackingEvidence && (edit || !this.compacted.size)) return;
+		const projection = store.buildSessionProjection();
+		if (leaf?.type === "compaction" && this.hasRequirements) {
+			const kept = new Set(projection.entries.map(({ sourceEntry }) => sourceEntry.id));
+			// A later, wider cut cannot reinstate an old pair as live evidence.
+			for (const [id, d] of this.compacted) {
+				if (kept.has(d.assistantEntryId) || kept.has(d.entryId)) this.compacted.delete(id);
+			}
+			if (!this.trackingEvidence) return;
+			const before = projectedTaskResults(buildSessionProjection(store.getEntries(), leaf.parentId));
+			for (const [id, d] of this.visible) {
+				if (!this.required.get(id)?.terminal || kept.has(d.assistantEntryId) || kept.has(d.entryId)) continue;
+				const block = before(d);
+				if (!block) continue;
+				const request = this.goalRequests.get(id);
+				this.compacted.set(id, {
+					entryId: d.entryId,
+					assistantEntryId: d.assistantEntryId,
+					goal: request ? goalReport(request, block, true) : undefined,
+				});
+			}
+			for (const d of this.pending) {
+				const item = this.required.get(d.id);
+				if (!item || item.terminal || item.deliveryRetryUsed || kept.has(d.assistantEntryId) || !before(d))
+					continue;
+				item.compactionRetry = true;
+				item.reminded = false;
+			}
+		}
+		this.project(projection);
 	}
 
 	/** Recheck the active branch after edits, even when settlement needs no further request. */
@@ -644,7 +806,7 @@ export class TaskTools {
 		this.retainVisible(survives);
 	}
 
-	/** Re-project within one request or its immediate retry of the exact discarded response. */
+	/** Re-project within one request or its immediate automatic retry of the exact failed response. */
 	watch(projection: SessionProjection, request: object, failed?: Assistant): DeliveryWatch | undefined {
 		if (
 			this.notVerifiedReason === "repeated_empty_task_controls" ||
@@ -658,7 +820,7 @@ export class TaskTools {
 		const { manager } = this.host;
 		return {
 			targets: [...previous, ...this.pending],
-			observe: (proofs, successful, stalled, failure) => {
+			observe: (proofs, successful, retryCandidate, failure) => {
 				if (this.pendingRequest !== request) return;
 				const candidates = this.pending;
 				const byEntry = new Map(proofs.map((p) => [p.entryId, p]));
@@ -666,9 +828,10 @@ export class TaskTools {
 					const p = byEntry.get(d.entryId);
 					return p?.sha256 === d.sha256 && p.block === d.block && p.toolCallId === d.toolCallId;
 				};
-				// Keep only candidates, never the send proof. The retry must prove delivery again.
-				this.pending = !successful && stalled ? candidates.filter(proven) : [];
-				this.pendingRequest = this.pending.length ? stalled : undefined;
+				// #23: each failed send narrows the candidates and replaces the retry identity.
+				// Never carry a send proof: the successful request must prove delivery again.
+				this.pending = !successful && retryCandidate ? candidates.filter(proven) : [];
+				this.pendingRequest = this.pending.length ? retryCandidate : undefined;
 				this.retainVisible((d) => proven(d) && (this.required.has(d.id) || !!manager.status(d.id)));
 				for (const d of candidates) {
 					if (!successful) {
@@ -691,6 +854,7 @@ export class TaskTools {
 						manager.acknowledge(d.id);
 						this.progress++;
 					}
+					this.compacted.delete(d.id);
 					if (!this.visible.has(d.id)) this.visible.set(d.id, d);
 					else {
 						this.rereads.set(d.entryId, d);
@@ -790,7 +954,10 @@ export class TaskTools {
 		const runId = this.host.currentRun();
 		if (!runId || this.calls.has(key)) throw new Error("Unauthorized task boundary");
 		if (this.run !== runId) this.beginRun(runId);
-		this.calls.set(key, { assistant, runId, nested, outerId, operations: new Map() });
+		const scriptCallDigest = nested
+			? callDigest(assistant.content.filter((block) => block.type === "toolCall" && block.id === outerId))
+			: undefined;
+		this.calls.set(key, { assistant, runId, nested, outerId, operations: new Map(), scriptCallDigest });
 	}
 
 	/** Record an attempt; only validated calls may bind inputs before mutable tool_call hooks. */
@@ -956,7 +1123,6 @@ export class TaskTools {
 			if (!required && role === "implementationsubagent") throw new Error("Implementation must be required");
 			if (outer.nested && role === "implementationsubagent" && "retry" in request)
 				throw new Error("Reviewed retry requires a direct parent call");
-			if (this.launches >= 32) throw new Error("Task launch limit reached");
 			if (role === "custom_agent") {
 				if (!outer.nested && !this.host.directCustomStart?.()) throw new Error("Custom launcher unavailable");
 				validateCustomStart(issue.call.arguments);
@@ -977,6 +1143,30 @@ export class TaskTools {
 						throw new Error("Changed custom task authorization");
 				};
 			}
+			// #23: delivery may have been proven by the request issuing this very call.
+			if (this.seenProgress !== this.acknowledgmentCount) this.resetPolls();
+			// Include provisional siblings. Rollback and retention eviction remove their
+			// manager entries, so the index is bounded by actual task capacity.
+			for (const [key, { id }] of this.launchWindow) if (!manager.status(id)) this.launchWindow.delete(key);
+			const digest = goalDigest([role, request]);
+			const prior = this.launchWindow.get(digest);
+			const existing = prior && manager.status(prior.id);
+			if (prior && existing?.runId === outer.runId) {
+				operation.duplicateLaunch = prior.diagnosed ? "repeat" : "first";
+				prior.diagnosed = true;
+				operation.ids = [existing.id];
+				return response(
+					{
+						id: existing.id,
+						role,
+						state: "duplicate",
+						required: existing.required,
+						message: "No new task started. Use task_wait or task_result for the original task.",
+					},
+					outer.nested ? operation : undefined,
+				);
+			}
+			// #23: admission depends on available manager capacity, not prior launches in this run.
 			let ticket: Ticket;
 			try {
 				ticket = dispatch.reserve(
@@ -994,8 +1184,7 @@ export class TaskTools {
 				// Codemode redacts nested task errors. Preserve only trusted admission diagnostics.
 				if (role === "implementationsubagent" && error instanceof ImplementationAdmissionError) {
 					if (outer.nested) this.nestedImplementationBlock = error.message;
-					else if (!("retry" in request) && (error.rejectedTaskId || error.undeliveredTaskId)) {
-						operation.refusedTaskId = error.rejectedTaskId;
+					else if (!("retry" in request) && error.undeliveredTaskId) {
 						operation.deliveryTaskId = error.undeliveredTaskId;
 						operation.nativeError = error.message;
 					}
@@ -1014,9 +1203,8 @@ export class TaskTools {
 				ticket.rollback();
 				throw new Error("Invalid task reservation");
 			}
-			this.launches++;
 			operation.ticket = ticket;
-			if (required) operation.requiredLaunchDigest = goalDigest([role, request]);
+			this.launchWindow.set(digest, { id: ticket.id, diagnosed: false });
 			if (current.goalId === outer.runId) this.goalRequests.set(ticket.id, goalDigest(request));
 			operation.ids = [ticket.id];
 			return response({ id: ticket.id, role, agent: current.agent, state: "reserved", required }, operation);
@@ -1028,10 +1216,16 @@ export class TaskTools {
 			signal?.throwIfAborted();
 			this.authorize(outer, name);
 			const visible = this.host.projectAgentsVisible?.() === true;
-			return response({
-				tasks: tasks.map((task) => status(task, visible)),
-				pending: tasks.filter((t) => t.endedAt === undefined).map((t) => t.id),
-			});
+			return inspectTasks(
+				operation,
+				original,
+				tasks,
+				{
+					tasks: tasks.map((task) => status(task, visible)),
+					pending: tasks.filter((t) => t.endedAt === undefined).map((t) => t.id),
+				},
+				ids.length > 1 ? (mode ?? "all") : undefined,
+			);
 		}
 		const { id } = original as Static<typeof single>;
 		if (!id) {
@@ -1043,7 +1237,7 @@ export class TaskTools {
 			const visible = this.host.projectAgentsVisible?.() === true;
 			const shown = tasks.slice(0, 32);
 			operation.statusIds = shown.map((task) => task.id);
-			return response({
+			return inspectTasks(operation, original, shown, {
 				tasks: shown.map((task) => status(task, visible)),
 				...(this.nestedImplementationBlock && { implementationBlock: this.nestedImplementationBlock }),
 				omitted: Math.max(0, tasks.length - 32),
@@ -1076,22 +1270,13 @@ export class TaskTools {
 		}
 		if (name === "task_cancel") {
 			manager.cancel(id);
-			return response(status(manager.status(id) ?? { ...current, state: "cancelled" }, visible));
+			const cancelled: TaskStatus = manager.status(id) ?? { ...current, state: "cancelled" };
+			return inspectTasks(operation, original, [cancelled], status(cancelled, visible));
 		}
 		operation.statusIds = [id];
-		const result = response(status(current, visible));
-		if (current.deliveryIssue && current.role === "implementationsubagent" && current.runId === outer.runId) {
+		if (current.deliveryIssue && current.role === "implementationsubagent" && current.runId === outer.runId)
 			operation.deliveryTaskId = id;
-			operation.terminalStatus = result.content[0].text;
-		} else if (
-			id === this.refusedTaskId &&
-			current.runId === outer.runId &&
-			current.role === "implementationsubagent" &&
-			!current.detached &&
-			current.endedAt !== undefined
-		)
-			operation.terminalStatus = result.content[0].text;
-		return result;
+		return inspectTasks(operation, original, [current], status(current, visible));
 	}
 
 	operations(key: object): TaskOperation[] {
@@ -1106,6 +1291,11 @@ export class TaskTools {
 	after(key: object, callId: string, result: Projection) {
 		const outer = this.calls.get(key);
 		const op = outer?.operations.get(callId);
+		if (op?.inspection) {
+			op.filtered =
+				op.filtered === undefined && !result.isError && goalDigest(result.content) === op.inspection.contentDigest;
+			return;
+		}
 		if (!outer || !op?.block) return;
 		if (
 			op.filtered !== undefined ||
@@ -1138,14 +1328,17 @@ export class TaskTools {
 		const op = outer.candidate;
 		if (!op || !op.filtered || op.block?.deliveryToken !== value) return;
 		if (op.block.text.length > maxChars) throw new Error("Task export exceeds the script output budget");
-		outer.selected = op;
+		// A script may export the diagnostic, never commit it as a launch receipt.
+		if (!op.duplicateLaunch) outer.selected = op;
 		return { type: "text" as const, text: op.block.text };
 	}
 
 	/** A custom launch must retain the sole native export, including through outer result hooks. */
 	captureExport(key: object, content: Projection["content"]) {
-		const op = this.calls.get(key)?.selected;
-		if (op?.checkCustomCommit) op.exportContent = structuredClone(content);
+		const outer = this.calls.get(key);
+		if (!outer) return;
+		if (outer.operations.size && outer.candidate === undefined) outer.scriptResultDigest = goalDigest(content);
+		if (outer.selected?.checkCustomCommit) outer.selected.exportContent = structuredClone(content);
 	}
 
 	/** Bind the post-message_end result before any boundary edit can replace it. */
@@ -1153,6 +1346,14 @@ export class TaskTools {
 		const outer = this.calls.get(key);
 		const op = outer?.selected;
 		if (outer?.operations.size) this.controlEntries.add(entryId);
+		// Never let an inspection bypass the separate receipt checks below.
+		if (
+			outer &&
+			!op &&
+			outer.candidate === undefined &&
+			[...outer.operations.values()].some((item) => item.inspection)
+		)
+			outer.persisted = { entryId, message };
 		if (
 			outer &&
 			op?.block &&
@@ -1178,12 +1379,11 @@ export class TaskTools {
 			operations: [],
 			truncated: false,
 			launched: [],
-			requiredLaunchDigests: [],
 			deliveries: [],
 		};
 		if (turn.toolResults.length !== batch.size) summary.mixed = true;
 		this.lastBatch = summary;
-		this.directPoll = undefined;
+		this.settledPoll = undefined;
 		const attempted = new Set(this.pending.map((d) => d.id));
 		this.pending = [];
 		this.pendingRequest = undefined;
@@ -1193,7 +1393,8 @@ export class TaskTools {
 			const failed = this.failedFilters.get(key);
 			this.failedFilters.delete(key);
 			const outer = this.calls.get(key) ?? failed;
-			for (const { name, callId, ids, deliveryTaskId } of outer?.operations.values() ?? []) {
+			for (const { name, callId, ids, deliveryTaskId, duplicateLaunch } of outer?.operations.values() ?? []) {
+				if (duplicateLaunch && summary.duplicateLaunch !== "first") summary.duplicateLaunch = duplicateLaunch;
 				if (name === "task_result" && deliveryTaskId) attempted.add(deliveryTaskId);
 				if (summary.operations.length >= 64) {
 					summary.truncated = true;
@@ -1204,7 +1405,7 @@ export class TaskTools {
 			const operation = outer?.operations.get(outerId);
 			const retrieved = operation?.name === "task_result" && operation.deliveryTaskId;
 			if (!outer?.operations.size || this.scriptEvidence.has(key) || (failed && !retrieved)) summary.mixed = true;
-			if (!outer || outer.operations.size) this.scriptEvidence.delete(key);
+			if (!outer || failed || disposition !== "success") this.scriptEvidence.delete(key);
 			if (!outer) continue;
 			// Failed turns have no projection. Bind the error to the sole executed native call,
 			// never to a tool name, script preview or error text alone.
@@ -1222,10 +1423,6 @@ export class TaskTools {
 				message.toolCallId === outerId &&
 				message.toolName === operation.name &&
 				((retrieved && (disposition === "success" || disposition === "failed")) ||
-					(operation.statusIds &&
-						disposition === "success" &&
-						!message.isError &&
-						(!operation.terminalStatus || intact(message, operation.terminalStatus))) ||
 					(operation.nativeError &&
 						disposition === "failed" &&
 						message.isError &&
@@ -1233,8 +1430,9 @@ export class TaskTools {
 						message.content[0].type === "text" &&
 						message.content[0].text === operation.nativeError))
 			)
-				this.directPoll = { summary, operation: retrieved ? { ...operation, block: undefined } : operation };
+				this.settledPoll = { summary, direct: retrieved ? { ...operation, block: undefined } : operation };
 			if (failed) continue;
+			const sole = outer.operations.size === 1 ? outer.operations.values().next().value : undefined;
 			const persisted = outer.persisted;
 			const result = persisted && entries.get(persisted.entryId)?.[0];
 			if (
@@ -1245,7 +1443,7 @@ export class TaskTools {
 				turn.toolResults.filter((message) => message.toolCallId === outerId).length !== 1 ||
 				result?.role !== "toolResult" ||
 				result.toolCallId !== outerId ||
-				result.toolName !== (outer.nested ? "codemode" : outer.selected?.name) ||
+				result.toolName !== (outer.nested ? "codemode" : (outer.selected ?? sole)?.name) ||
 				assistant?.role !== "assistant" ||
 				assistant.content.filter((block) => block.type === "toolCall" && block.id === outerId).length !== 1 ||
 				!assistant.content.some(
@@ -1255,18 +1453,57 @@ export class TaskTools {
 				this.release(key);
 				continue;
 			}
+			const projected = assistant.content.find((block) => block.type === "toolCall" && block.id === outerId);
+			if (!outer.selected) {
+				// #23: validate the persisted result for this outer call, not the first
+				// result in the turn. Scripts contribute only checked native snapshots.
+				this.release(key);
+				const original = persisted.message;
+				if (
+					outer.assistant !== turn.message ||
+					outer.runId !== this.run ||
+					this.host.currentRun() !== this.run ||
+					projected?.type !== "toolCall" ||
+					original.isError ||
+					result.isError ||
+					original.toolCallId !== outerId ||
+					original.toolName !== result.toolName ||
+					!isDeepStrictEqual(original.content, result.content) ||
+					(outer.nested &&
+						(callDigest([projected]) !== outer.scriptCallDigest ||
+							goalDigest(result.content) !== outer.scriptResultDigest))
+				)
+					continue;
+				for (const op of outer.operations.values()) {
+					const inspection = op.inspection;
+					if (!op.filtered || !inspection) continue;
+					if (
+						!outer.nested &&
+						(!isDeepStrictEqual(projected.arguments, inspection.args) ||
+							goalDigest(result.content) !== inspection.contentDigest)
+					)
+						continue;
+					this.settledPoll ??= { summary };
+					this.settledPoll.inspections ??= [];
+					this.settledPoll.inspections.push(inspection);
+					if (
+						!outer.nested &&
+						batch.size === 1 &&
+						!summary.mixed &&
+						assistant.content.filter((block) => block.type === "toolCall").length === 1
+					)
+						this.settledPoll.direct = sole;
+				}
+				continue;
+			}
 			try {
-				const projected = assistant.content.find((block) => block.type === "toolCall" && block.id === outerId);
-				const { name, id, runId, callId, text, requiredLaunchDigest } = this.commit(
+				const { name, id, runId, callId, text } = this.commit(
 					key,
 					outerId,
 					result,
 					projected?.type === "toolCall" ? projected.arguments : undefined,
 				);
-				if (name === "task_start") {
-					summary.launched.push(id);
-					if (requiredLaunchDigest) summary.requiredLaunchDigests.push(requiredLaunchDigest);
-				}
+				if (name === "task_start") summary.launched.push(id);
 				if (name === "task_result" && outer.deliveryBatchDigest) {
 					if (summary.deliveries.length >= 32) {
 						summary.truncated = true;
@@ -1308,6 +1545,7 @@ export class TaskTools {
 	}
 
 	rollback(key: object) {
+		this.scriptEvidence.delete(key);
 		const outer = this.calls.get(key) ?? this.failedFilters.get(key);
 		for (const op of outer?.operations.values() ?? [])
 			if (op.name === "task_result" && op.deliveryTaskId) this.recordDropped([op.deliveryTaskId]);
@@ -1340,7 +1578,6 @@ export class TaskTools {
 			}
 			op.ticket?.commit();
 			if (op.ticket && current.required && outer.runId === this.run) this.required.set(id, { reminded: false });
-			const requiredLaunchDigest = op.ticket && current.required ? op.requiredLaunchDigest : undefined;
 			op.ticket = undefined;
 			return {
 				id,
@@ -1348,7 +1585,6 @@ export class TaskTools {
 				callId: op.callId,
 				runId: outer.runId,
 				name: op.name,
-				requiredLaunchDigest,
 				...op.block,
 			};
 		} finally {

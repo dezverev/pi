@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Removed the per-run background launch cap. Distinct launches, waits, inspections and new file observations no longer stop productive prompts or goals as repeated polling ([#23](https://github.com/dezverev/pi/issues/23)).
+- Restored overflow recovery after task controls and preserved required work across provider retries and context compaction. Managed foreground wrappers and codemode can forward an intact rejected implementation for direct review ([#23](https://github.com/dezverev/pi/issues/23)).
+- Fixed text print mode silently succeeding on blocked or stalled goals and failed recovery of truncated or overflowing responses ([#23](https://github.com/dezverev/pi/issues/23)).
+
 ## [1.13.5] - 2026-12-31
 
 ### New Features

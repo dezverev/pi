@@ -196,6 +196,7 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 				message.payload === undefined ? vm.undefined : vm.newString(message.payload),
 				message.properties === undefined ? vm.undefined : vm.newString(message.properties),
 				message.opaqueReturnField === undefined ? vm.undefined : vm.newString(message.opaqueReturnField),
+				message.trackRecordReturn ? vm.true : vm.false,
 			);
 		});
 		drain();
@@ -252,7 +253,7 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 
 	try {
 		// Called from the prelude with primitives only.
-		const bridge = vm.newFunction("bridge", (kind, a, b, c, opaque) => {
+		const bridge = vm.newFunction("bridge", (kind, a, b, c, opaque, returnedRecord) => {
 			switch (kind.toString()) {
 				case "call":
 				case "global":
@@ -286,6 +287,7 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
 							value: b === undefined || b.isUndefined ? undefined : b.toString(),
 							writes: c.toString(),
 							...(opaque?.toBoolean() ? { opaque: true } : {}),
+							...(returnedRecord?.toBoolean() ? { returnedRecord: true } : {}),
 							...during,
 						});
 					} else {

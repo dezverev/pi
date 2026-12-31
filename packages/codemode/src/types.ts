@@ -27,6 +27,8 @@ export interface CodemodeTool {
 	outputSchema?: CodemodeJsonSchema;
 	/** Wrap this string field as an opaque handle. Only returning the handle itself unwraps it. */
 	opaqueReturnField?: string;
+	/** Track identity of an unchanged, flat JSON record returned directly by the script. */
+	trackRecordReturn?: boolean;
 	/** Globals only: `execute` receives all call arguments as an array instead of the first one. */
 	spread?: boolean;
 	/**
@@ -102,6 +104,8 @@ export type CodemodeResult =
 			storeWrites: CodemodeStoreWrites;
 			/** True only for the exact handle created for an opaqueReturnField. */
 			opaque?: boolean;
+			/** #23: the script returned the actual unchanged record of a trackRecordReturn call. */
+			returnedRecord?: boolean;
 			during?: CodemodeDuring;
 	  }
 	| {

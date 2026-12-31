@@ -8,7 +8,9 @@ import {
 	fauxToolCall,
 	getSystemMessageText,
 } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { expect, onTestFinished, test, vi } from "vitest";
+import type { ExtensionFactory } from "../../src/core/extensions/types.ts";
 import { DefaultResourceLoader } from "../../src/core/resource-loader.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
@@ -18,6 +20,7 @@ import { IMPLEMENTATION_DOC_ROOT } from "../../src/core/subagents/implementation
 import * as implementationLedger from "../../src/core/subagents/implementation-ledger.ts";
 import { SubagentTaskManager, statusSplitGuidance, type TaskContext } from "../../src/core/subagents/task-manager.ts";
 import type { TaskTools } from "../../src/core/subagents/task-tools.ts";
+import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import { createHarness } from "./harness.ts";
 
 const role = "implementationsubagent";
@@ -44,6 +47,8 @@ async function recoverySession(
 	taskControls = false,
 	redact?: "task_start" | "task_status" | "task_result" | "context" | "after delivery" | typeof role,
 	goal = false,
+	wrapper?: ExtensionFactory,
+	codemode = false,
 ) {
 	const cwd = harness.tempDir;
 	const agentDir = join(cwd, "agent");
@@ -74,6 +79,8 @@ async function recoverySession(
 		settingsManager,
 		noExtensions: true,
 		extensionFactories: [
+			...(codemode ? [createCodemodeExtension()] : []),
+			...(wrapper ? [wrapper] : []),
 			(pi) => {
 				if (!redact) return;
 				if (redact === "context" || redact === "after delivery") {
@@ -117,6 +124,7 @@ async function recoverySession(
 		tools: [
 			role,
 			"read",
+			...(codemode ? ["codemode"] : wrapper ? ["wrapper"] : []),
 			...(goal ? ["goalanalyzer"] : []),
 			...(taskControls ? ["task_start", "task_status", "task_wait", "task_result", "task_cancel"] : []),
 		],
@@ -674,6 +682,323 @@ test("binds fresh checkpoint sequences without retry or a new prompt and continu
 		}
 		expect(session.messages.at(-1)).toMatchObject({ role: "assistant", content: [{ text: "done" }] });
 		expect(readFileSync(join(harness.tempDir, ledger), "utf8")).toBe(history);
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #23: a nested foreground rejection is reviewable only through its original forwarding call.
+test.each([
+	"exact",
+	"exact with task controls",
+	"exact large",
+	"altered",
+	"missing",
+	"hook injection",
+	"redirected",
+	"partial at send",
+	"outer error",
+	"nested error",
+	"extra block",
+	"forged record",
+	"changed call",
+	"preflight edit",
+	"preflight report",
+	"nested retry",
+	"approval",
+])("managed foreground wrapper review: %s", async (scenario) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		let native = "";
+		const exact = scenario.startsWith("exact");
+		const revised = (taskId: string) => ({
+			...request,
+			task: "Verify the existing fixture and append the missing ledger evidence",
+			retry: {
+				taskId,
+				review: "Reviewed report, partial work, diff, ledger and validation; missing evidence only.",
+				existingAuthority: true,
+			},
+		});
+		const wrapper: ExtensionFactory = (pi) => {
+			pi.registerTool({
+				name: "wrapper",
+				label: "Wrapper",
+				description: "Forward a foreground implementation report",
+				parameters: Type.Object({ mode: Type.String(), target: Type.Optional(Type.String()) }),
+				async execute(_id, { mode, target }, _signal, _update, ctx) {
+					if (mode === "copy") return { content: [{ type: "text", text: native }], details: {} };
+					const input = scenario === "exact large" ? { ...request, context: "x".repeat(9000) } : request;
+					const outcome = await ctx.executeTool(role, target ? revised(target) : input);
+					if (target) return { content: outcome.result.content, details: {}, isError: outcome.isError };
+					native = contentText(outcome.result.content);
+					if (["missing", "redirected", "hook injection"].includes(scenario)) return { content: [], details: {} };
+					if (scenario === "altered") return { content: [{ type: "text", text: `${native}!` }], details: {} };
+					return { content: outcome.result.content, details: {}, isError: scenario === "outer error" };
+				},
+			});
+			pi.on("tool_result", (event) => {
+				if (scenario === "hook injection" && event.toolName === "wrapper")
+					return { content: [{ type: "text", text: native }] };
+				if (scenario === "nested error" && event.toolName === role && event.parentToolCallId)
+					return { isError: true };
+			});
+			pi.on("context", ({ messages }) => {
+				for (const message of messages) {
+					if (message.role === "toolResult" && message.toolName === "wrapper") {
+						if (scenario === "partial at send" && message.content[0].type === "text")
+							message.content[0].text = native.slice(1);
+						if (scenario === "extra block") message.content.push({ type: "text", text: "extra" });
+						if (scenario === "forged record" && message.nestedCalls) message.nestedCalls.calls[0].id = "forged";
+					}
+					if (scenario === "changed call" && message.role === "assistant") {
+						for (const part of message.content)
+							if (part.type === "toolCall" && part.name === "wrapper") part.arguments.mode = "copy";
+					}
+				}
+				return { messages };
+			});
+		};
+		const session = await recoverySession(
+			harness,
+			scenario === "exact with task controls",
+			undefined,
+			false,
+			wrapper,
+		);
+		const manager = session.subagentTaskManager!;
+		const completed = fauxAssistantMessage("## Status\ncompleted\n## Confidence\n85%");
+		const retry = () => call(role, revised(manager.list()[0].id));
+		harness.setResponses([
+			call("wrapper", { mode: "delegate" }),
+			scenario === "approval"
+				? fauxAssistantMessage(
+						"## Status\nblocked\n## Confidence\n85%\n## User approval required\nApprove the destination.",
+					)
+				: completed,
+			...(scenario === "redirected" ? [call("wrapper", { mode: "copy" })] : []),
+			() => {
+				if (scenario === "nested retry") return call("wrapper", { mode: "retry", target: manager.list()[0].id });
+				if (scenario.startsWith("preflight")) {
+					const unsubscribe = session.subscribe((event) => {
+						if (event.type !== "tool_execution_start" || event.toolName !== role) return;
+						unsubscribe();
+						for (const entry of session.sessionManager.getBranch()) {
+							if (entry.type !== "message") continue;
+							if (scenario === "preflight report") {
+								if (entry.message.role === "toolResult" && entry.message.toolName === "wrapper")
+									session.sessionManager.appendContextEdit(entry.id, { content: native.slice(1) });
+								continue;
+							}
+							if (entry.message.role !== "assistant") continue;
+							const tool = entry.message.content.find((b) => b.type === "toolCall" && b.name === "wrapper");
+							if (tool?.type === "toolCall")
+								session.sessionManager.appendContextEdit(entry.id, {
+									content: [{ ...tool, arguments: { mode: "copy" } }],
+								});
+						}
+					});
+				}
+				return retry();
+			},
+			...(exact
+				? [
+						(ctx: Parameters<FauxResponseFactory>[0]) =>
+							call("write", { path: ledger, content: confidenceLedger(ctx, 85) }),
+						completed,
+						retry,
+					]
+				: []),
+			fauxAssistantMessage("done"),
+		]);
+		await session.prompt("Delegate the fixture and review the report.");
+		const results = session.messages.filter((m) => m.role === "toolResult");
+		const first = manager.list()[0];
+		expect(native).toContain(scenario === "approval" ? "user decision" : `native task ${first.id}`);
+		if (exact) {
+			expect(results[1]).toMatchObject({ isError: false, details: { handoffAccepted: true } });
+			expect(manager.list()).toMatchObject([{ state: "blocked" }, { state: "completed", runId: first.runId }]);
+		} else expect(manager.list().filter((job) => job.childCount)).toHaveLength(1);
+		const denied = results.at(-1)!;
+		expect(denied.isError).toBe(true);
+		const reasons: Record<string, string> = {
+			exact: "no outstanding rejected task",
+			"exact with task controls": "no outstanding rejected task",
+			"exact large": "no outstanding rejected task",
+			approval: "requires a user decision",
+			"nested retry": "explicit direct parent call",
+			"preflight edit": "foreground report changed",
+			"preflight report": "foreground report changed",
+		};
+		expect(contentText(denied.content)).toContain(reasons[scenario] ?? "intact native report");
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #23: use the actual sandbox, not a synthetic wrapper with matching text or metadata.
+test.each([
+	"exact",
+	"exact large with controls",
+	"exact inspected",
+	"copy",
+	"changed",
+	"toJSON",
+	"extra output",
+	"discard",
+	"failed",
+	"extra call",
+	"over budget",
+	"hidden report",
+	"nested failure",
+	"changed large argument",
+	"filtered metadata",
+	"injected",
+	"send header",
+	"send report",
+	"send large record",
+	"send large input",
+	"preflight",
+	"nested retry",
+	"accepted",
+])("managed foreground codemode review: %s", async (scenario) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const exact = scenario.startsWith("exact");
+		const large = scenario.includes("large");
+		let native = "";
+		let seen = "";
+		const hooks: ExtensionFactory = (pi) => {
+			pi.on("tool_result", (event) => {
+				if (event.toolName === role && event.parentToolCallId && !event.isError) {
+					native = contentText(event.content);
+					if (scenario === "hidden report") return { content: [], structuredContent: event.structuredContent };
+					if (scenario === "nested failure") return { isError: true };
+					if (scenario === "changed large argument")
+						event.input.context = String(event.input.context).replace("row 300", "row 301");
+					if (scenario === "filtered metadata") return { structuredContent: { rejectedTaskId: "guessed" } };
+				}
+				if (scenario === "injected" && event.toolName === "codemode")
+					return { content: [event.content[0], { type: "text", text: native }] };
+			});
+			pi.on("context", ({ messages }) => {
+				for (const message of messages) {
+					if (scenario === "send large input" && message.role === "assistant") {
+						for (const part of message.content)
+							if (part.type === "toolCall" && part.name === "codemode")
+								part.arguments.code = String(part.arguments.code).replace("row 300", "row 301");
+					}
+					if (message.role !== "toolResult" || message.toolName !== "codemode") continue;
+					const [header, body] = message.content;
+					if (scenario === "send header" && header.type === "text") header.text += "!";
+					if (scenario === "send report" && body.type === "text") body.text = native.slice(1);
+					if (scenario === "send large record" && message.nestedCalls)
+						message.nestedCalls.calls[0].argumentsBytes = 1;
+				}
+				return { messages };
+			});
+		};
+		const session = await recoverySession(harness, scenario.includes("controls"), undefined, false, hooks, true);
+		const manager = session.subagentTaskManager!;
+		const input = large
+			? { ...request, context: Array.from({ length: 400 }, (_, i) => `Export fixture row ${i}`).join("\n") }
+			: request;
+		const invoke = `await tools.${role}(${JSON.stringify(input)})`;
+		const scripts: Record<string, string> = {
+			"exact inspected": `if (r.handoffAccepted !== false || !r.rejectedTaskId) throw Error("metadata"); return r`,
+			copy: `return { ...r }`,
+			changed: `r.confidence = 81; return r`,
+			toJSON: `const copy = { ...r }; r.confidence = 81; r.toJSON = () => copy; return r`,
+			"extra output": `console.log("extra"); return r`,
+			discard: `return r.rejectedTaskId`,
+			failed: `throw new Error("failed")`,
+			"extra call": `await tools.read({ path: ${JSON.stringify(request.implementationDoc)} }); return r`,
+			injected: `return { ...r }`,
+		};
+		const code = scripts[scenario]
+			? `const r = ${invoke}; ${scripts[scenario]}`
+			: `${scenario === "over budget" ? '// @options: {"max_output_tokens":400}\n' : ""}return ${invoke}`;
+		const completed = fauxAssistantMessage("## Status\ncompleted\n## Confidence\n85%");
+		const write = (ctx: Parameters<FauxResponseFactory>[0]) =>
+			call("write", { path: ledger, content: confidenceLedger(ctx, 85) });
+		harness.setResponses([
+			call("codemode", { code }),
+			...(scenario === "accepted" ? [write] : []),
+			scenario === "over budget"
+				? fauxAssistantMessage(`## Status\ncompleted\n## Confidence\n85%\n${"x".repeat(2000)}`)
+				: completed,
+			(ctx) => {
+				const output = ctx.messages.at(-1);
+				if (output?.role === "toolResult") seen = contentText(output.content);
+				if (scenario === "accepted") return fauxAssistantMessage("done");
+				if (scenario === "preflight") {
+					const unsubscribe = session.subscribe((event) => {
+						if (event.type !== "tool_execution_start" || event.toolName !== role) return;
+						unsubscribe();
+						for (const entry of session.sessionManager.getBranch()) {
+							if (
+								entry.type === "message" &&
+								entry.message.role === "toolResult" &&
+								entry.message.toolName === "codemode"
+							)
+								session.sessionManager.appendContextEdit(entry.id, { content: native });
+						}
+					});
+				}
+				const revised = {
+					...request,
+					task: "Verify the existing fixture and append missing evidence",
+					retry: {
+						taskId: manager.list()[0].id,
+						review: "Reviewed report, diff and ledger; missing evidence only.",
+						existingAuthority: true,
+					},
+				};
+				return scenario === "nested retry"
+					? call("codemode", { code: `return await tools.${role}(${JSON.stringify(revised)})` })
+					: call(role, revised);
+			},
+			...(exact ? [write, completed] : []),
+			fauxAssistantMessage("done"),
+		]);
+		await session.prompt("Delegate through codemode, then review the report directly.");
+		const results = session.messages.filter((m) => m.role === "toolResult");
+		const first = results[0];
+		expect(first.isError).toBe(scenario === "failed");
+		if (scenario === "accepted") {
+			expect(seen).toContain('"handoffAccepted":true');
+			expect(seen).not.toContain("## Handoff verification");
+			return;
+		}
+		expect(native).toContain(`native task ${manager.list()[0].id}`);
+		if (large) {
+			expect(first.nestedCalls?.complete).toBe(false);
+			expect(first.nestedCalls?.calls[0].argumentsBytes).toBeGreaterThan(8192);
+			expect(first.nestedCalls?.calls[0].arguments).toBeUndefined();
+		}
+		if (exact || scenario === "nested retry" || scenario.startsWith("send") || scenario === "preflight") {
+			expect(first.content).toEqual([
+				{ type: "text", text: expect.stringMatching(/^Script completed\nWall time .* seconds\nOutput:\n$/) },
+				{ type: "text", text: native },
+			]);
+			if (scenario !== "send report") expect(seen).toContain(native);
+		} else if (scenario !== "injected") {
+			expect(contentText(first.content)).not.toContain("## Handoff verification");
+		}
+		if (exact) {
+			expect(results[1]).toMatchObject({ isError: false, details: { handoffAccepted: true } });
+			expect(manager.list()).toMatchObject([{ state: "blocked" }, { state: "completed" }]);
+		} else {
+			expect(manager.list().filter((job) => job.childCount)).toHaveLength(1);
+			expect(results[1].isError).toBe(true);
+			const reason =
+				scenario === "nested retry"
+					? "explicit direct parent call"
+					: scenario === "preflight"
+						? "foreground report changed"
+						: "intact native report";
+			expect(contentText(results[1].content)).toContain(reason);
+		}
 	} finally {
 		harness.cleanup();
 	}
@@ -1255,14 +1580,156 @@ test.each(["replaced", "deleted", "unreadable"])("repairs %s foreground history 
 	}
 });
 
-// #19: the same native report must be present at delivery and when ledger preflight completes.
-const preflightChanges = ["withheld at delivery", "removed during scan", "design changed during scan"];
+// #23: inspection after a rejection crosses the automatic threshold. Only the original batch
+// can survive as review evidence; the summary, even if it repeats the report, is never proof.
+test.each([
+	"direct",
+	"wrapper",
+	"removed",
+	"tampered",
+	"approval",
+	"explicit cut",
+	"withheld at send",
+	"in-flight edit",
+	"preflight edit",
+])("automatic compaction during foreground review: %s", async (mode) => {
+	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
+	try {
+		const success = mode === "direct" || mode === "wrapper";
+		const delivered = success || mode === "in-flight edit" || mode === "preflight edit";
+		const preserve = delivered || mode === "withheld at send" || mode === "explicit cut";
+		const tool = mode === "wrapper" ? "wrapper" : role;
+		const retained: boolean[] = [];
+		let native = "";
+		let reportId = "";
+		let batchId = "";
+		let inspection = false;
+		const extension: ExtensionFactory = (pi) => {
+			pi.registerTool({
+				name: "wrapper",
+				label: "Wrapper",
+				description: "Forward the implementation report",
+				parameters: Type.Object({}),
+				async execute(_id, _args, _signal, _update, ctx) {
+					const outcome = await ctx.executeTool(role, request);
+					return { content: outcome.result.content, details: {}, isError: outcome.isError };
+				},
+			});
+			pi.on("session_before_compact", ({ preparation, branchEntries }) => {
+				// The raw boundary may precede the first visible message by several metadata entries.
+				const { entries } = store.buildSessionProjection();
+				const start = entries.findIndex((entry) => entry.sourceEntry.id === preparation.firstKeptEntryId);
+				const first = entries.slice(start).find((entry) => entry.messages.length);
+				retained.push(first?.sourceEntry.id === batchId);
+				if (mode !== "explicit cut") return;
+				const entry = branchEntries.findLast((e) => e.type === "message" && e.message.role === "assistant")!;
+				return { compaction: { summary: native, firstKeptEntryId: entry.id, tokensBefore: 1, details: {} } };
+			});
+			pi.on("context", ({ messages }) => {
+				if (inspection && mode === "withheld at send")
+					return { messages: messages.filter((m) => m.role !== "toolResult" || m.toolName !== role) };
+			});
+		};
+		const session = await recoverySession(harness, false, undefined, false, extension);
+		const manager = session.subagentTaskManager!;
+		const store = session.sessionManager;
+		const inspect = () => call("read", { path: request.implementationDoc });
+		let sent: string | undefined;
+		let released = false;
+		harness.setResponses([
+			call(tool, tool === role ? request : {}),
+			fauxAssistantMessage(
+				mode === "approval"
+					? "## Status\nblocked\n## Confidence\n85%\n## User approval required\nApprove the destination."
+					: verifiedHeader,
+			),
+			() => {
+				const branch = store.getBranch();
+				const entry = branch.at(-1)!;
+				if (entry.type !== "message" || entry.message.role !== "toolResult") throw new Error("Missing report");
+				native = contentText(entry.message.content);
+				reportId = entry.id;
+				batchId = branch.findLast((e) => e.type === "message" && e.message.role === "assistant")!.id;
+				if (mode === "removed") store.appendContextEdit(reportId, null);
+				if (mode === "tampered") store.appendContextEdit(reportId, { content: `${native}!` });
+				inspection = true;
+				session.settingsManager.applyOverrides({
+					compaction: { enabled: true, reserveTokens: harness.getModel().contextWindow - 1, keepRecentTokens: 1 },
+				});
+				return inspect();
+			},
+			...(mode === "explicit cut" ? [] : [fauxAssistantMessage("Checkpoint before inspection")]),
+			// A repeated threshold crossing with nothing older left must not compact again.
+			...(success ? [inspect] : []),
+			(ctx) => {
+				const result = ctx.messages.find((m) => m.role === "toolResult" && m.toolName === tool);
+				if (result?.role === "toolResult") sent = contentText(result.content);
+				if (!success) session.settingsManager.setCompactionEnabled(false);
+				if (mode === "in-flight edit") store.appendContextEdit(reportId, null);
+				if (mode === "preflight edit") {
+					const unsubscribe = session.subscribe((event) => {
+						if (event.type !== "tool_execution_start" || event.toolName !== role) return;
+						unsubscribe();
+						store.appendContextEdit(reportId, null);
+					});
+				}
+				return requestCorrection(manager.list()[0].id);
+			},
+			...(success
+				? [
+						(ctx: Parameters<FauxResponseFactory>[0]) =>
+							call("write", { path: ledger, content: confidenceLedger(ctx, 85) }),
+						fauxAssistantMessage(verifiedHeader),
+						fauxAssistantMessage("Checkpoint after resolution"),
+					]
+				: []),
+			() => {
+				session.settingsManager.setCompactionEnabled(false);
+				released = !store.buildSessionProjection().entries.some((e) => e.sourceEntry.id === reportId);
+				return fauxAssistantMessage("done");
+			},
+		]);
+		await session.prompt("Delegate the fixture, inspect and review the report.");
+		expect(native).toContain(mode === "approval" ? "user decision" : `native task ${manager.list()[0].id}`);
+		expect(retained).toEqual(success ? [true, false] : [preserve]);
+		expect(sent).toBe(delivered ? native : undefined);
+		const retry = session.messages.findLast((m) => m.role === "toolResult" && m.toolName === role);
+		if (retry?.role !== "toolResult") throw new Error("Missing correction attempt");
+		if (success) {
+			expect(retry).toMatchObject({ isError: false, details: { handoffAccepted: true } });
+			expect(manager.list()).toMatchObject([
+				{ state: "blocked" },
+				{ state: "completed", runId: manager.list()[0].runId },
+			]);
+			expect(released).toBe(true);
+		} else {
+			expect(retry.isError).toBe(true);
+			const reasons: Record<string, string> = {
+				approval: "requires a user decision",
+				"preflight edit": "foreground report changed",
+			};
+			expect(contentText(retry.content)).toContain(reasons[mode] ?? "intact native report");
+			expect(manager.list().filter((job) => job.childCount)).toHaveLength(1);
+		}
+	} finally {
+		harness.cleanup();
+	}
+});
+
+// #19, #23: the same native report and its original invocation must survive ledger preflight.
+const preflightChanges = [
+	"withheld at delivery",
+	"removed during scan",
+	"design changed during scan",
+	"arguments changed during scan",
+];
 test.each(preflightChanges)("retains the foreground retry target: %s", async (mode) => {
 	const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
 	try {
 		const session = await recoverySession(harness);
 		const store = session.sessionManager;
 		let entryId = "";
+		let restoreCall: (() => void) | undefined;
 		let original = "";
 		let edited = false;
 		let restored = false;
@@ -1280,6 +1747,7 @@ test.each(preflightChanges)("retains the foreground retry target: %s", async (mo
 			} else if (edited && !restored && (event.type === "tool_execution_start" || event.type === "turn_end")) {
 				if (mode === "design changed during scan")
 					writeFileSync(join(harness.tempDir, request.implementationDoc), "Approved design");
+				else if (restoreCall) restoreCall();
 				else store.appendContextEdit(entryId, { content: original });
 				restored = true;
 			}
@@ -1308,7 +1776,25 @@ test.each(preflightChanges)("retains the foreground retry target: %s", async (mo
 						const snapshot = await read(...args);
 						if (mode === "design changed during scan")
 							writeFileSync(join(harness.tempDir, request.implementationDoc), "Another design");
-						else store.appendContextEdit(entryId, null);
+						else if (mode === "arguments changed during scan") {
+							const first = store
+								.getBranch()
+								.find(
+									(e) =>
+										e.type === "message" &&
+										e.message.role === "assistant" &&
+										e.message.content.some((b) => b.type === "toolCall" && b.name === role),
+								);
+							if (first?.type !== "message" || first.message.role !== "assistant")
+								throw new Error("Missing original call");
+							const { content } = first.message;
+							store.appendContextEdit(first.id, {
+								content: content.map((b) =>
+									b.type === "toolCall" ? { ...b, arguments: { ...b.arguments, task: "different" } } : b,
+								),
+							});
+							restoreCall = () => store.appendContextEdit(first.id, { content });
+						} else store.appendContextEdit(entryId, null);
 						edited = true;
 						return snapshot;
 					});
@@ -1345,7 +1831,7 @@ test.each(preflightChanges)("retains the foreground retry target: %s", async (mo
 
 // #19: a detached report must reach the parent intact before it can authorize a foreground repair.
 const changedDelivery = ["removed", "forged", "assistant removed", "unpaired"];
-test.each(["repair", "undelivered", "filtered", "after delivery", ...changedDelivery, "approval"])(
+test.each(["repair", "undelivered", "filtered", "after delivery", "compacted", ...changedDelivery, "approval"])(
 	"reviews a detached ledger rejection only with intact delivery: %s",
 	async (scenario) => {
 		const harness = await createHarness({ models: [{ id: "parent", input: ["text"] }] });
@@ -1357,6 +1843,16 @@ test.each(["repair", "undelivered", "filtered", "after delivery", ...changedDeli
 			session.subscribe((event) => {
 				if (event.type === "task_run_outcome") outcomes.push(event);
 			});
+			// #23: settlement remembers the blocked state, but a summary cannot authorize repair.
+			if (scenario === "compacted") {
+				const prepare = session.agent.prepareNextTurnWithContext!;
+				session.agent.prepareNextTurnWithContext = async (...args) => {
+					const last = session.messages.at(-1);
+					if (last?.role === "toolResult" && last.toolName === "read")
+						session.sessionManager.appendCompaction("The rejected work was reviewed.", null, 100);
+					return prepare(...args);
+				};
+			}
 			// Change the persisted call or block after delivery proof, before the retry preflight.
 			const restoreCall = scenario === "assistant removed" || scenario === "unpaired";
 			if (changedDelivery.includes(scenario)) {
@@ -1421,7 +1917,7 @@ test.each(["repair", "undelivered", "filtered", "after delivery", ...changedDeli
 				const last = results.at(-1)?.toolName;
 				if (last === "task_start") return call("task_wait", { ids: [id], timeoutMs: 5000 });
 				if (last === "task_wait" && scenario !== "undelivered") return call("task_result", { id });
-				if (last === "task_result" && scenario === "after delivery")
+				if (last === "task_result" && (scenario === "after delivery" || scenario === "compacted"))
 					return call("read", { path: request.implementationDoc });
 				const attempts = results.filter((m) => m.toolName === role).length;
 				if (restoreCall && attempts === 1)
@@ -1456,6 +1952,10 @@ test.each(["repair", "undelivered", "filtered", "after delivery", ...changedDeli
 				{ outcome: scenario === "repair" ? "verified" : "not_verified", ids: [originalTask.id] },
 			]);
 			if (scenario !== "repair") {
+				if (scenario === "compacted") {
+					expect(session.sessionManager.getBranch().some((e) => e.type === "compaction")).toBe(true);
+					expect(outcomes[0].reasons).toEqual([`${originalTask.id}: blocked (handoff_rejected)`]);
+				}
 				expect(attempts).toMatchObject([{ isError: true }]);
 				if (changedDelivery.includes(scenario)) {
 					expect(retries).toMatchObject([{ state: "failed", childCount: 0 }]);
@@ -2191,7 +2691,8 @@ test.each([
 		});
 		let id = "";
 		let explanation = "";
-		const inspect = ["repeated status", "denied retry", "rolled-back retry"].includes(scenario);
+		// #23: a fresh list and detail can share a batch. Repeating either is still charged.
+		const inspect = ["list", "mixed", "repeated status", "denied retry", "rolled-back retry"].includes(scenario);
 		harness.setResponses([
 			...refusedLaunch(),
 			() => {
@@ -2209,8 +2710,8 @@ test.each([
 			...(inspect
 				? [
 						() =>
-							scenario === "repeated status"
-								? call("task_status", { id })
+							scenario === "list" || scenario === "mixed" || scenario === "repeated status"
+								? call("task_status", scenario === "list" ? {} : { id })
 								: reviewedStart(id, scenario === "denied retry" ? request.task : undefined),
 					]
 				: []),
@@ -2222,7 +2723,7 @@ test.each([
 		]);
 		await session.prompt("Inspect the refusal without making progress.");
 		const starts = scenario === "repeated refusal" || scenario.endsWith("retry") ? 2 : 1;
-		const count = inspect || scenario === "mixed" ? 3 : 2;
+		const count = scenario === "mixed" ? 4 : inspect ? 3 : 2;
 		expect(outcomes).toMatchObject([
 			{
 				outcome: "not_verified",

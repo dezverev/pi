@@ -337,14 +337,14 @@ test("does not acknowledge the last retrieval after the guard stops", async () =
 	expect(run.acknowledge).not.toHaveBeenCalled();
 });
 
-// #22: retained issues from previous prompts are informative but cannot extend polling.
+// #22, #23: a wait and an inspection are distinct; a prior issue cannot excuse a repeated inspection.
 test("does not grant a prior run's diagnostic exception", async () => {
 	const run = await deliverySession("omit");
 	await run.prompt();
 	const id = run.id();
-	await run.followUp(call("task_wait", { ids: [id] }), call("task_status", { id }));
+	await run.followUp(call("task_wait", { ids: [id] }), call("task_status", { id }), call("task_status", { id }));
 	expect(run.manager.status(id)?.deliveryIssue).toBe("proof_mismatch");
-	expect(run.outcomes.at(-1)).toMatchObject({ guardStop: { operationCount: 2 } });
+	expect(run.outcomes.at(-1)).toMatchObject({ guardStop: { operationCount: 3 } });
 });
 
 // #22: real independent work resets ordinary polls but cannot refill the recovery budget.

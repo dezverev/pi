@@ -139,6 +139,19 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 	})();
 	// Keep host capabilities out of JSON, console output, store writes and user toJSON methods.
 	const opaqueReturns = new WeakMap();
+	// #23: identity stays in this closure. Check data properties before serialization so even
+	// an own getter or toJSON that reconstructs the original JSON cannot attest a changed record.
+	const recordReturns = new WeakMap();
+	function unchangedRecord(value) {
+		const original = recordReturns.get(value);
+		if (!original || Object.getPrototypeOf(value) !== Object.prototype) return false;
+		const keys = Object.keys(original);
+		if (Reflect.ownKeys(value).length !== keys.length) return false;
+		return keys.every((key) => {
+			const d = Object.getOwnPropertyDescriptor(value, key);
+			return d && d.enumerable && d.writable && d.configurable && Object.is(d.value, original[key]);
+		});
+	}
 	const stringify = JSON.stringify;
 	const parse = JSON.parse;
 	const promiseThen = Promise.prototype.then;
@@ -151,10 +164,10 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 	// Thrown by exit() to unwind the script after it already reported success.
 	const EXIT = Object.freeze({});
 
-	function done(ok, payload, writes, opaque) {
+	function done(ok, payload, writes, opaque, returnedRecord) {
 		if (finished) return;
 		finished = true;
-		bridge("done", ok, payload, writes, opaque);
+		bridge("done", ok, payload, writes, opaque, returnedRecord);
 	}
 
 	function serialize(value) {
@@ -460,7 +473,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 	Object.defineProperty(globalThis, "exit", { value: exit, enumerable: true });
 
 	return {
-		settle(id, ok, payload, propertiesJson, opaqueReturnField) {
+		settle(id, ok, payload, propertiesJson, opaqueReturnField, trackRecordReturn) {
 			const entry = pending.get(id);
 			if (!entry) return;
 			pending.delete(id);
@@ -487,6 +500,8 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 				const handle = Object.freeze({});
 				opaqueReturns.set(handle, value[opaqueReturnField]);
 				value[opaqueReturnField] = handle;
+			} else if (trackRecordReturn && value && typeof value === "object" && !Array.isArray(value)) {
+				recordReturns.set(value, parse(payload));
 			}
 			entry.resolve(value);
 		},
@@ -502,6 +517,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 				promise,
 				(value) => {
 					const opaque = opaqueReturns.get(value);
+					const returnedRecord = unchangedRecord(value);
 					let json;
 					try {
 						json = serialize(opaque ?? value);
@@ -509,7 +525,7 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 						done(false, describeError(error));
 						return;
 					}
-					done(true, json, serializeWrites(), opaque !== undefined);
+					done(true, json, serializeWrites(), opaque !== undefined, returnedRecord);
 				},
 				(error) => {
 					done(false, describeError(error));

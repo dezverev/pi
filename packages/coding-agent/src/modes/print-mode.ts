@@ -6,9 +6,10 @@
  * - `pi --mode json "prompt"` - JSON event stream
  */
 
-import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+import { type AssistantMessage, type ImageContent, isContextOverflow } from "@earendil-works/pi-ai";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
+import { terminalGoalReviews } from "../core/subagents/goal.ts";
 import { isPrivateInput } from "../core/subagents/private-input.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
 import { toJsonEvent } from "./json-event.ts";
@@ -35,6 +36,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	const { mode, messages = [], initialMessage, initialImages } = options;
 	let exitCode = 0;
 	let session = runtimeHost.session;
+	let failure: "goal" | "length" | "overflow" | undefined;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
 	let disposing: Promise<void> | undefined;
@@ -113,9 +115,19 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
+		failure = undefined;
 		unsubscribe = session.subscribe((event) => {
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
+			} else if (event.type === "agent_end") {
+				// #23: recovery can omit the failed response before discovering there's nothing to compact.
+				// Keep only the outcome, not the response. A subsequent answer supersedes it.
+				const answer = event.messages.findLast((message) => message.role === "assistant");
+				if (answer?.stopReason === "length") failure = "length";
+				else if (answer && isContextOverflow(answer)) failure = "overflow";
+				else failure = undefined;
+			} else if (event.type === "message_end" && terminalGoalReviews.has(event.message)) {
+				failure = "goal";
 			}
 		});
 		unsubscribeBackpressure =
@@ -154,6 +166,19 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		if (mode === "text") {
 			const state = session.state;
 			const lastMessage = state.messages[state.messages.length - 1];
+
+			if (failure === "goal") {
+				console.error("Goal blocked or stalled, not verified. Check inputs and permissions before retrying.");
+				return 1;
+			}
+			if (failure === "length" && (lastMessage?.role !== "assistant" || lastMessage.stopReason !== "length")) {
+				console.error("Response was truncated and recovery failed. Try a smaller request.");
+				return 1;
+			}
+			if (failure === "overflow" && (lastMessage?.role !== "assistant" || lastMessage.stopReason !== "error")) {
+				console.error("Context overflow recovery failed. Reduce context or use a larger-context model.");
+				return 1;
+			}
 
 			if (lastMessage?.role === "assistant") {
 				const assistantMsg = lastMessage as AssistantMessage;

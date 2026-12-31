@@ -42,6 +42,9 @@ type GoalDecision =
 const MAX_UNCHANGED_ROUNDS = 2;
 export const goalCommand = /^\/goal(?:\s|$)/u;
 
+/** Only the original host notification can signal a terminal decision to print mode. */
+export const terminalGoalReviews = new WeakSet<object>();
+
 /** Snapshot the brief once so edits to the document cannot move the finish line. */
 export function readGoal(argument: string, cwd: string): string {
 	if (!argument.startsWith("@")) return argument;

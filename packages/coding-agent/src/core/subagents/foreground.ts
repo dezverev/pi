@@ -2,11 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import type { AfterToolCallContext, AgentToolCallOutcome, BeforeToolCallContext } from "@earendil-works/pi-agent-core";
+import type { ToolResultMessage } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { defineTool } from "../extensions/types.ts";
 import type { ModelRuntime } from "../model-runtime.ts";
+import { callDigest, type NestedImplementation, wrapperDigest } from "../request-provenance.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
 import type { ToolDef } from "../tools/index.ts";
 import type { ChildEnvironment } from "./child.ts";
@@ -84,6 +86,26 @@ function selection(services: ForegroundServices, role: SubagentName, cwd: string
 	return { model, thinking, key };
 }
 
+interface WrapperIssue {
+	parentId: string;
+	batchDigest: string;
+	callId: string;
+	inputDigest: string;
+	receipt: NestedImplementation;
+	structured?: unknown;
+}
+
+interface ForwardedImplementation extends WrapperIssue {
+	sha256: string;
+	filtered: WeakRef<object>;
+	scriptContent?: WeakRef<object>;
+}
+
+function reportHash(content: ToolResultMessage["content"] = []) {
+	if (content.length === 1 && content[0].type === "text")
+		return createHash("sha256").update(content[0].text).digest("hex");
+}
+
 /** One per managed root runtime. Use the validated argument object's identity to carry
  * the actual issuing message across async hooks, including nested and goal calls. */
 export class ForegroundDispatch {
@@ -96,6 +118,13 @@ export class ForegroundDispatch {
 		runtime: ModelRuntime;
 		current(): { manager?: SubagentTaskManager; nativeCallable: Set<string> };
 	};
+	// #23: only the issuing assistant and its real outer execution can bind a nested rejection.
+	private readonly forwarded = new WeakMap<Assistant, ForwardedImplementation>();
+	private readonly wrappers = new WeakMap<
+		object,
+		ForwardedImplementation & { assistantEntryId: string; block: number; contentDigest: string }
+	>();
+	private readonly persisted = new WeakMap<ToolResultMessage, (entryId: string) => void>();
 	private readonly calls = new WeakMap<
 		object,
 		{
@@ -104,6 +133,7 @@ export class ForegroundDispatch {
 			assistant?: Assistant;
 			callId: string;
 			customIssue?: () => CustomIssue;
+			wrapper?: WrapperIssue;
 		}
 	>();
 	private runId: string = randomUUID();
@@ -123,19 +153,20 @@ export class ForegroundDispatch {
 		this.goalId = goal ? this.runId : undefined;
 	}
 
-	issue({ assistantMessage, toolCall, args }: BeforeToolCallContext): void {
+	issue({ assistantMessage, toolCall, args }: BeforeToolCallContext, parentId?: string): void {
 		const research = toolCall.name === "sidetask";
 		if ((!research && !this.services.specialistName(toolCall.name)) || !args || typeof args !== "object") return;
 		if (
 			toolCall.name === "implementationsubagent" &&
 			"retry" in args &&
-			!assistantMessage.content.some(
-				(block) =>
-					block.type === "toolCall" &&
-					block.name === toolCall.name &&
-					block.id === toolCall.id &&
-					isDeepStrictEqual(block.arguments, args),
-			)
+			(parentId !== undefined ||
+				!assistantMessage.content.some(
+					(block) =>
+						block.type === "toolCall" &&
+						block.name === toolCall.name &&
+						block.id === toolCall.id &&
+						isDeepStrictEqual(block.arguments, args),
+				))
 		)
 			throw new Error("Reviewed retry requires an explicit direct parent call");
 		const turnId = this.turn(assistantMessage);
@@ -144,7 +175,129 @@ export class ForegroundDispatch {
 			callId: toolCall.id,
 			assistant: research ? assistantMessage : undefined,
 			digest: createHash("sha256").update(JSON.stringify(args)).digest("hex"),
+			wrapper:
+				parentId !== undefined && toolCall.name === "implementationsubagent"
+					? {
+							parentId,
+							batchDigest: callDigest(assistantMessage.content.filter((b) => b.type === "toolCall")),
+							callId: toolCall.id,
+							inputDigest: callDigest([args]),
+							receipt: {},
+						}
+					: undefined,
 		});
+	}
+
+	returnedImplementation(context: AfterToolCallContext, content: ToolResultMessage["content"]) {
+		const { assistantMessage, toolCall, args } = context;
+		if (!args || typeof args !== "object") return;
+		const wrapper = this.calls.get(args)?.wrapper;
+		if (!wrapper || wrapper.callId !== toolCall.id || callDigest([args]) !== wrapper.inputDigest) return;
+		const sha256 = reportHash(content);
+		if (sha256 && sha256 === wrapper.receipt.responseSha256)
+			this.forwarded.set(assistantMessage, { ...wrapper, sha256, filtered: new WeakRef(content) });
+	}
+
+	// #23: the trusted sandbox attested the returned record's identity. Only offer the actual
+	// post-filter report, never an earlier copy, and never put report text in script memory.
+	forwardImplementation(
+		assistant: Assistant,
+		parentId: string,
+		{ result, toolCall, isError }: AgentToolCallOutcome,
+		value: unknown,
+		header: string,
+		budget: number,
+	) {
+		const issue = this.forwarded.get(assistant);
+		if (
+			!issue ||
+			issue.parentId !== parentId ||
+			issue.scriptContent ||
+			isError ||
+			toolCall.name !== "implementationsubagent" ||
+			toolCall.id !== issue.callId ||
+			callDigest([toolCall.arguments]) !== issue.inputDigest ||
+			result.content !== issue.filtered.deref() ||
+			!issue.structured ||
+			!isDeepStrictEqual(result.structuredContent, issue.structured) ||
+			JSON.stringify(value) !== JSON.stringify(issue.structured)
+		)
+			return;
+		const block = result.content[0];
+		if (result.content.length !== 1 || block?.type !== "text") return;
+		const text = block.text;
+		if (text.length > budget || createHash("sha256").update(text).digest("hex") !== issue.sha256) return;
+		const content = [header, text].map((part) => ({ type: "text" as const, text: part }));
+		issue.scriptContent = new WeakRef(content);
+		return content;
+	}
+
+	// Agent-core's outer after-hook, before result interception. A hook cannot manufacture forwarding.
+	captureWrapper(context: AfterToolCallContext, assistantEntryId?: string) {
+		const { assistantMessage, toolCall, args, result, isError } = context;
+		const issue = this.forwarded.get(assistantMessage);
+		if (!issue || issue.parentId !== toolCall.id) return;
+		this.forwarded.delete(assistantMessage);
+		const calls = assistantMessage.content.filter((b) => b.type === "toolCall");
+		const script = toolCall.name === "codemode";
+		if (
+			!assistantEntryId ||
+			isError ||
+			(script && (!issue.scriptContent || issue.scriptContent.deref() !== result.content)) ||
+			!isDeepStrictEqual(
+				calls.find((call) => call.id === issue.parentId),
+				toolCall,
+			) ||
+			!isDeepStrictEqual(toolCall.arguments, args) ||
+			callDigest(calls) !== issue.batchDigest ||
+			reportHash(script ? result.content.slice(1) : result.content) !== issue.sha256
+		)
+			return;
+		this.wrappers.set(result.content, {
+			...issue,
+			assistantEntryId,
+			block: script ? 1 : 0,
+			contentDigest: callDigest(result.content),
+		});
+	}
+
+	// Match the host recorder before message events. Neither replayed nestedCalls nor text alone is proof.
+	bindWrapper(message: ToolResultMessage, omittedInputDigest?: string) {
+		const wrapper = this.wrappers.get(message.content);
+		if (!wrapper || message.toolCallId !== wrapper.parentId) return;
+		this.wrappers.delete(message.content);
+		const { nestedCalls, toolName, toolCallId } = message;
+		if (!nestedCalls || message.isError || callDigest(message.content) !== wrapper.contentDigest) return;
+		const matches = nestedCalls.calls.filter((call) => call.id === wrapper.callId);
+		if (
+			matches.length !== 1 ||
+			matches[0].name !== "implementationsubagent" ||
+			matches[0].status !== "ok" ||
+			(wrapper.block === 1 && nestedCalls.calls.length !== 1) ||
+			(nestedCalls.complete && matches[0].arguments ? callDigest([matches[0].arguments]) : omittedInputDigest) !==
+				wrapper.inputDigest
+		)
+			return;
+		const { receipt, sha256, assistantEntryId, batchDigest, block } = wrapper;
+		const nestedDigest = wrapperDigest(message);
+		if (!nestedDigest) return;
+		this.persisted.set(message, (entryId) => {
+			receipt.delivery = {
+				entryId,
+				assistantEntryId,
+				batchDigest,
+				toolName,
+				toolCallId,
+				block,
+				nestedDigest,
+				sha256,
+			};
+		});
+	}
+
+	persistWrapper(message: ToolResultMessage, entryId: string) {
+		this.persisted.get(message)?.(entryId);
+		this.persisted.delete(message);
 	}
 
 	// Do not make the argument object executable until all tool_call handlers have allowed it.
@@ -335,10 +488,13 @@ export class ForegroundDispatch {
 				);
 				const { completion } = manager.foreground({
 					...request,
+					nestedImplementation: issue?.wrapper?.receipt,
 					signal,
 					execute: (context, token) => execute(context, token, ctx, onUpdate),
 				});
 				const result = await completion;
+				if (issue?.wrapper?.receipt.responseSha256)
+					issue.wrapper.structured = structuredClone(result.value.structuredContent);
 				if (result.reason === "accounting_incomplete" && !result.value.isError)
 					throw new Error("accounting incomplete");
 				return result.value;

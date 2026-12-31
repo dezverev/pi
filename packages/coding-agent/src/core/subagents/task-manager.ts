@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { DeliveryFailure, DeliveryWatch, TaskDelivery } from "../request-provenance.ts";
+import type { AssistantMessage } from "@earendil-works/pi-ai/compat";
+import {
+	callDigest,
+	type DeliveryFailure,
+	type DeliveryWatch,
+	type ForegroundReview,
+	type NestedImplementation,
+	projectedForegroundReport,
+	type TaskDelivery,
+} from "../request-provenance.ts";
 import type { ResponseStop } from "../response-watchdog.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import type { UsageTotals } from "../usage-totals.ts";
@@ -279,7 +288,7 @@ interface ImplementationReview {
 }
 
 type ReviewedHandoff = ImplementationReview &
-	({ detached: false; callId: string } | { detached: true; delivery?: TaskDelivery });
+	(({ detached: false } & ForegroundReview) | { detached: true; delivery?: TaskDelivery });
 
 export interface TaskContext {
 	readonly id: string;
@@ -353,6 +362,7 @@ export interface TaskRequest<T> extends TaskIdentity {
 	revocationSignal?: AbortSignal;
 	/** Private native request identity used only for managed reviewed-retry admission. */
 	implementation?: ManagedImplementationRequest;
+	nestedImplementation?: NestedImplementation;
 	/** Resolve ambiguous worker defaults on admission when dispatch must wait. */
 	bindQueuedProfile?(signal: AbortSignal): Promise<{ model: string; thinking: string }>;
 	/** Compare the frozen binding with current permissions/profile; throw on drift. */
@@ -372,6 +382,7 @@ interface Live {
 	binding?: Promise<void>;
 	lease?: ImplementationLease;
 	implementation?: ManagedImplementationRequest;
+	nestedImplementation?: NestedImplementation;
 	rejection?: ImplementationReview;
 	reviewedRequirements?: readonly string[];
 	approvalRequired?: boolean;
@@ -798,6 +809,8 @@ export class SubagentTaskManager {
 		if (job.approvalRequired) this.approvalTask = status.id;
 		// Routine failures stay failed in history. Delivery and writer cleanup are enforced separately.
 		if (!eligible && !job.approvalRequired && !status.reportLost && !splitFailure) return;
+		// #23: only a reviewable native rejection can authorize forwarding a script return.
+		if (eligible && job.nestedImplementation) job.nestedImplementation.responseSha256 = eligible.responseSha256;
 		this.rejectedTasks.set(status.runId, {
 			taskId: status.id,
 			splitFailure,
@@ -813,7 +826,7 @@ export class SubagentTaskManager {
 							...eligible,
 							...(status.detached
 								? { detached: true as const }
-								: { detached: false as const, callId: status.callId }),
+								: { detached: false as const, callId: status.callId, nested: job.nestedImplementation }),
 							visible: false,
 						}
 					: undefined,
@@ -829,6 +842,37 @@ export class SubagentTaskManager {
 		rejection.review.visible = true;
 	}
 
+	// #23: pin only the original direct batch, never a later copy with the same call ID.
+	persistForegroundImplementation(
+		runId: string,
+		callId: string,
+		entryId: string,
+		assistantEntryId: string,
+		assistant: AssistantMessage,
+	): void {
+		const review = this.rejectedTasks.get(runId)?.review;
+		if (!review || review.detached || review.nested || review.direct || review.callId !== callId) return;
+		review.direct = {
+			entryId,
+			assistantEntryId,
+			batchDigest: callDigest(assistant.content.filter((block) => block.type === "toolCall")),
+		};
+	}
+
+	/** #23: retention is not visibility. The next request must still prove the native result. */
+	foregroundReviewStart(runId: string, projection: SessionProjection): number {
+		const review = this.rejectedTasks.get(runId)?.review;
+		if (!review || review.detached) return -1;
+		const target = projectedForegroundReport(projection, review)?.target;
+		if (!target) return -1;
+		const original = (id: string) =>
+			projection.entries.findIndex(
+				({ sourceEntry, messages }) =>
+					sourceEntry.id === id && sourceEntry.type === "message" && sourceEntry.message === messages[0],
+			);
+		return original(target.entryId) < 0 ? -1 : original(target.assistantEntryId);
+	}
+
 	/** A persisted report alone cannot establish that the parent saw it after context hooks. */
 	watchImplementationReview(
 		runId: string,
@@ -840,35 +884,21 @@ export class SubagentTaskManager {
 		review.visible = false;
 		// Only task_result delivery can re-establish visibility for a detached worker.
 		if (review.detached) return delivery;
-		const entry = projection.entries.findLast(
-			({ messages: [message] }) =>
-				message?.role === "toolResult" &&
-				message.toolName === implementation &&
-				message.toolCallId === review.callId,
-		);
-		const message = entry?.messages[0];
-		if (
-			!entry ||
-			message?.role !== "toolResult" ||
-			message.isError ||
-			message.content.length !== 1 ||
-			message.content[0].type !== "text"
-		)
-			return delivery;
-		const entryId = entry.sourceEntry.id;
+		const target = projectedForegroundReport(projection, review)?.target;
+		if (!target) return delivery;
 		// A replacement projected before this request must not authorize a later restoration.
 		const { responseSha256 } = review;
 		return {
-			targets: [...(delivery?.targets ?? []), { entryId, toolCallId: review.callId, block: 0 }],
-			observe(proofs, successful, stalled, failure) {
-				delivery?.observe(proofs, successful, stalled, failure);
+			targets: [...(delivery?.targets ?? []), target],
+			observe(proofs, successful, retryCandidate, failure) {
+				delivery?.observe(proofs, successful, retryCandidate, failure);
 				review.visible =
 					successful &&
 					proofs.some(
 						(proof) =>
-							proof.entryId === entryId &&
-							proof.toolCallId === review.callId &&
-							proof.block === 0 &&
+							proof.entryId === target.entryId &&
+							proof.toolCallId === target.toolCallId &&
+							proof.block === target.block &&
 							proof.sha256 === responseSha256,
 					);
 			},
@@ -1065,6 +1095,7 @@ export class SubagentTaskManager {
 			controller: new AbortController(),
 			bindQueuedProfile: request.bindQueuedProfile,
 			implementation: role === implementation ? request.implementation : undefined,
+			nestedImplementation: request.nestedImplementation,
 			expires: 0,
 			start: () =>
 				this.scope(job, id, async (context) => {

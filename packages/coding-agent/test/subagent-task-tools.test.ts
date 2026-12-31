@@ -198,7 +198,7 @@ describe("generation task controls", () => {
 			(signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve("stopped"))),
 		);
 		const { id } = (await invoke("task_start", start)).commit();
-		const sibling = (await invoke("task_start", start)).commit().id;
+		const sibling = (await invoke("task_start", { ...start, request: { question: "sibling" } })).commit().id;
 		const changed = prepare("task_cancel", { id });
 		changed.args.id = sibling;
 		await expect(changed.execute()).rejects.toThrow(/changed/);
@@ -212,7 +212,7 @@ describe("generation task controls", () => {
 		hooks.authorize = async () => {
 			throw new Error("veto");
 		};
-		const failed = (await invoke("task_start", start)).commit().id;
+		const failed = (await invoke("task_start", { ...start, request: { question: "denied" } })).commit().id;
 		await invoke("task_wait", { ids: [failed] });
 		const report = await invoke("task_result", { id: failed });
 		expect(report.result.isError).toBeFalsy();
@@ -325,7 +325,7 @@ describe("generation task controls", () => {
 		denied.add("task_result");
 		await expect(deniedCall.execute()).rejects.toThrow(/denied/);
 		denied.clear();
-		const pending = await invoke("task_start", { ...start, required: false });
+		const pending = await invoke("task_start", { ...start, request: { question: "pending" }, required: false });
 		const stale = prepare("task_cancel", { id: pending.data.id });
 		nextRun();
 		await expect(stale.execute()).rejects.toThrow(/denied/);
@@ -358,38 +358,50 @@ describe("generation task controls", () => {
 		expect(worker).not.toHaveBeenCalled();
 	});
 
-	// #19: a committed sibling still counts for duplicate detection when the batch earns no progress.
-	it.each(["task_status", "task_start"] as const)(
-		"remembers a launch beside a status or rolled-back start: %s",
-		(name) => {
-			const { tools } = fixture();
-			tools.beginRun("parent");
-			const operation = { name: "task_start" as const, callId: "a", outerId: "a", ids: ["first"] };
-			const batch = {
-				disposition: "success" as const,
-				operations: [operation, { name, callId: "b", outerId: "b", ids: [] }],
-				truncated: false,
-				launched: ["first"],
-				requiredLaunchDigests: ["same request"],
-				deliveries: [],
-			};
-			expect(tools.poll(batch, false)).toBe("defer");
-			expect(tools.shouldPark).toBe(true);
-			const repeat = { ...operation, callId: "c", outerId: "c", ids: ["second"] };
-			expect(tools.poll({ ...batch, operations: [repeat], launched: ["second"] }, false)).toBe("stop");
-		},
-	);
-
-	it("bounds launches even across replacement and separates run limits from generation saturation", async () => {
-		const { invoke, nextRun, manager } = fixture();
-		for (let i = 0; i < 32; i++) (await invoke("task_start", start)).commit();
+	// #23: a duplicate is not a new ticket, even before the first commit or through a script.
+	it("binds duplicates to a live reservation and forgets rolled-back or prior-run launches", async () => {
+		const { tools, assistant, invoke, manager, worker, nextRun } = fixture();
+		const first = await invoke("task_start", { ...start, required: false });
+		const duplicate = await invoke("task_start", start);
+		expect(duplicate.data).toMatchObject({ id: first.data.id, state: "duplicate", required: false });
+		expect(duplicate.data.deliveryToken).toBeUndefined();
+		expect(duplicate.commit).toThrow(/receipt/);
+		tools.rollback(first.key);
+		const { id } = (await invoke("task_start", { ...start, required: false })).commit();
+		expect(id).not.toBe(first.data.id);
+		const script = {};
+		tools.open(script, assistant, "outer", true);
+		const nested = await invoke("task_start", start, script);
+		expect(tools.scriptValue(script, nested.id)).toMatchObject({ id, state: "duplicate", required: false });
+		const block = tools.exportToken(script, nested.data.deliveryToken)!;
+		expect(block.text).toContain(id);
+		expect(() => tools.commit(script, "outer", { content: [block] })).toThrow(/receipt/);
 		await manager.drain();
-		await expect(invoke("task_start", start)).rejects.toThrow(/limit/);
+		expect(worker).toHaveBeenCalledOnce();
+		expect(tools.hasRequirements).toBe(false);
+		expect(manager.status(id)?.acknowledged).toBe(false);
 		nextRun();
-		await expect(invoke("task_start", start)).rejects.toThrow(/retention/);
-		manager.acknowledge(manager.list()[0].id);
-		(await invoke("task_start", start)).commit();
+		expect((await invoke("task_start", start)).commit().id).not.toBe(id);
 		await manager.drain();
+		expect(worker).toHaveBeenCalledTimes(2);
+	});
+
+	// #23: a full inbox blocks new work until an acknowledged report can be evicted.
+	it("admits a 33rd launch in the same run only after retention capacity frees up", async () => {
+		const { invoke, manager, worker } = fixture();
+		for (let i = 0; i < 32; i++) {
+			(await invoke("task_start", { ...start, request: { question: `scan ${i}` } })).commit();
+		}
+		await manager.drain();
+		await expect(invoke("task_start", start)).rejects.toThrow(/retention/);
+		const first = manager.list()[0];
+		manager.acknowledge(first.id);
+		const replacement = await invoke("task_start", start);
+		replacement.commit();
+		await manager.drain();
+		expect(worker).toHaveBeenCalledTimes(33);
+		expect(manager.status(first.id)).toBeUndefined();
+		expect(manager.status(replacement.data.id)).toMatchObject({ runId: first.runId, state: "completed" });
 		expect((await invoke("task_status", {})).data.tasks).toHaveLength(32);
 	});
 });

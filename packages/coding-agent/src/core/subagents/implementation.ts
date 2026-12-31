@@ -7,7 +7,7 @@ import {
 	type SubagentDisplayDetails,
 } from "../../modes/interactive/components/subagent-tool-renderer.ts";
 import { defineTool } from "../extensions/types.ts";
-import { paired, projectedTaskResults } from "../request-provenance.ts";
+import { projectedForegroundReport, projectedTaskResults } from "../request-provenance.ts";
 import type { SessionProjection } from "../session-manager.ts";
 import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import type { ImplementationGuidance } from "../settings-schema.ts";
@@ -198,14 +198,7 @@ function reviewedReport(
 	projection: SessionProjection,
 	prior: NonNullable<TaskContext["reviewedHandoff"]>,
 ): string | undefined {
-	if (!prior.detached) {
-		const result = projection.messages.findLast(
-			(message) => message.role === "toolResult" && message.toolName === NAME && message.toolCallId === prior.callId,
-		);
-		if (result?.role !== "toolResult" || result.isError || result.content.length !== 1) return;
-		if (!paired(projection.messages).has(result)) return;
-		return result.content[0].type === "text" ? result.content[0].text : undefined;
-	}
+	if (!prior.detached) return projectedForegroundReport(projection, prior)?.text;
 	// Re-read only the proven native task_result block, not a status, task_start receipt or copied ID.
 	const { delivery } = prior;
 	if (!delivery) return;

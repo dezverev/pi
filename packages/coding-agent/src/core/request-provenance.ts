@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AfterToolCallContext, AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Message } from "@earendil-works/pi-ai/compat";
-import { isDiscardedIdleResponse } from "./response-watchdog.ts";
+import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai/compat";
+import { isDiscardedIdleResponse, responseStopFor } from "./response-watchdog.ts";
 import type { SessionProjection } from "./session-manager.ts";
 import { subagentName } from "./subagents/names.ts";
 
@@ -11,6 +11,8 @@ interface Position {
 }
 export interface OuterResultPosition extends Position {
 	readonly toolCallId: string;
+	/** #23: an exact foreground wrapper must retain the host's nested execution record. */
+	readonly nestedDigest?: string;
 }
 export interface ProvenText extends Position {
 	readonly origin: "user" | "assistant" | "toolResult" | "compactionSummary";
@@ -23,7 +25,7 @@ export interface DeliveryWatch {
 	observe(
 		proofs: readonly OuterProof[],
 		successful: boolean,
-		stalled?: AssistantMessage,
+		retryCandidate?: AssistantMessage,
 		failure?: DeliveryFailure,
 	): void;
 }
@@ -73,20 +75,61 @@ export function paired(messages: readonly AgentMessage[]): Map<AgentMessage, Ass
 	return results;
 }
 
-export interface TaskDelivery extends OuterProof {
+interface ProjectedResult extends OuterProof {
 	readonly batchDigest: string;
+	readonly assistantEntryId: string;
+	readonly toolName: string;
+}
+
+export interface TaskDelivery extends ProjectedResult {
 	readonly id: string;
 	readonly runId: string;
 	readonly callId: string;
-	readonly assistantEntryId: string;
-	readonly toolName: string;
+}
+
+export interface NestedImplementation {
+	responseSha256?: string;
+	delivery?: ProjectedResult & { readonly nestedDigest: string };
+}
+
+export interface ForegroundReview {
+	callId: string;
+	readonly responseSha256: string;
+	nested?: NestedImplementation;
+	direct?: Pick<ProjectedResult, "entryId" | "assistantEntryId" | "batchDigest">;
+}
+
+/** Validate the same pinned batch at send, automatic compaction and both retry preflights. */
+export function projectedForegroundReport(projection: SessionProjection, review: ForegroundReview) {
+	const target = review.nested
+		? review.nested.delivery
+		: review.direct && {
+				...review.direct,
+				toolName: "implementationsubagent",
+				toolCallId: review.callId,
+				block: 0,
+				sha256: review.responseSha256,
+			};
+	if (!target || target.sha256 !== review.responseSha256) return;
+	if (!review.nested) {
+		const message = projection.entries.find((e) => e.sourceEntry.id === target.entryId)?.messages[0];
+		if (message?.role !== "toolResult" || message.content.length !== 1) return;
+	}
+	const text = projectedTaskResults(projection)(target);
+	if (text !== undefined) return { target, text };
+}
+
+// #23: bind the whole native record (including its display omission flag), header and report.
+// Only the trusted recorder can establish this digest, before any transcript interception.
+export function wrapperDigest(message: ToolResultMessage) {
+	if (message.nestedCalls) return callDigest([message.nestedCalls, message.content]);
 }
 
 /** A proven result survives only with its original assistant, call pairing and exact block. */
 export function projectedTaskResults(projection: SessionProjection) {
 	const entries = new Map(projection.entries.map((entry) => [entry.sourceEntry.id, entry.messages[0]]));
 	const calls = paired(projection.messages);
-	return (delivery: TaskDelivery): string | undefined => {
+	return (delivery: ProjectedResult): string | undefined => {
 		const result = entries.get(delivery.entryId);
 		const assistant = entries.get(delivery.assistantEntryId);
 		if (
@@ -95,6 +138,7 @@ export function projectedTaskResults(projection: SessionProjection) {
 			result.isError ||
 			result.toolName !== delivery.toolName ||
 			result.toolCallId !== delivery.toolCallId ||
+			(delivery.nestedDigest !== undefined && wrapperDigest(result) !== delivery.nestedDigest) ||
 			calls.get(result) !== assistant ||
 			callDigest(assistant.content.filter((b) => b.type === "toolCall")) !== delivery.batchDigest
 		)
@@ -167,6 +211,7 @@ interface Origin {
 class ProjectionTrace {
 	private readonly origins = new WeakMap<object, Origin>();
 	private readonly results = new WeakMap<object, Origin | null>();
+	private readonly controls = new Map<string, Origin>();
 	private readonly input: WeakRef<AgentMessage[]>;
 	private output?: WeakRef<Message[]>;
 	private valid = true;
@@ -244,6 +289,7 @@ class ProjectionTrace {
 					message.toolName === "task_result" ||
 					(message.toolName === "codemode" &&
 						(target || message.nestedCalls?.calls.some((c) => c.name.startsWith("task_"))));
+				if (control && origin.tool) this.controls.set(origin.tool.id, origin);
 				this.results.set(
 					message.content,
 					control && origin.tool && !this.results.has(message.content) ? origin : null,
@@ -286,6 +332,25 @@ class ProjectionTrace {
 				if (receipt) {
 					if (contents.has(message.content)) return this.failed();
 					contents.add(message.content);
+				}
+				// An immutable redaction has neither original wrapper nor content. Skip
+				// this result without granting any origin, proof or history to its replacement.
+				if (!origin && receipt === undefined) {
+					const source = this.controls.get(message.toolCallId);
+					if (
+						source?.tool &&
+						source.tool.name === message.toolName &&
+						!seen.has(source) &&
+						message.content.every((block) => !source.positions?.has(block))
+					) {
+						pairs ??= paired(input);
+						const assistant = pairs.get(message);
+						if (!assistant || this.origins.get(assistant) !== source.tool.assistant || output[i] !== message)
+							return this.failed();
+						seen.add(source);
+						i++;
+						continue;
+					}
 				}
 				if (!origin && receipt) {
 					const tool = receipt.tool;
@@ -344,7 +409,9 @@ class ProjectionTrace {
 			if (message.role !== (role === "compactionSummary" ? "user" : role)) return;
 			if (message.role === "toolResult") {
 				const call = pairs.get(message);
+				const nestedDigest = this.targets.get(entryId)?.nestedDigest;
 				if (
+					(nestedDigest !== undefined && wrapperDigest(message) !== nestedDigest) ||
 					!call ||
 					!origin.tool ||
 					this.origins.get(call) !== origin.tool.assistant ||
@@ -413,6 +480,13 @@ function prefixDigest(history: readonly ProvenText[], length: number) {
 	return hash.digest("hex");
 }
 
+// #23: only AgentSession can select the exact failed response for immediate retry.
+// Retaining a candidate until that decision does not acknowledge it or initiate a retry.
+function canRetryDelivery(message: AssistantMessage) {
+	if (responseStopFor(message)) return isDiscardedIdleResponse(message);
+	return message.stopReason === "error" || message.stopReason === "length";
+}
+
 /** One lookup cutoff; separately captured evidence lives only as long as its caller. */
 export class RequestProvenance {
 	private readonly history: boolean;
@@ -456,11 +530,11 @@ export class RequestProvenance {
 	begin(projection: SessionProjection, native?: NativeResultOrigins, delivery?: DeliveryWatch) {
 		this.clearCutoff();
 		// A reviewed foreground rejection also needs a send proof in a foreground-only session.
-		// Retained and required IDs, recent rereads, a new batch and one foreground review.
-		if (delivery) this.targets = delivery.targets.slice(0, 32 + 32 + 64 + 32 + 1);
+		// #23: required proofs can outlive retained tasks. Never truncate newer receipts behind them.
+		const targets = delivery?.targets ?? this.targets;
 		// The first required launch needs an audited issuer before there are results to watch.
 		if (this.history || this.background || delivery)
-			this.active = new ProjectionTrace(projection, this.history, this.targets, native, delivery);
+			this.active = new ProjectionTrace(projection, this.history, targets, native, delivery);
 		this.targets = [];
 	}
 	transform(messages: AgentMessage[]) {
@@ -506,7 +580,7 @@ export class RequestProvenance {
 				trace.delivery?.observe(
 					this.snapshot.proofs,
 					successful,
-					isDiscardedIdleResponse(message) ? message : undefined,
+					canRetryDelivery(message) ? message : undefined,
 					successful ? undefined : "response_unsuccessful",
 				);
 				if (!successful) return this.clearCutoff();
