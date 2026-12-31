@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[Reliable implementation handoffs](https://github.com/dezverev/pi/blob/v1.13.5/packages/coding-agent/docs/subagents.md#model-calls-and-required-results):** An intact background report no longer blocks the next implementation when a context hook copies its wrapper.
+- **[Same-turn recovery](https://github.com/dezverev/pi/blob/v1.13.5/packages/coding-agent/docs/subagents.md#model-calls-and-required-results):** The parent can retry delivery of an accepted handoff without another user prompt or rerunning the worker.
+- **[Clearer diagnostics](https://github.com/dezverev/pi/blob/v1.13.5/packages/coding-agent/docs/subagents.md#model-calls-and-required-results):** Task status explains why a report remains unacknowledged and how to recover.
+
 ### Fixed
 
 - Fixed detached implementation reports staying locked when a context hook copied the result wrapper. The parent can recover a failed delivery in the same run, and task status explains why a report remains unacknowledged ([#22](https://github.com/dezverev/pi/issues/22)).
