@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### New Features
+
+- **[No cumulative task limit](https://github.com/dezverev/pi/blob/v1.13.6/packages/coding-agent/docs/subagents.md#model-calls-and-required-results):** Long-running prompts and goals can continue beyond 32 background tasks.
+- **[Smarter progress detection](https://github.com/dezverev/pi/blob/v1.13.6/packages/coding-agent/docs/subagents.md#model-calls-and-required-results):** Legitimate waits, distinct inspections and changing file results no longer trigger false loop stops.
+- **[Reliable recovery](https://github.com/dezverev/pi/blob/v1.13.6/packages/coding-agent/docs/subagents.md#model-calls-and-required-results):** Completed work survives context compaction and provider retries without unnecessary user intervention.
+
 ### Fixed
 
 - Removed the per-run background launch cap. Distinct launches, waits, inspections and new file observations no longer stop productive prompts or goals as repeated polling ([#23](https://github.com/dezverev/pi/issues/23)).
